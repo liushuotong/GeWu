@@ -126,7 +126,37 @@ async fn tickets_stream_ranges_and_expire_when_instance_closes() {
     );
     let head = client.head(&url).send().await.unwrap();
     assert_eq!(head.headers()["Content-Length"], "6");
+    assert!(head.headers().get("Content-Disposition").is_none());
     assert!(head.bytes().await.unwrap().is_empty());
+    for query in ["download=0", "download=10", "x=download=1"] {
+        let inline = client.get(format!("{url}?{query}")).send().await.unwrap();
+        assert!(inline.headers().get("Content-Disposition").is_none());
+        assert!(
+            inline.headers()["Content-Security-Policy"]
+                .to_str()
+                .unwrap()
+                .starts_with("sandbox;")
+        );
+    }
+    let download = client
+        .get(format!("{url}?download=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        download
+            .headers()
+            .get("Content-Disposition")
+            .and_then(|h| h.to_str().ok()),
+        Some("attachment")
+    );
+    assert!(
+        download.headers()["Content-Security-Policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox allow-downloads")
+    );
+    assert_eq!(download.text().await.unwrap(), "abcdef");
     host.close_all().await.unwrap();
     assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
     server.abort();

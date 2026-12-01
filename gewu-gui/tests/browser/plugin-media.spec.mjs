@@ -21,6 +21,7 @@ test('media Preview renews an expired resource and mints a fresh ticket when dow
     });
     await expect.poll(()=>page.locator('#renewable-preview video').evaluate(v=>v.readyState)).toBeGreaterThan(0);
     expect(await page.evaluate(()=>window.resourceResolves)).toBe(1);
+    expect(new URL(await page.locator('#renewable-preview').getByRole('link',{name:'Download'}).getAttribute('href'),page.url()).searchParams.get('download')).toBe('1');
     const download=page.waitForEvent('download');await page.locator('#renewable-preview').getByRole('link',{name:'Download'}).click();
     expect((await download).suggestedFilename()).toBe('video.mp4');
     expect(await page.evaluate(()=>window.resourceResolves)).toBe(2);

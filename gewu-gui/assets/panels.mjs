@@ -352,7 +352,7 @@ export function panelHost(root, rpc, {onShow, onHide} = {}) {
           openResource: ({resource}) => { openResultResource(instance, resource); return {opened: true}; },
           downloadResource: async ({resource}) => {
             const {url}=await request({action:'resource',instanceId:instance.id,viewId,resource});
-            const link=document.createElement('a');link.href=url;link.download=resource.uri.split('/').at(-1)||'artifact';document.body.append(link);link.click();link.remove();return {downloaded:true};
+            const link=document.createElement('a');link.href=`${url}${url.includes('?')?'&':'?'}download=1`;link.download=resource.uri.split('/').at(-1)||'artifact';document.body.append(link);link.click();link.remove();return {downloaded:true};
           },
           publishContext: ({summary}) => request({action: 'publish_context', viewId, summary}),
           saveState: async ({state: next}) => { const saved = await request({action: 'save_state', viewId, state: next}); if (!disposed) write(savedKey, saved); return saved; },

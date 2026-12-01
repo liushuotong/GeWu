@@ -1,5 +1,5 @@
 import {expect,test} from '@playwright/test';
-import {appendFile,writeFile} from 'node:fs/promises';
+import {appendFile,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {openPreview,startFixture} from './fixtures.mjs';
 
@@ -50,7 +50,15 @@ test('binds an opaque frame, streams native HTTP, restores state and revokes sta
     await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
     const frame=page.frameLocator('iframe[title="Demo View"]');
     await expect(frame.getByRole('heading')).toHaveText('GeWu connected');
-    await expect(page.locator('iframe[title="Demo View"]')).toHaveAttribute('sandbox','allow-scripts');
+    await expect(page.locator('iframe[title="Demo View"]')).toHaveAttribute('sandbox','allow-scripts allow-downloads');
+    const download = page.waitForEvent('download');
+    await frame.locator('body').evaluate(body => {
+      const link=document.createElement('a');link.href='./view.mjs?download=1';link.download='view.mjs';link.textContent='Download fixture';body.append(link);
+    });
+    await frame.getByRole('link',{name:'Download fixture'}).click();
+    const downloaded=await download;
+    expect(downloaded.suggestedFilename()).toBeTruthy();
+    expect(await readFile(await downloaded.path(),'utf8')).toBe(await readFile(join(fixture.packagePath,'web/view.mjs'),'utf8'));
     await frame.getByRole('button',{name:'Read native service'}).click();
     await expect(frame.getByRole('heading')).toHaveText('Native service: 7');
     await frame.getByRole('button',{name:'Read native stream'}).click();

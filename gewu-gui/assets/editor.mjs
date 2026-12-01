@@ -66,13 +66,13 @@ export function preview(container, url, resource, resolveUrl) {
     container.append(element);
   }
   const download = node('a','Download');
-  download.href = url;
+  download.href = `${url}${url.includes('?') ? '&' : '?'}download=1`;
   download.download = decodeURIComponent(resource.uri.split('/').at(-1));
   if (resolveUrl) download.addEventListener('click', async event => {
     event.preventDefault();
     try {
       const next = await resolveUrl(), link = node('a');
-      link.href = next; link.download = download.download;
+      link.href = `${next}${next.includes('?') ? '&' : '?'}download=1`; link.download = download.download;
       document.body.append(link); link.click(); link.remove();
     } catch (error) {container.append(node('p', `Could not download: ${error.message}`));}
   });

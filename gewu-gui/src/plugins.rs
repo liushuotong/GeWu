@@ -15,6 +15,7 @@ pub(super) async fn proxy(
     State(app): State<AppState>,
     Path((id, path)): Path<(String, String)>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    uri: axum::http::Uri,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -36,6 +37,7 @@ pub(super) async fn proxy(
             .push(&id)
             .extend(path.split('/'));
     }
+    url.set_query(uri.query());
     if let Ok(upgrade) = upgrade {
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         if url.set_scheme(scheme).is_err() {
@@ -97,6 +99,7 @@ pub(super) async fn proxy(
         header::CONTENT_LENGTH,
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
+        header::CONTENT_DISPOSITION,
         header::CONTENT_SECURITY_POLICY,
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         header::ACCESS_CONTROL_ALLOW_METHODS,

@@ -27,7 +27,7 @@ export function bindFrame(frame, url, ready, handlers, onError) {
     } catch (error) { onError(error); }
   };
   window.addEventListener('message', handshake);
-  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('sandbox', 'allow-scripts allow-downloads');
   frame.referrerPolicy = 'no-referrer';
   frame.src = target.href;
   return () => {

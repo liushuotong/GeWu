@@ -12,7 +12,7 @@ use axum::{
         Path as AxPath, State,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::any,
 };
@@ -33,8 +33,9 @@ use tokio_tungstenite::tungstenite::{Message as NativeMessage, client::IntoClien
 use uuid::Uuid;
 
 const TTL: Duration = Duration::from_secs(120);
-const ASSET_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const ASSET_CSP: &str = "sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const DOCUMENT_CSP: &str = "sandbox; default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const DOWNLOAD_DOCUMENT_CSP: &str = "sandbox allow-downloads; default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 #[derive(Default)]
 pub(crate) struct Resources {
@@ -309,6 +310,7 @@ fn content_type(path: &Path) -> String {
 async fn fetch(
     State(state): State<Arc<Resources>>,
     AxPath((id, path)): AxPath<(String, String)>,
+    uri: Uri,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     method: Method,
     headers: HeaderMap,
@@ -367,6 +369,11 @@ async fn fetch(
             .into_response();
     }
     let assets = matches!(ticket.target, Data::Assets(_));
+    let download = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .any(|part| part == "download=1");
     let result = if method == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -416,7 +423,7 @@ async fn fetch(
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         }
     };
-    with_headers(result, assets)
+    with_headers(result, assets, download)
 }
 
 struct StreamSlot(Arc<Resources>);
@@ -453,7 +460,7 @@ async fn relay(
     let _ = upstream.close(None).await;
 }
 
-fn with_headers(mut response: Response, assets: bool) -> Response {
+fn with_headers(mut response: Response, assets: bool, download: bool) -> Response {
     let h = response.headers_mut();
     for (name, value) in [
         ("access-control-allow-origin", "null"),
@@ -474,10 +481,22 @@ fn with_headers(mut response: Response, assets: bool) -> Response {
         ("referrer-policy", "no-referrer"),
         (
             "content-security-policy",
-            if assets { ASSET_CSP } else { DOCUMENT_CSP },
+            if download {
+                DOWNLOAD_DOCUMENT_CSP
+            } else if assets {
+                ASSET_CSP
+            } else {
+                DOCUMENT_CSP
+            },
         ),
     ] {
         h.insert(name, value.parse().unwrap());
+    }
+    if download {
+        h.insert(
+            header::CONTENT_DISPOSITION,
+            header::HeaderValue::from_static("attachment"),
+        );
     }
     response
 }
