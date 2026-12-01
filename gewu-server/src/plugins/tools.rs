@@ -97,6 +97,7 @@ enum Gateway {
     CallStatus,
     Cancel,
     Focus,
+    Result,
 }
 
 /// Ordinary tools supplied to the existing Agent at the start of a turn.
@@ -238,6 +239,13 @@ impl PluginHost {
                 "Make an open application instance the focused view for this session, so later calls and context follow it.",
                 json!({"instanceId":{"type":"string"}}),
                 json!(["instanceId"]),
+            ),
+            (
+                Gateway::Result,
+                "plugin_result",
+                "Read or export a completed application result using its resultId. read returns a bounded JSON-pointer selection; export writes the full selection to a new workspace:/// file without overwriting different content.",
+                json!({"action":{"enum":["read","export"]},"resultId":{"type":"string","minLength":1,"maxLength":128},"pointer":{"type":"string","maxLength":2048},"destination":{"type":"string"}}),
+                json!(["action", "resultId"]),
             ),
         ] {
             if names.insert(name.into()) {
@@ -416,6 +424,42 @@ impl Tool for PluginTool {
                 };
                 let live = || host.active_for_session(workspace, root, Some(session));
                 let data = match kind {
+                    Gateway::Result => {
+                        if ctx.session_id != *session {
+                            return Err(anyhow::anyhow!("result belongs to another session").into());
+                        }
+                        let pointer = args
+                            .get("pointer")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match text("action")? {
+                            "read" => {
+                                super::result_delivery::read(
+                                    &ctx.session_state,
+                                    session,
+                                    workspace,
+                                    text("resultId")?,
+                                    pointer,
+                                )
+                                .await?
+                            }
+                            "export" => {
+                                super::result_delivery::export(
+                                    &ctx.session_state,
+                                    session,
+                                    workspace,
+                                    root,
+                                    text("resultId")?,
+                                    pointer,
+                                    text("destination")?,
+                                )
+                                .await?
+                            }
+                            _ => {
+                                return Err(anyhow::anyhow!("action must be read or export").into());
+                            }
+                        }
+                    }
                     Gateway::List => {
                         let mut catalog = host
                             .action(workspace, root, session, HostAction::List)
@@ -723,29 +767,40 @@ async fn invoke(
     let mut metadata = data.clone();
     metadata["context"] = app_context.clone();
     let text = serde_json::to_string(&data)?;
-    let mut result = ToolResult::new(
-        tool,
-        if text.len() <= 8192 {
-            text
-        } else {
-            format!("{}… [summary truncated]", clip(&text, 8130))
-        },
-    );
     let stored = json!({"workspaceId":instance.activation.workspace_id,"pluginId":instance.package.manifest.id,
         "bindingResource":instance.activation.binding_resource,"context":app_context,"result":data});
-    match ctx
+    let persisted = ctx
         .session_state
         .write(
             &ctx.session_id,
             &format!("gewu.plugin.result.{id}"),
             &stored,
         )
-        .await
-    {
-        Ok(()) => result
+        .await;
+    if let Err(error) = &persisted {
+        tracing::warn!("could not persist plugin tool output: {error}");
+    }
+    let visible = if text.len() <= 12 * 1024 {
+        let mut value = data.clone();
+        if persisted.is_ok() {
+            value["resultId"] = json!(id);
+        }
+        value
+    } else {
+        anyhow::ensure!(
+            persisted.is_ok(),
+            "complete plugin result could not be persisted; no retrievable resultId is available"
+        );
+        json!({"ok":true,"complete":false,"resultId":id,"bytes":text.len(),
+            "preview":{"top_level_keys":data.as_object().map(|object| object.keys().collect::<Vec<_>>()),
+                "data_keys":data.get("data").and_then(Value::as_object).map(|object| object.keys().collect::<Vec<_>>())},
+            "next_action":{"tool":"plugin_result","args":{"action":"read","resultId":id}}})
+    };
+    let mut result = ToolResult::new(tool, serde_json::to_string(&visible)?);
+    if persisted.is_ok() {
+        result
             .output
-            .push_str(&format!("\n[GeWu plugin result: {id}]")),
-        Err(error) => tracing::warn!("could not persist plugin tool output: {error}"),
+            .push_str(&format!("\n[GeWu plugin result: {id}]"));
     }
     result.metadata.insert("gewu.plugin".into(), metadata);
     result.metadata.insert(

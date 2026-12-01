@@ -113,6 +113,7 @@ async fn agent_and_ui_validate_against_the_same_catalog_and_reject_stale_generat
         "plugin_call_status",
         "plugin_cancel",
         "plugin_focus",
+        "plugin_result",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
@@ -168,6 +169,81 @@ async fn agent_and_ui_validate_against_the_same_catalog_and_reject_stale_generat
     let out = echo.execute(json!({"value":7}), &ctx).await.unwrap();
     assert_eq!(out.metadata["gewu.plugin"]["data"]["value"], 7);
     assert!(echo.execute(json!({"value":"bad"}), &ctx).await.is_err());
+
+    let result_tool = selected
+        .iter()
+        .find(|tool| tool.name() == "plugin_result")
+        .unwrap();
+    let large = "canary-result-data".repeat(1500);
+    let out = echo
+        .execute(
+            json!({"blob":large,"password":"do-not-persist","value":7}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!out.output.contains("do-not-persist"));
+    let compact: Value = serde_json::from_str(out.output.lines().next().unwrap()).unwrap();
+    assert_eq!(compact["complete"], false);
+    let result_id = compact["resultId"].as_str().unwrap();
+    assert!(
+        out.output
+            .contains(&format!("[GeWu plugin result: {result_id}]")),
+        "legacy result links remain supported"
+    );
+    let read = result_tool
+        .execute(
+            json!({"action":"read","resultId":result_id,"pointer":"/value"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&read.output).unwrap()["value"],
+        7
+    );
+    let bounded = result_tool
+        .execute(json!({"action":"read","resultId":result_id}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&bounded.output).unwrap()["complete"],
+        false
+    );
+    let export_args = json!({"action":"export","resultId":result_id,"destination":"workspace:///results/result.json"});
+    result_tool
+        .execute(export_args.clone(), &ctx)
+        .await
+        .unwrap();
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(root.join("results/result.json")).unwrap()).unwrap();
+    assert_eq!(stored["blob"], large);
+    assert_eq!(stored["password"], "[redacted]");
+    let reused = result_tool
+        .execute(export_args.clone(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reused.output).unwrap()["reused"],
+        true
+    );
+    std::fs::write(root.join("results/result.json"), "user data").unwrap();
+    assert!(
+        result_tool
+            .execute(export_args, &ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("OUTPUT_EXISTS")
+    );
+    assert!(result_tool.execute(json!({"action":"export","resultId":result_id,"destination":"workspace:///../escape.json"}), &ctx).await.is_err());
+    let other = ToolContext::new("another-session", "m").with_working_directory(root);
+    assert!(
+        result_tool
+            .execute(json!({"action":"read","resultId":result_id}), &other)
+            .await
+            .is_err()
+    );
 
     let attached = host
         .action(
@@ -403,6 +479,28 @@ async fn agent_and_ui_validate_against_the_same_catalog_and_reject_stale_generat
         .await
         .is_err()
     );
+
+    let other_workspace = host
+        .tools("other-workspace", root.into(), "conversation", &[])
+        .await;
+    let other_result = other_workspace
+        .iter()
+        .find(|tool| tool.name() == "plugin_result")
+        .unwrap();
+    assert!(
+        other_result
+            .execute(json!({"action":"read","resultId":result_id}), &ctx)
+            .await
+            .is_err()
+    );
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("result-link")).unwrap();
+    assert!(result_tool.execute(json!({"action":"export","resultId":result_id,"destination":"workspace:///result-link/new/result.json"}), &ctx).await.is_err());
+    assert!(
+        !outside.path().join("new").exists(),
+        "rejected exports cannot create directories outside the workspace"
+    );
+    assert!(result_tool.execute(json!({"action":"export","resultId":result_id,"destination":"workspace:///%2e%2e/escape.json"}), &ctx).await.is_err());
 
     // The agent-facing gateway can start a call asynchronously and poll it,
     // instead of blocking a turn on a long-running application tool.

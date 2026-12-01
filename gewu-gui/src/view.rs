@@ -648,6 +648,17 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str("</div>\n");
         return;
     };
+    if (tool == "plugin_call" || tool.starts_with("plg_"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
+        && let Some(id) = value["resultId"].as_str()
+        && uuid::Uuid::parse_str(id).is_ok()
+    {
+        let _ = write!(
+            out,
+            "<button type=\"button\" class=\"tool-more\" data-plugin-result=\"{}\">Open application result</button>",
+            escape(id)
+        );
+    }
     // The one-line title ellipsizes long commands, so when the tool is
     // expanded show the full command in its own block first.
     if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
@@ -1706,6 +1717,23 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn json_plugin_result_ids_render_application_links() {
+        for tool in ["plugin_call", "plg_demo_echo_123"] {
+            let (ws, id) = tab_with_blocks(vec![Block::Tool {
+                question: None,
+                tool: tool.into(),
+                input: "{}".into(),
+                output: Some(
+                    r#"{"value":9,"resultId":"a2c199bb-669e-450a-ac77-9efc42b617e5"}"#.into(),
+                ),
+                images: Vec::new(),
+                status: None,
+            }]);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(html.contains("data-plugin-result"), "{html}");
+        }
+    }
     use super::*;
     use crate::workspace::{TRANSCRIPT_WINDOW_BLOCKS, Workspace};
     use gewu_protocol::AgentEvent;
