@@ -7,7 +7,12 @@ use gewu_protocol::plugin::*;
 use schemars::schema::RootSchema;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, error::Error, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    error::Error,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::mpsc;
 
 struct PluginTool {
@@ -17,7 +22,19 @@ struct PluginTool {
     action: Action,
 }
 
-struct ApplicationSkills(gewu_tools::skill::SkillTool);
+fn entry_skill<'a>(
+    id: &str,
+    skills: &'a [gewu_tools::SkillInfo],
+) -> Option<&'a gewu_tools::SkillInfo> {
+    let prefix = format!("{id}:");
+    skills
+        .iter()
+        .find(|skill| skill.name.strip_prefix(&prefix) == Some(id))
+        .or_else(|| skills.first())
+}
+
+type ReadSkills = Arc<Mutex<HashSet<String>>>;
+struct ApplicationSkills(gewu_tools::skill::SkillTool, ReadSkills);
 
 #[async_trait::async_trait]
 impl Tool for ApplicationSkills {
@@ -35,13 +52,24 @@ impl Tool for ApplicationSkills {
         args: Value,
         ctx: &ToolContext,
     ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
-        self.0.execute(args, ctx).await
+        let result = self.0.execute(args, ctx).await?;
+        if let Some(name) = result.metadata.get("name").and_then(Value::as_str) {
+            self.1.lock().unwrap().insert(name.to_owned());
+        }
+        Ok(result)
     }
 }
 
 enum Action {
     Typed(Arc<PluginHost>, Arc<Instance>, String),
-    Gateway(Arc<PluginHost>, String, PathBuf, String, Gateway),
+    Gateway(
+        Arc<PluginHost>,
+        String,
+        PathBuf,
+        String,
+        Gateway,
+        ReadSkills,
+    ),
 }
 
 pub(super) fn group_enabled(state: &super::SessionPluginState, group: &str) -> bool {
@@ -107,6 +135,8 @@ impl PluginHost {
         }
         let mut names: HashSet<_> = existing.iter().map(|t| t.name().to_owned()).collect();
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        // One tool set is installed for all batches of a session turn.
+        let read_skills = ReadSkills::default();
         let protocol: Value = serde_json::from_str(SCHEMA).expect("embedded plugin schema");
         let mut resource_schema = protocol["$defs"]["ResourceRef"].clone();
         // Inline ResourceRef's scalar definitions so provider tool schemas need no external refs.
@@ -222,6 +252,7 @@ impl PluginHost {
                         root.clone(),
                         session.into(),
                         kind,
+                        read_skills.clone(),
                     ),
                 }));
             }
@@ -231,17 +262,24 @@ impl PluginHost {
             .await;
         let mut seen = HashSet::new();
         // Package instructions are metadata; reading them must not start a backend.
-        let packages: Vec<_> = self
+        let entries: Vec<_> = self
             .entries
             .read()
             .unwrap()
-            .values()
-            .filter_map(|(entry, package)| {
-                package
-                    .clone()
-                    .or_else(|| super::package::Package::read(&entry.package).ok())
-            })
+            .iter()
+            .map(|(id, (entry, package))| (id.clone(), entry.clone(), package.clone()))
             .collect();
+        let mut packages = Vec::new();
+        for (id, entry, package) in entries {
+            if self
+                .session_state(session, &id)
+                .await
+                .is_ok_and(|state| state.effective(package.is_some()))
+            {
+                packages
+                    .extend(package.or_else(|| super::package::Package::read(&entry.package).ok()));
+            }
+        }
         let skills: Vec<_> = packages
             .iter()
             .flat_map(|package| &package.skills)
@@ -251,6 +289,7 @@ impl PluginHost {
         if !skills.is_empty() && names.insert("plugin_skill".into()) {
             tools.push(Arc::new(ApplicationSkills(
                 gewu_tools::skill::SkillTool::new(skills),
+                read_skills,
             )));
         }
         for instance in active {
@@ -301,6 +340,7 @@ impl PluginHost {
         workspace: &str,
         root: &std::path::Path,
         session: &str,
+        read_skills: &ReadSkills,
     ) -> anyhow::Result<Value> {
         let active = self
             .active_for_session(workspace, root, Some(session))
@@ -312,11 +352,16 @@ impl PluginHost {
         let state = self
             .session_state(session, &instance.package.manifest.id)
             .await?;
-        value["tools"] = json!(
-            instance
-                .definitions()
-                .filter(|tool| tool.expose_to_agent && group_enabled(&state, &tool.group))
-                .map(|tool| &tool.name)
+        let tools = instance
+            .definitions()
+            .filter(|tool| tool.expose_to_agent && group_enabled(&state, &tool.group))
+            .collect::<Vec<_>>();
+        value["tools"] = json!(tools.iter().map(|tool| &tool.name).collect::<Vec<_>>());
+        value["toolSummaries"] = json!(
+            tools
+                .iter()
+                .take(12)
+                .map(|tool| json!({"tool":tool.name,"purpose":clip(&tool.description,120)}))
                 .collect::<Vec<_>>()
         );
         value["scope"] = json!(instance.package.manifest.scope);
@@ -325,10 +370,14 @@ impl PluginHost {
                 "Session-scoped: use plugin_open with pluginId only, without bindingResource. Opening Preview does not create application content; follow the package instructions."
             );
         }
-        value["instructions"] = json!(instance.package.skills.iter().take(1).map(|skill| {
+        value["instructions"] = json!(entry_skill(&instance.package.manifest.id, &instance.package.skills).into_iter().map(|skill| {
+            let read_more = json!({"tool":"plugin_skill","args":{"name":skill.name}});
+            if read_skills.lock().unwrap().contains(&skill.name) {
+                return json!({"name":skill.name,"already_read":true,"readMore":read_more});
+            }
             let end = skill.content.floor_char_boundary(6000);
             json!({"name":skill.name,"content":&skill.content[..end],"complete":end == skill.content.len(),
-                "readMore":{"tool":"plugin_skill","args":{"name":skill.name}}})
+                "readMore":read_more})
         }).collect::<Vec<_>>());
         Ok(value)
     }
@@ -358,7 +407,7 @@ impl Tool for PluginTool {
             Action::Typed(host, instance, tool) => {
                 Ok(invoke(host, instance, tool, args, ctx).await?)
             }
-            Action::Gateway(host, workspace, root, session, kind) => {
+            Action::Gateway(host, workspace, root, session, kind, read_skills) => {
                 let text = |key| {
                     args.get(key)
                         .and_then(Value::as_str)
@@ -407,7 +456,7 @@ impl Tool for PluginTool {
                                 },
                             )
                             .await?;
-                        host.agent_instance(instance, workspace, root, session)
+                        host.agent_instance(instance, workspace, root, session, read_skills)
                             .await?
                     }
                     Gateway::Open => {
@@ -428,7 +477,7 @@ impl Tool for PluginTool {
                             )
                             .await?;
                         instance["workspaceRoot"] = root.to_string_lossy().into_owned().into();
-                        host.agent_instance(instance, workspace, root, session)
+                        host.agent_instance(instance, workspace, root, session, read_skills)
                             .await?
                     }
                     Gateway::Close => {

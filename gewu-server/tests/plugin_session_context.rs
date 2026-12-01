@@ -28,9 +28,12 @@ async fn headless_context_is_session_local_and_both_gateways_keep_the_original_r
     manifest["contextProvider"] = json!({"tool":"context.get"});
     manifest["settingsSchema"]["properties"]["contextFixture"] = json!({"type":"boolean"});
     std::fs::write(package.path().join("plugin.json"), manifest.to_string()).unwrap();
-    std::fs::create_dir_all(package.path().join("skills/guide")).unwrap();
-    std::fs::write(package.path().join("skills/guide/SKILL.md"),
-        "---\nname: guide\ndescription: Use the demo application\n---\nRead context.get before writing; opening Preview alone creates no view.\n").unwrap();
+    std::fs::create_dir_all(package.path().join("skills/demo")).unwrap();
+    std::fs::write(package.path().join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Use the demo application\n---\nRead context.get before writing; opening Preview alone creates no view.\n").unwrap();
+    std::fs::create_dir_all(package.path().join("skills/aaa")).unwrap();
+    std::fs::write(package.path().join("skills/aaa/SKILL.md"),
+        "---\nname: aaa\ndescription: Analysis, not the application guide\n---\nUnrelated analysis instructions.\n").unwrap();
     let host = Arc::new(
         PluginHost::from_config(
             &BTreeMap::from([(
@@ -64,10 +67,7 @@ async fn headless_context_is_session_local_and_both_gateways_keep_the_original_r
         .find(|tool| tool.name() == "plugin_skill")
         .expect("instructions are available before activation");
     let guide = skill
-        .execute(
-            json!({"name":"demo:guide"}),
-            &ToolContext::new("a", "guide"),
-        )
+        .execute(json!({"name":"demo:demo"}), &ToolContext::new("a", "guide"))
         .await
         .unwrap();
     assert!(guide.output.contains("Read context.get"));
@@ -88,6 +88,20 @@ async fn headless_context_is_session_local_and_both_gateways_keep_the_original_r
         .await
         .unwrap();
     let activation: Value = serde_json::from_str(&activation.output).unwrap();
+    assert_eq!(activation["instructions"][0]["name"], "demo:demo");
+    assert_eq!(activation["instructions"][0]["already_read"], true);
+    assert!(activation["instructions"][0].get("content").is_none());
+    assert_eq!(
+        activation["instructions"][0]["readMore"]["args"]["name"],
+        "demo:demo"
+    );
+    assert!(
+        activation["toolSummaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|summary| summary["tool"] == "context.get")
+    );
     assert!(
         !activation["tools"]
             .as_array()
@@ -95,8 +109,20 @@ async fn headless_context_is_session_local_and_both_gateways_keep_the_original_r
             .contains(&json!("workflow_echo")),
         "default profiles cannot call workflow tools"
     );
+    let next_turn = host.tools("workspace", root.into(), "a", &[]).await;
+    let response = next_turn
+        .iter()
+        .find(|tool| tool.name() == "plugin_activate")
+        .unwrap()
+        .execute(
+            json!({"pluginId":"demo"}),
+            &ToolContext::new("a", "next-turn"),
+        )
+        .await
+        .unwrap();
+    let response: Value = serde_json::from_str(&response.output).unwrap();
     assert!(
-        activation["instructions"][0]["content"]
+        response["instructions"][0]["content"]
             .as_str()
             .unwrap()
             .contains("Read context.get")
@@ -255,5 +281,29 @@ async fn headless_context_is_session_local_and_both_gateways_keep_the_original_r
             "{error}"
         );
     }
+    host.action(
+        "workspace",
+        root,
+        "a",
+        HostAction::SetSession {
+            plugin_id: "demo".into(),
+            enabled: Some(false),
+            profiles: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        host.tools("workspace", root.into(), "a", &[])
+            .await
+            .iter()
+            .all(|tool| tool.name() != "plugin_skill" || !tool.description().contains("demo:demo"))
+    );
+    assert!(
+        host.tools("workspace", root.into(), "b", &[])
+            .await
+            .iter()
+            .any(|tool| tool.name() == "plugin_skill" && tool.description().contains("demo:demo"))
+    );
     host.close_all().await.unwrap();
 }
