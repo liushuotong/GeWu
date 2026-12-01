@@ -17,7 +17,6 @@ use std::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-#[derive(Default)]
 pub(super) struct Calls {
     records: HashMap<String, Record>,
     completed: VecDeque<String>,
@@ -25,6 +24,21 @@ pub(super) struct Calls {
     focus: HashMap<(String, String), String>,
     previews: HashSet<(String, String)>,
     changes: VecDeque<(String, String, Value)>,
+    finished: tokio::sync::broadcast::Sender<String>,
+}
+
+impl Default for Calls {
+    fn default() -> Self {
+        Self {
+            records: HashMap::new(),
+            completed: VecDeque::new(),
+            views: HashMap::new(),
+            focus: HashMap::new(),
+            previews: HashSet::new(),
+            changes: VecDeque::new(),
+            finished: tokio::sync::broadcast::channel(256).0,
+        }
+    }
 }
 
 struct Record {
@@ -67,6 +81,31 @@ impl Record {
 }
 
 impl PluginHost {
+    async fn call_status(&self, owner: &str, workspace: &str, call_id: &str) -> Result<Value> {
+        if let Some(record) = {
+            let state = self.calls.lock().unwrap();
+            state
+                .records
+                .get(call_id)
+                .filter(|r| r.owner == owner && r.workspace == workspace)
+                .map(|r| {
+                    let mut record = r.public(call_id);
+                    record["result"] = r.result.clone().unwrap_or(Value::Null);
+                    record
+                })
+        } {
+            return Ok(record);
+        }
+        let call_id = Uuid::parse_str(call_id).context("invalid call id")?;
+        self.store
+            .as_ref()
+            .context("call not found")?
+            .read::<Value>(owner, &format!("gewu.plugin.call.{call_id}"))
+            .await?
+            .filter(|result| result["workspaceId"] == workspace)
+            .context("call not found")
+    }
+
     pub fn record_agent_changes(
         &self,
         workspace: &str,
@@ -500,11 +539,12 @@ impl PluginHost {
                             change["source"] = "plugin".into();
                             state.add_change(&workspace, &owner, change);
                         }
-                        state.completed.push_back(task_id);
+                        state.completed.push_back(task_id.clone());
                         while state.completed.len() > 128 {
                             let id = state.completed.pop_front().unwrap();
                             state.records.remove(&id);
                         }
+                        let _ = state.finished.send(task_id);
                         (owner, stored)
                     };
                     if let Some(store) = store
@@ -543,28 +583,34 @@ impl PluginHost {
                 Ok(json!(calls))
             }
             HostAction::CallStatus { call_id } => {
-                if let Some(record) = {
-                    let state = self.calls.lock().unwrap();
-                    state
-                        .records
-                        .get(&call_id)
-                        .filter(|r| r.owner == owner && r.workspace == workspace)
-                        .map(|r| {
-                            let mut record = r.public(&call_id);
-                            record["result"] = r.result.clone().unwrap_or(Value::Null);
-                            record
-                        })
-                } {
-                    return Ok(record);
+                self.call_status(owner, workspace, &call_id).await
+            }
+            HostAction::WaitCall {
+                call_id,
+                timeout_ms,
+            } => {
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(timeout_ms.clamp(1, 25_000));
+                // Subscribe before checking the record to avoid losing a completion.
+                let mut finished = self.calls.lock().unwrap().finished.subscribe();
+                loop {
+                    let pending = self.calls.lock().unwrap().records.get(&call_id).map(|r| {
+                        (
+                            r.owner == owner && r.workspace == workspace,
+                            r.result.is_none(),
+                        )
+                    });
+                    match pending {
+                        None | Some((true, false)) => break,
+                        Some((false, _)) => bail!("call not found"),
+                        Some((true, true)) => {}
+                    }
+                    tokio::select! {
+                        _ = finished.recv() => {}
+                        _ = tokio::time::sleep_until(deadline) => break,
+                    }
                 }
-                let call_id = Uuid::parse_str(&call_id).context("invalid call id")?;
-                self.store
-                    .as_ref()
-                    .context("call not found")?
-                    .read::<Value>(owner, &format!("gewu.plugin.call.{call_id}"))
-                    .await?
-                    .filter(|result| result["workspaceId"] == workspace)
-                    .context("call not found")
+                self.call_status(owner, workspace, &call_id).await
             }
             HostAction::Cancel { call_id } => {
                 let instance = {
@@ -774,6 +820,37 @@ impl PluginHost {
                 Ok(
                     json!({"url":self.resources.resolve(&instance,view.as_ref().map(|v|&v.active),resource).await?}),
                 )
+            }
+            HostAction::Resources {
+                instance_id,
+                resources,
+                view_id,
+            } => {
+                ensure!(resources.len() <= 128, "at most 128 resources per request");
+                let instance = self
+                    .find(workspace, root, &instance_id, Some(owner))
+                    .await?;
+                let view = if let Some(id) = view_id {
+                    let view = self.view(workspace, owner, &id)?;
+                    ensure!(
+                        view.ready && Arc::ptr_eq(&view.instance, &instance),
+                        "view is not bound to this instance"
+                    );
+                    Some(view)
+                } else {
+                    None
+                };
+                let active = view.as_ref().map(|v| &v.active);
+                let mut urls = Vec::with_capacity(resources.len());
+                for resource in resources {
+                    urls.push(
+                        match self.resources.resolve(&instance, active, resource).await {
+                            Ok(url) => json!({"url":url}),
+                            Err(error) => json!({"error":error.to_string()}),
+                        },
+                    );
+                }
+                Ok(json!({"urls":urls}))
             }
             HostAction::Service {
                 view_id,

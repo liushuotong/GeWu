@@ -12,6 +12,10 @@ fn default_runtime_policy() -> String {
     "auto".into()
 }
 
+fn default_wait_timeout_ms() -> u64 {
+    20_000
+}
+
 /// UI/client commands. These are intentionally not part of the adapter wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -57,6 +61,11 @@ pub enum HostAction {
     CallStatus {
         call_id: String,
     },
+    WaitCall {
+        call_id: String,
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+    },
     AgentResult {
         result_id: String,
     },
@@ -96,6 +105,11 @@ pub enum HostAction {
     Resource {
         instance_id: String,
         resource: ResourceRef,
+        view_id: Option<String>,
+    },
+    Resources {
+        instance_id: String,
+        resources: Vec<ResourceRef>,
         view_id: Option<String>,
     },
     Service {

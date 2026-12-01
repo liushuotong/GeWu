@@ -2770,13 +2770,14 @@ async fn drive_connection(
                     continue;
                 }
 
-                // Marketplace installs can run for minutes while downloading
-                // or probing a runtime. Run them off the connection loop so a
-                // single install cannot block new sessions, prompts or other
-                // clients behind the global lifecycle lock.
+                // Installs and call waits must not hold the connection loop
+                // or the global lifecycle lock while waiting on plugin work.
                 if matches!(
                     &request.op,
-                    Op::Plugin(gewu_protocol::plugin::HostAction::MarketplaceInstall { .. })
+                    Op::Plugin(
+                        gewu_protocol::plugin::HostAction::MarketplaceInstall { .. }
+                        | gewu_protocol::plugin::HostAction::WaitCall { .. }
+                    )
                 ) {
                     let state = state.clone();
                     let out = out.clone();

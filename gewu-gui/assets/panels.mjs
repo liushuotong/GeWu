@@ -346,7 +346,9 @@ export function panelHost(root, rpc, {onShow, onHide} = {}) {
         }, {
           getContext: (_, ctx) => ctx,
           callTool: ({tool, args, contextRef}) => request({action: 'call', instanceId: instance.id, viewId, tool, args, contextRef}),
+          waitCall: ({callId,timeoutMs}) => request({action:'wait_call', callId, timeoutMs}),
           resolveResource: ({resource}) => request({action: 'resource', instanceId: instance.id, viewId, resource}),
+          resolveResources: async ({resources}) => (await request({action:'resources', instanceId: instance.id, viewId, resources})).urls,
           openResource: ({resource}) => { openResultResource(instance, resource); return {opened: true}; },
           downloadResource: async ({resource}) => {
             const {url}=await request({action:'resource',instanceId:instance.id,viewId,resource});

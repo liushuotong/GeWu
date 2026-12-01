@@ -69,6 +69,35 @@ async fn tickets_stream_ranges_and_expire_when_instance_closes() {
         .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good = serde_json::json!({"uri":"workspace:///out.txt","type":"text"});
+    let mut request = serde_json::json!({"action":"resources","instanceId":instance.activation.instance_id,"resources":[good,{"uri":"workspace:///outside","type":"text"}]});
+    let bulk = host
+        .action(
+            "w",
+            &root,
+            "session",
+            serde_json::from_value(request.clone()).expect("bulk resources are supported"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        bulk["urls"][0]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("/plugin-data/")
+    );
+    assert!(bulk["urls"][1]["error"].is_string());
+    request["resources"] = serde_json::json!(vec![good; 129]);
+    assert!(
+        host.action(
+            "w",
+            &root,
+            "session",
+            serde_json::from_value(request).unwrap()
+        )
+        .await
+        .is_err()
+    );
     let url = format!(
         "http://{}{}",
         listener.local_addr().unwrap(),

@@ -1,7 +1,45 @@
 import {expect,test} from '@playwright/test';
-import {appendFile} from 'node:fs/promises';
+import {appendFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {openPreview,startFixture} from './fixtures.mjs';
+
+test('view calls wait without blocking other requests, resolve in bulk and reject unknown methods', async ({page})=>{
+  const fixture=await startFixture();
+  try {
+    await appendFile(join(fixture.packagePath,'web/view.mjs'),'\nglobalThis.fixtureRpc=(...args)=>rpc(...args);');
+    await writeFile(join(fixture.root,'bulk.txt'),'bulk resource');
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
+    await openPreview(page);
+    await page.locator('.plugin-row').filter({hasText:'Demo adapter'}).getByRole('button',{name:'Open…',exact:true}).click();
+    const frame=page.frameLocator('iframe[title="Demo View"]');
+    await expect(frame.getByRole('heading')).toHaveText('GeWu connected');
+    const result=await frame.locator('body').evaluate(async()=>{
+      const rpc=globalThis.fixtureRpc;
+      const slow=await rpc('callTool',{tool:'wait',args:{}});
+      const pending=rpc('waitCall',{callId:slow.callId,timeoutMs:2500});
+      const start=performance.now();
+      const echo=await rpc('callTool',{tool:'echo',args:{value:9}});
+      const latency=performance.now()-start;
+      const done=await rpc('waitCall',{callId:echo.callId,timeoutMs:1000});
+      const legacy=await rpc('getCall',{callId:echo.callId});
+      const timed=await pending;
+      const resources=await rpc('resolveResources',{resources:[{uri:'workspace:///bulk.txt',type:'text'},{uri:'workspace:///missing.txt',type:'text'}]});
+      const unknown=await Promise.race([
+        rpc('unknownMethod',{}).then(()=> 'unexpected success',error=>error.message),
+        new Promise(resolve=>setTimeout(()=>resolve('unanswered'),1200)),
+      ]);
+      return {latency,done,legacy,timed,resources,unknown};
+    });
+    expect(result.latency).toBeLessThan(1500);
+    expect(result.done.result.data.value).toBe(9);
+    expect(result.legacy.result.data.value).toBe(9);
+    expect(result.timed.status).toBe('running');
+    expect(result.resources[0].url).toMatch(/^\/plugin-data\//);
+    expect(result.resources[1].error).toBeTruthy();
+    expect(result.unknown).toBe('Unknown view method unknownMethod');
+  } finally {await fixture.close();}
+});
 
 test('binds an opaque frame, streams native HTTP, restores state and revokes stale assets', async ({page})=>{
   const fixture=await startFixture();

@@ -959,6 +959,11 @@ impl GuiSession {
                 use gewu_protocol::plugin::HostAction;
                 if let HostAction::MarketplaceInstall { app_origin, .. } = &mut plugin {
                     *app_origin = self.apps.frame_source().is_some();
+                }
+                if matches!(
+                    &plugin,
+                    HostAction::MarketplaceInstall { .. } | HostAction::WaitCall { .. }
+                ) {
                     self.ensure_session(tab).await?;
                     let ws = self
                         .workspace

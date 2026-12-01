@@ -474,7 +474,9 @@ async fn agent_and_ui_validate_against_the_same_catalog_and_reject_stale_generat
             "workspace",
             root,
             "another-session",
-            HostAction::CallStatus { call_id }
+            HostAction::CallStatus {
+                call_id: call_id.clone()
+            }
         )
         .await
         .is_err()
@@ -501,6 +503,66 @@ async fn agent_and_ui_validate_against_the_same_catalog_and_reject_stale_generat
         "rejected exports cannot create directories outside the workspace"
     );
     assert!(result_tool.execute(json!({"action":"export","resultId":result_id,"destination":"workspace:///%2e%2e/escape.json"}), &ctx).await.is_err());
+
+    let wait = |id: &str, timeout_ms: u64| {
+        serde_json::from_value::<HostAction>(
+            json!({"action":"wait_call","callId":id,"timeoutMs":timeout_ms}),
+        )
+        .expect("wait_call is supported")
+    };
+    let waited = host
+        .action("workspace", root, "conversation", wait(&call_id, 5000))
+        .await
+        .unwrap();
+    assert_eq!(waited["result"]["data"]["value"], 7);
+    assert!(
+        host.action("workspace", root, "another-session", wait(&call_id, 10))
+            .await
+            .is_err()
+    );
+    assert!(
+        host.action("other-workspace", root, "conversation", wait(&call_id, 10))
+            .await
+            .is_err()
+    );
+    let slow = host
+        .action(
+            "workspace",
+            root,
+            "conversation",
+            HostAction::Call {
+                instance_id: instance_id.clone(),
+                tool: "wait".into(),
+                args: Default::default(),
+                view_id: None,
+                context_ref: None,
+            },
+        )
+        .await
+        .unwrap()["callId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let started = std::time::Instant::now();
+    let pending = host
+        .action("workspace", root, "conversation", wait(&slow, 80))
+        .await
+        .unwrap();
+    assert_eq!(pending["status"], "running");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(70));
+    let (settled, cancelled) = tokio::join!(
+        host.action("workspace", root, "conversation", wait(&slow, 2000)),
+        host.action(
+            "workspace",
+            root,
+            "conversation",
+            HostAction::Cancel {
+                call_id: slow.clone()
+            }
+        ),
+    );
+    cancelled.unwrap();
+    assert_eq!(settled.unwrap()["result"]["error"]["code"], "CANCELLED");
 
     // The agent-facing gateway can start a call asynchronously and poll it,
     // instead of blocking a turn on a long-running application tool.

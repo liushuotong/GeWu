@@ -11,7 +11,11 @@ export function bindFrame(frame, url, ready, handlers, onError) {
       const context = await ready();
       if (closed) return;
       channel.port1.onmessage = async ({data}) => {
-        if (closed || !data || !Number.isSafeInteger(data.id) || data.viewEpoch !== context.viewEpoch || !Object.hasOwn(handlers, data.method)) return;
+        if (closed || !data || !Number.isSafeInteger(data.id) || data.viewEpoch !== context.viewEpoch) return;
+        if (!Object.hasOwn(handlers, data.method)) {
+          channel.port1.postMessage({id:data.id, error:`Unknown view method ${data.method}`});
+          return;
+        }
         try {
           const result = await handlers[data.method](data.params ?? {}, context);
           if (!closed) channel.port1.postMessage({id:data.id, result});
