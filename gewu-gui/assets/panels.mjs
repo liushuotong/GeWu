@@ -206,7 +206,7 @@ function runtimeDescription(runtime) {
 /// The right-dock host: a Plugins manager plus one tab per open application
 /// view. Server instances are the source of truth, so a reload attaches to a
 /// live instance and never starts a stopped one.
-export function panelHost(root, rpc, {onShow, onHide} = {}) {
+export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} = {}) {
   let scope, active = 'plugins', seq = 0, syncing = null, manager, changesView, marketplaceView, managerSignature = '';
   const installWatches = new Set();
   let dismissed = new Set();
@@ -260,6 +260,7 @@ export function panelHost(root, rpc, {onShow, onHide} = {}) {
     if (manager) manager.hidden = active !== 'plugins';
     if (changesView) changesView.hidden = active !== 'changes';
     if (marketplaceView) marketplaceView.hidden = active !== 'marketplace';
+    onActiveView?.(panels.has(active) && !panels.get(active).sidebar);
   }
 
   function close(id) {
@@ -359,7 +360,10 @@ export function panelHost(root, rpc, {onShow, onHide} = {}) {
           requestService: ({serviceId, path, method}) => request({action: 'service', viewId, serviceId, path, method}),
           getCall: ({callId}) => request({action: 'call_status', callId}),
           cancelCall: ({callId}) => request({action: 'cancel', callId}),
-          maximize: () => {const maximized=root.classList.toggle('plugin-workspace-maximized');return {maximized};},
+          maximize: () => {
+            if (active !== id || panel.sidebar || !panel.content.getClientRects().length) throw Error('Only the active application can expand');
+            return onMaximize?.() ?? {maximized:false};
+          },
           pickFiles: ({accept,multiple}) => new Promise((resolve,reject)=>{
             if(typeof accept!=='string'||accept.length>80||!/^[.a-zA-Z0-9,]+$/.test(accept)){reject(Error('Invalid file type filter'));return;}
             const input=document.createElement('input');input.type='file';input.accept=accept;input.multiple=!!multiple;input.hidden=true;root.append(input);

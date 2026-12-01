@@ -130,6 +130,7 @@ import {panelHost} from './panels.mjs';
   }
 
   function setSidebarOpen(open, remember) {
+    if (!open) setCanvasFocus(false);
     el.app.classList.toggle("sidebar-collapsed", !open);
     el.filesExpand.setAttribute("aria-expanded", String(open));
     if (!remember) return;
@@ -154,8 +155,15 @@ import {panelHost} from './panels.mjs';
   }
 
   function setPanelWidth(px, remember) {
+    if (el.app.classList.contains('canvas-focus')) {
+      setCanvasChatWidth(px, remember);
+      return;
+    }
     const width = Math.min(Math.max(PANEL_MIN, Math.round(px)), panelWidthMax());
     el.app.style.setProperty("--panel-width", `${width}px`);
+    el.sidebarResizer.setAttribute('aria-valuemin', String(PANEL_MIN));
+    el.sidebarResizer.setAttribute('aria-valuemax', String(panelWidthMax()));
+    el.sidebarResizer.setAttribute('aria-valuenow', String(width));
     if (!remember) return;
     try {
       localStorage.setItem(PANEL_WIDTH_KEY, String(width));
@@ -183,19 +191,23 @@ import {panelHost} from './panels.mjs';
       window.removeEventListener("pointerup", stop);
       handle.classList.remove("dragging");
       el.app.classList.remove("resizing");
-      setPanelWidth(parseFloat(getComputedStyle(el.app).getPropertyValue("--panel-width")) || 420, true);
+      setPanelWidth(el.app.classList.contains('canvas-focus') ? el.transcript.getBoundingClientRect().width : parseFloat(getComputedStyle(el.app).getPropertyValue("--panel-width")) || 420, true);
     };
     handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
       event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
       startX = event.clientX;
-      startWidth = el.sidebar.getBoundingClientRect().width;
+      startWidth = el.app.classList.contains('canvas-focus') ? el.transcript.getBoundingClientRect().width : el.sidebar.getBoundingClientRect().width;
       handle.classList.add("dragging");
       el.app.classList.add("resizing");
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", stop, {once: true});
     });
+    handle.addEventListener('pointercancel', stop);
+    handle.addEventListener('lostpointercapture', () => { if (handle.classList.contains('dragging')) stop(); });
     handle.addEventListener("keydown", (event) => {
-      const current = el.sidebar.getBoundingClientRect().width;
+      const current = el.app.classList.contains('canvas-focus') ? el.transcript.getBoundingClientRect().width : el.sidebar.getBoundingClientRect().width;
       if (event.key === "ArrowLeft") setPanelWidth(current + 24, true);
       else if (event.key === "ArrowRight") setPanelWidth(current - 24, true);
       else return;
@@ -302,6 +314,7 @@ import {panelHost} from './panels.mjs';
   });
 
   window.matchMedia("(max-width: 800px)").addEventListener("change", (event) => {
+    if (el.app.classList.contains('canvas-focus')) return;
     if (!event.matches) return;
     setSessionsOpen(false, false);
     setSidebarOpen(false, false);
@@ -444,6 +457,86 @@ import {panelHost} from './panels.mjs';
   // packages for several minutes; the host request remains transactional while
   // it installs, so the GUI must not discard the response after 65 seconds.
   const MARKETPLACE_INSTALL_TIMEOUT_MS = 30 * 60 * 1000;
+  const canvasControls = document.getElementById('canvas-controls');
+  const canvasExpand = document.getElementById('canvas-expand');
+  const canvasDock = document.getElementById('canvas-dock');
+  const canvasHistory = document.getElementById('canvas-history');
+  const canvasNotice = document.getElementById('canvas-notice');
+  const canvasStop = document.getElementById('canvas-stop');
+  let canvasAvailable = false;
+
+  function setCanvasFocus(on) {
+    on = Boolean(on && canvasAvailable && state.sidebarTab === 'preview');
+    el.app.classList.toggle('canvas-focus', on);
+    canvasExpand.textContent = on ? 'Restore layout' : 'Expand editor';
+    canvasExpand.setAttribute('aria-pressed', String(on));
+    document.getElementById('canvas-dock-label').hidden = !on;
+    el.sidebarResizer.setAttribute('aria-label', on ? 'Resize conversation' : 'Resize panels');
+    if (!on) {
+      el.app.classList.remove('canvas-history-open');
+      canvasHistory.setAttribute('aria-expanded', 'false');
+      el.sidebarResizer.setAttribute('aria-valuemin', String(PANEL_MIN));
+      el.sidebarResizer.setAttribute('aria-valuemax', String(panelWidthMax()));
+      el.sidebarResizer.setAttribute('aria-valuenow', getComputedStyle(el.app).getPropertyValue('--panel-width').trim().replace('px',''));
+    }
+    syncCanvasDock();
+    return {maximized:on};
+  }
+
+  function syncCanvasDock() {
+    const on = el.app.classList.contains('canvas-focus');
+    el.app.dataset.chatDock = canvasDock.value === 'right' && innerWidth < 900 ? 'bottom' : canvasDock.value;
+    syncCanvasNotice();
+    if (on) {
+      let width = 360;
+      try { width = Number(localStorage.getItem('gewu-gui-canvas-chat-width')) || width; } catch {}
+      setCanvasChatWidth(width, false);
+    }
+  }
+
+  function setCanvasChatWidth(px, remember) {
+    const max = Math.max(320, Math.min(560, innerWidth - 480));
+    const width = Math.round(Math.max(320, Math.min(max, px)));
+    el.app.style.setProperty('--canvas-chat-width', `${width}px`);
+    el.sidebarResizer.setAttribute('aria-valuemin', '320');
+    el.sidebarResizer.setAttribute('aria-valuemax', String(max));
+    el.sidebarResizer.setAttribute('aria-valuenow', String(width));
+    if (remember) { try { localStorage.setItem('gewu-gui-canvas-chat-width', String(width)); } catch {} }
+  }
+
+  try {
+    const saved = localStorage.getItem('gewu-gui-canvas-chat-dock');
+    if (['right','bottom','hidden'].includes(saved)) canvasDock.value = saved;
+  } catch {}
+  canvasExpand.addEventListener('click', () => setCanvasFocus(!el.app.classList.contains('canvas-focus')));
+  canvasDock.addEventListener('change', () => {
+    try { localStorage.setItem('gewu-gui-canvas-chat-dock', canvasDock.value); } catch {}
+    syncCanvasDock();
+  });
+  canvasHistory.addEventListener('click', () => {
+    const wasHidden = el.app.dataset.chatDock === 'hidden';
+    if (wasHidden) {
+      canvasDock.value = 'bottom';
+      syncCanvasDock();
+    }
+    const expanded = el.app.classList.toggle('canvas-history-open', wasHidden || !el.app.classList.contains('canvas-history-open'));
+    canvasHistory.setAttribute('aria-expanded', String(expanded));
+    syncCanvasNotice();
+  });
+  function syncCanvasNotice() {
+    const on = el.app.classList.contains('canvas-focus');
+    const waiting = Boolean(el.transcript.querySelector('.question-form'));
+    canvasNotice.hidden = !on;
+    canvasNotice.textContent = waiting ? 'Waiting for your answer' : state.busy ? 'Running' : 'Idle';
+    canvasStop.hidden = !on || !state.busy;
+    const expanded = el.app.classList.contains('canvas-history-open');
+    canvasHistory.textContent = waiting && (!expanded || el.app.dataset.chatDock === 'hidden') ? 'Answer question' : expanded ? 'Hide conversation' : 'Show conversation';
+    canvasHistory.hidden = !on || el.app.dataset.chatDock === 'right' || (el.app.dataset.chatDock === 'hidden' && !waiting);
+  }
+  canvasStop.addEventListener('click', () => el.interrupt.click());
+  new MutationObserver(syncCanvasNotice).observe(el.transcript,{childList:true,subtree:true});
+  window.addEventListener('resize', syncCanvasDock);
+
   const panels = panelHost(document.getElementById('plugin-host'), (tab, plugin) => {
     return new Promise((resolve,reject) => {
       if (!Number.isSafeInteger(tab) || !state.ready) {reject(Error('No connected workspace'));return;}
@@ -457,6 +550,12 @@ import {panelHost} from './panels.mjs';
       }
     });
   }, {
+    onActiveView: (available) => {
+      canvasAvailable = available;
+      canvasControls.hidden = !available;
+      if (!available) setCanvasFocus(false);
+    },
+    onMaximize: () => setCanvasFocus(!el.app.classList.contains('canvas-focus')),
     onShow: () => {
       setSidebarOpen(true, false);
       setSidebarTab("preview");
@@ -491,6 +590,7 @@ import {panelHost} from './panels.mjs';
     const slot = el.sidebar.querySelector('#sidebar-preview');
     const host = el.pluginHost;
     if (!slot || !host) return;
+    if (canvasControls.parentNode !== slot) slot.prepend(canvasControls);
     if (host.parentNode !== slot) slot.append(host);
     host.hidden = false;
     setSidebarTab(state.sidebarTab || 'files');
@@ -771,6 +871,7 @@ import {panelHost} from './panels.mjs';
   function setBusy(busy) {
     state.busy = busy;
     updateComposer();
+    syncCanvasNotice();
   }
 
   // -- transcript ---------------------------------------------------------
@@ -1735,6 +1836,7 @@ import {panelHost} from './panels.mjs';
   });
 
   function setSidebarTab(name) {
+    if (name !== 'preview') setCanvasFocus(false);
     state.sidebarTab = name;
     const tabs = el.sidebar.querySelectorAll("[data-sidebar-tab]");
     const panes = el.sidebar.querySelectorAll(".sidebar-panel");

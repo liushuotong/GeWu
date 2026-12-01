@@ -107,6 +107,14 @@ clickable scrim, and `Esc` closes an open drawer.
 
 ## Interaction
 
+Application Preview has an **Expand editor** control. It makes the application
+the main canvas without reloading its iframe. **Restore layout** returns the
+original sidebars and widths. Conversation can dock right (with a resizable
+divider), below as a compact composer, or stay hidden. Pending questions and
+**Stop conversation** remain reachable in the canvas toolbar. Narrow windows
+use the bottom dock without changing the saved right-dock preference. Widths
+and dock preference are remembered locally; refresh starts in the normal layout.
+
 | Control | Action |
 |---------|--------|
 | `Enter` | Send the prompt |
