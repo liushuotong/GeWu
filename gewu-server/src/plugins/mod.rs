@@ -431,7 +431,42 @@ impl PluginHost {
     }
 
     pub fn catalog(&self) -> Vec<Value> {
+        self.reconcile_installed();
         self.catalog_for(None)
+    }
+
+    /// Re-read CLI installs on each list; an mtime cache can miss an in-flight install.
+    pub(crate) fn reconcile_installed(&self) {
+        if !self.persist {
+            return;
+        }
+        let Some(root) = self.installation_root.as_deref() else {
+            return;
+        };
+        let Ok(installed) = state::StateStore::new(root).load() else {
+            return;
+        };
+        for (id, plugin_state) in &installed.plugins {
+            let Some(generation) = plugin_state
+                .active_generation
+                .as_ref()
+                .and_then(|release| plugin_state.generations.get(release))
+            else {
+                continue;
+            };
+            let wanted = root.join(&generation.package_path);
+            let current = self
+                .entries
+                .read()
+                .unwrap()
+                .get(id)
+                .map(|(entry, _)| entry.package.clone());
+            if current.as_ref() != Some(&wanted)
+                && let Err(error) = self.refresh_installation(id)
+            {
+                tracing::warn!(plugin = %id, %error, "could not load a newly installed generation");
+            }
+        }
     }
 
     fn catalog_for(&self, workspace: Option<&str>) -> Vec<Value> {
