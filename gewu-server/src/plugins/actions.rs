@@ -76,7 +76,9 @@ impl Record {
             })
             .take(8)
             .collect();
-        json!({"id":id,"instanceId":self.instance.activation.instance_id,"tool":self.tool,"status":self.status,"progress":self.progress,"context":self.context,"resources":resources})
+        gewu_core::redaction::redact_value(
+            json!({"id":id,"instanceId":self.instance.activation.instance_id,"tool":self.tool,"status":self.status,"progress":self.progress,"context":self.context,"resources":resources}),
+        )
     }
 }
 
@@ -486,7 +488,7 @@ impl PluginHost {
                         tokio::select! {
                             result = &mut work => break result,
                             Some(Event::Progress {message,..}) = events.recv() => {
-                                if let Some(record) = state.lock().unwrap().records.get_mut(&task_id) { record.progress = Some(clip(&message,1024)); }
+                                 if let Some(record) = state.lock().unwrap().records.get_mut(&task_id) { record.progress = Some(clip(&gewu_core::redaction::redact_text(&message),1024)); }
                             }
                         }
                     };
@@ -515,7 +517,7 @@ impl PluginHost {
                                 serde_json::to_value(output).unwrap()
                             }
                             Err(error) => {
-                                let message = error.to_string();
+                                let message = gewu_core::redaction::redact_text(&error.to_string());
                                 record.status = if message.starts_with("OUTCOME_UNKNOWN") {
                                     "unknown"
                                 } else {
@@ -524,6 +526,7 @@ impl PluginHost {
                                 json!({"ok":false,"error":{"code":if record.status == "unknown" {"OUTCOME_UNKNOWN"} else {"CALL_FAILED"},"message":clip(&message,2048),"retryable":false},"resources":[]})
                             }
                         };
+                        let output = gewu_core::redaction::redact_value(output);
                         let workspace = record.workspace.clone();
                         let owner = record.owner.clone();
                         let changes = output.get("changes").and_then(Value::as_array).cloned();
