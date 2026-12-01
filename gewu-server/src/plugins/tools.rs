@@ -718,9 +718,10 @@ async fn invoke(
         guard.adapter = None;
     }
     let output = output?;
-    let data = serde_json::to_value(output)?;
+    let data = gewu_core::redaction::redact_value(serde_json::to_value(output)?);
+    let app_context = gewu_core::redaction::redact_value(serde_json::to_value(&app_context)?);
     let mut metadata = data.clone();
-    metadata["context"] = serde_json::to_value(&app_context)?;
+    metadata["context"] = app_context.clone();
     let text = serde_json::to_string(&data)?;
     let mut result = ToolResult::new(
         tool,
