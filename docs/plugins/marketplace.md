@@ -36,6 +36,13 @@ The installer checks the selected runtime before activating it.
 Open is available once the installed release is enabled and its effective
 settings are valid. Runtime overrides are under Advanced.
 
+A plugin that is already installed shows the version it runs. When the catalog
+carries a newer compatible release the card reads `Update available · 0.2.8 →
+0.2.9` and the action becomes **Update to 0.2.9**: it is the same verified
+install, so the previous generation stays available for **Rollback**. Runtime
+selection still follows the release's signed plan and compatibility checks. A
+release older than the installed generation is labelled **Downgrade** instead.
+
 Use the first line of `releaseNotes` for a short statement of the plugin's
 purpose (for example, "Write research papers and export HTML/DOCX."). Put
 version-specific changes after a blank line; the card keeps the full notes in

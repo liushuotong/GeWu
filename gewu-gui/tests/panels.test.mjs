@@ -111,3 +111,20 @@ test('marketplace metadata exposes provider choices and installation state', () 
     'gewu-browser': {activeGeneration: 'gewu-browser-0.1.1'},
   }), 'Package installed · runtime not verified');
 });
+
+test('marketplace offers an update instead of a fresh install when a newer release exists', () => {
+  const installed = {manimble: {activeGeneration: 'manimble-0.2.8', runtime: {kind: 'managed'}}};
+  const releases = [
+    {plugin: 'manimble', releaseId: 'manimble-0.2.8', version: '0.2.8'},
+    {plugin: 'manimble', releaseId: 'manimble-0.2.9', version: '0.2.9'},
+  ];
+  assert.equal(marketplaceStatus(releases[1], installed, [], releases), 'Update available · 0.2.8 → 0.2.9');
+  const newer = {manimble: {activeGeneration: 'manimble-0.3.0'}};
+  assert.equal(marketplaceStatus(releases[1], newer, [], [...releases, {plugin: 'manimble', releaseId: 'manimble-0.3.0', version: '0.3.0'}]),
+    'Newer locally · 0.3.0');
+});
+
+test('update status falls back to the installed manifest when its generation has left the index', () => {
+  assert.equal(marketplaceStatus({plugin:'demo', releaseId:'demo-1.1.0', version:'1.1.0'},
+    {demo:{activeGeneration:'local-build'}}, [{id:'demo',version:'1.0.0'}]), 'Update available · 1.0.0 → 1.1.0');
+});

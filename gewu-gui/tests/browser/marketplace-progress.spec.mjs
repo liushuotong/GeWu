@@ -1,7 +1,7 @@
 import {test, expect} from '@playwright/test';
 import {readFile} from 'node:fs/promises';
 
-async function mount(page, restore = false) {
+async function mount(page, {restore = false, releases, installed, plugins} = {}) {
   await page.route('http://marketplace.test/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/') return route.fulfill({contentType:'text/html', body:'<div id="root"></div>'});
@@ -9,21 +9,21 @@ async function mount(page, restore = false) {
     await route.fulfill({contentType:'text/javascript', body:await readFile(new URL(`../../assets${path}`, import.meta.url), 'utf8')});
   });
   await page.goto('http://marketplace.test/');
-  await page.evaluate(async restore => {
+  await page.evaluate(async options => {
     const {panelHost} = await import('/panels.mjs');
     window.reports = [];
     window.installs = [];
     window.finished = false;
-    if (restore) localStorage.setItem('gewu.marketplace.install.v1:' + JSON.stringify(['w','s','demo','1.0.0','stable']), JSON.stringify({attemptId:'saved-attempt', startedAt:Date.now()}));
+    if (options.restore) localStorage.setItem('gewu.marketplace.install.v1:' + JSON.stringify(['w','s','demo','1.0.0','stable']), JSON.stringify({attemptId:'saved-attempt', startedAt:Date.now()}));
     const host = panelHost(document.getElementById('root'), async (_tab, action) => {
-      if (action.action === 'list') return {plugins:window.finished ? [{id:'demo',version:'1.0.0',configured:true,enabled:true}] : [], instances:[]};
-      if (action.action === 'marketplace_search') return {repository:'test', releases:[{plugin:'demo',releaseId:'demo-1.0.0',version:'1.0.0',channel:'stable'}]};
-      if (action.action === 'marketplace_install') return new Promise((resolve,reject) => window.installs.push({resolve,reject}));
+      if (action.action === 'list') return {plugins:options.plugins ?? (window.finished ? [{id:'demo',version:'1.0.0',configured:true,enabled:true}] : []), instances:[]};
+      if (action.action === 'marketplace_search') return {repository:'test', installed:options.installed ?? {}, releases:options.releases ?? [{plugin:'demo',releaseId:'demo-1.0.0',version:'1.0.0',channel:'stable'}]};
+      if (action.action === 'marketplace_install') return new Promise((resolve,reject) => window.installs.push({args:action,resolve,reject}));
       if (action.action === 'marketplace_install_report') return new Promise((resolve,reject) => window.reports.push({resolve,reject,attemptId:action.attemptId}));
       return {};
     });
     await host.switchTab({id:'a', workspace:'w', session_id:'s'});
-  }, restore);
+  }, {restore, releases, installed, plugins});
   await page.getByRole('button', {name:'Marketplace', exact:true}).click();
 }
 
@@ -47,7 +47,7 @@ test('report polling waits for the previous reply', async ({page}) => {
 });
 
 test('a restored failure keeps its repair controls and attempt identity', async ({page}) => {
-  await mount(page, true);
+  await mount(page, {restore:true});
   await page.waitForFunction(() => window.reports.length === 1);
   await page.evaluate(() => window.reports[0].resolve({report:{outcome:'failed',stage:'runtime_probe',error:'fixture probe failed'},markdown:'Pinned repair summary',detailsMarkdown:'Pinned repair details'}));
   await expect(page.getByRole('button', {name:'Retry', exact:true})).toBeEnabled();
@@ -79,9 +79,52 @@ test('an older install response cannot clear a newer retry', async ({page}) => {
 
 test('an expired missing report leaves an actionable retry', async ({page}) => {
   await page.clock.install();
-  await mount(page, true);
+  await mount(page, {restore:true});
   await page.clock.runFor(31 * 60 * 1000);
   await page.evaluate(() => window.reports[0].reject(Error('install report not found')));
   await expect(page.getByRole('button', {name:'Retry', exact:true})).toBeEnabled();
   await expect(page.getByRole('button', {name:'View details', exact:true})).toBeVisible();
+});
+
+test('an installed plugin offers the update it can install', async ({page}) => {
+  await mount(page, {
+    releases: [
+      {plugin:'demo', releaseId:'demo-1.0.0', version:'1.0.0', channel:'stable'},
+      {plugin:'demo', releaseId:'demo-1.1.0', version:'1.1.0', channel:'stable'},
+    ],
+    installed: {demo:{state:'installed', activeGeneration:'demo-1.0.0', runtime:{kind:'managed'}}},
+    plugins: [{id:'demo', version:'1.0.0', configured:true, enabled:true}],
+  });
+  await expect(page.locator('.plugin-badge')).toHaveText('Update available · 1.0.0 → 1.1.0');
+  const update = page.getByRole('button', {name:'Update to 1.1.0', exact:true});
+  await expect(update).toBeVisible();
+  await update.click();
+  await page.waitForFunction(() => window.installs.length === 1);
+  expect(await page.evaluate(() => window.installs[0].args.version)).toBe('1.1.0');
+  expect(await page.evaluate(() => window.installs[0].args.runtime)).toBe('auto');
+});
+
+test('a newer local generation labels the older catalog action as a downgrade', async ({page}) => {
+  await mount(page, {
+    installed: {demo:{state:'installed', activeGeneration:'local-build', runtime:{kind:'managed'}}},
+    plugins: [{id:'demo', version:'1.1.0', configured:true, enabled:true}],
+  });
+  await expect(page.locator('.plugin-badge')).toHaveText('Newer locally · 1.1.0');
+  const downgrade = page.getByRole('button', {name:'Downgrade to 1.0.0', exact:true});
+  await expect(downgrade).toHaveAttribute('title', /Rollback/);
+  await downgrade.click();
+  await page.waitForFunction(() => window.installs.length === 1);
+  expect(await page.evaluate(() => window.installs[0].args.version)).toBe('1.0.0');
+});
+
+test('an available update cannot bypass the target Host compatibility blocker', async ({page}) => {
+  await mount(page, {
+    releases: [{plugin:'demo', releaseId:'demo-1.1.0', version:'1.1.0', channel:'stable',
+      installCompatible:false, installBlocker:{message:'GeWu 0.1.7 does not meet this release Host requirement'}}],
+    installed: {demo:{state:'installed', activeGeneration:'local-build', runtime:{kind:'managed'}}},
+    plugins: [{id:'demo', version:'1.0.0', configured:true, enabled:true}],
+  });
+  await expect(page.getByRole('button', {name:'Update to 1.1.0', exact:true})).toBeDisabled();
+  await expect(page.locator('.plugin-card-status')).toContainText('GeWu 0.1.7');
+  expect(await page.evaluate(() => window.installs.length)).toBe(0);
 });

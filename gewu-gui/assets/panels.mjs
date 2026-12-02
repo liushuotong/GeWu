@@ -187,10 +187,22 @@ export function latestReleases(releases = []) {
   return [...selected.values()];
 }
 
-export function marketplaceStatus(release, installed = {}, catalog = []) {
+export function marketplaceStatus(release, installed = {}, catalog = [], releases = []) {
   const state = installed[release.plugin];
   if (state?.activeGeneration === release.releaseId) {
     return state.runtime?.kind ? `Installed · ${state.runtime.kind}` : 'Package installed · runtime not verified';
+  }
+  // The signed catalog carries the active generation's version too.
+  const active = state?.activeGeneration;
+  const current = active
+    ? (releases.find((item) => item.releaseId === active)?.version
+      ?? catalog.find((item) => item.id === release.plugin)?.version)
+    : undefined;
+  if (current && compareVersions(release.version, current) > 0) {
+    return `Update available · ${current} → ${release.version}`;
+  }
+  if (current && compareVersions(release.version, current) < 0) {
+    return `Newer locally · ${current}`;
   }
   const local = catalog.find((plugin) => plugin.id === release.plugin && plugin.version === release.version);
   return local ? `Installed locally · ${release.version}` : '';
@@ -485,12 +497,18 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
       for (const release of latest) {
         const row = node('div');
         row.className = 'plugin-row marketplace-card';
-        const statusText = marketplaceStatus(release, installed, catalog);
+        const statusText = marketplaceStatus(release, installed, catalog, data.releases);
         const state = installed[release.plugin];
         let selectedRuntime = state?.runtime;
+        const installedVersion = state?.activeGeneration
+          ? (data.releases.find((item) => item.releaseId === state.activeGeneration)?.version
+            ?? catalog.find((item) => item.id === release.plugin)?.version)
+          : undefined;
         const packageInstalled = state?.activeGeneration === release.releaseId
           || catalog.some((plugin) => plugin.id === release.plugin && plugin.version === release.version);
         const runtimeReady = state?.activeGeneration === release.releaseId && Boolean(state.runtime?.kind);
+        const updatable = !runtimeReady && Boolean(installedVersion) && compareVersions(release.version, installedVersion) > 0;
+        const downgrade = !runtimeReady && Boolean(installedVersion) && compareVersions(release.version, installedVersion) < 0;
         row.classList.toggle('is-installed', runtimeReady);
 
         const head = node('div');
@@ -499,7 +517,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
         title.className = 'plugin-card-title';
         title.append(node('strong', release.plugin), node('span', ` ${release.version}`), node('span', ` ${release.channel}`));
         const badge = node('span', statusText || 'Available');
-        badge.className = `plugin-badge${runtimeReady ? ' is-installed' : ''}`;
+        badge.className = `plugin-badge${runtimeReady ? ' is-installed' : updatable ? ' is-progress' : ''}`;
         head.append(title, badge);
         row.append(head);
         if (release.releaseNotes) {
@@ -756,7 +774,11 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
             pollInstall(job);
           }
         };
-        const install = button(runtimeReady ? 'Installed' : packageInstalled ? 'Install runtime' : 'Install', () => installRelease(runtimeSelect.value, attempt?.profile));
+        const install = button(runtimeReady ? 'Installed'
+          : updatable ? `Update to ${release.version}`
+          : downgrade ? `Downgrade to ${release.version}`
+          : packageInstalled ? 'Install runtime' : 'Install', () => installRelease(runtimeSelect.value, attempt?.profile));
+        if (downgrade) install.title = `Older than the ${installedVersion} installed now; Rollback is the safer path.`;
         install.className = runtimeReady ? 'installed' : 'primary';
         install.disabled = runtimeReady || Boolean(blocker);
         install.hidden = runtimeReady;
