@@ -43,6 +43,11 @@ install, so the previous generation stays available for **Rollback**. Runtime
 selection still follows the release's signed plan and compatibility checks. A
 release older than the installed generation is labelled **Downgrade** instead.
 
+Installation progress reports the current stage, live bytes and transfer speed
+while large artifacts download, the elapsed time, and the last line a slow
+installer (micromamba, pip) printed. Byte counts only exist during downloads;
+the other stages are stage-based, not a time estimate.
+
 Use the first line of `releaseNotes` for a short statement of the plugin's
 purpose (for example, "Write research papers and export HTML/DOCX."). Put
 version-specific changes after a blank line; the card keeps the full notes in

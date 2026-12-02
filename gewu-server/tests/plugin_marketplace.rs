@@ -17,6 +17,116 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
+
+#[derive(Clone)]
+struct SlowStream {
+    bytes: Arc<Vec<u8>>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+async fn slow_stream(State(state): State<SlowStream>, headers: HeaderMap) -> Response {
+    let range = headers
+        .get("range")
+        .and_then(|value| value.to_str().ok())
+        .unwrap();
+    let (start, end) = range
+        .strip_prefix("bytes=")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let start: usize = start.parse().unwrap();
+    let end = end.parse::<usize>().unwrap().min(state.bytes.len() - 1);
+    let body = state.bytes[start..=end].to_vec();
+    let total = state.bytes.len();
+    let stream = stream::unfold(
+        (body, 0usize, state.resume),
+        move |(body, at, resume)| async move {
+            if at >= body.len() {
+                return None;
+            }
+            if start == 0 && at == 4 * 1024 * 1024 {
+                resume.notified().await;
+            }
+            let next = (at + 4 * 1024 * 1024).min(body.len());
+            Some((
+                Ok::<_, std::io::Error>(body[at..next].to_vec()),
+                (body, next, resume),
+            ))
+        },
+    );
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [("content-range", format!("bytes {start}-{end}/{total}"))],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn a_slow_download_reports_bytes_before_the_first_range_finishes() {
+    let bytes = vec![7u8; 40 * 1024 * 1024];
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let state = SlowStream {
+        bytes: Arc::new(bytes.clone()),
+        resume: resume.clone(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let artifact = Artifact {
+        url: format!("http://{}/artifact", listener.local_addr().unwrap()),
+        sha256: sha256_bytes(&bytes),
+        bytes: bytes.len() as u64,
+    };
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/artifact", get(slow_stream))
+                .with_state(state),
+        )
+        .into_future(),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let store = ArtifactStore::new(temp.path().join("store"));
+    let client = MarketplaceClient::new(repository().0, temp.path());
+    let mut report = Attempt::start(
+        &root,
+        None,
+        serde_json::json!({"plugin":"demo"}),
+        None,
+        &root,
+    )
+    .unwrap();
+    let attempt = report.id().to_string();
+    report.stage("runtime_download");
+    let total = artifact.bytes;
+    let download = tokio::spawn(async move {
+        let path = client
+            .download_artifact(&artifact, &store, Some(&mut report))
+            .await
+            .unwrap();
+        std::fs::read(path).unwrap().len() as u64
+    });
+    let partial = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let reading = diagnostics::read(&root, &attempt, None).unwrap();
+            let completed = reading["report"]["progress"]["completedBytes"]
+                .as_u64()
+                .unwrap_or(0);
+            if completed > 0 {
+                break completed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    resume.notify_one();
+    assert_eq!(download.await.unwrap(), total);
+    server.abort();
+    let partial = partial.expect("no byte progress before the first range completed");
+    assert!(partial <= 4 * 1024 * 1024);
+}
 
 fn repository() -> (MarketplaceRepository, Vec<u8>, Vec<u8>) {
     let seed = [7u8; 32];

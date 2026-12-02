@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -31,6 +31,8 @@ pub struct Attempt {
     unavailable: bool,
     provider: Option<Value>,
     tail: String,
+    /// Last persisted sample, to bound report writes during socket reads.
+    progress_at: Option<(u64, Instant)>,
 }
 
 impl Attempt {
@@ -67,6 +69,7 @@ impl Attempt {
             unavailable: false,
             provider: None,
             tail: String::new(),
+            progress_at: None,
             report: json!({
                 "schemaVersion":"gewu.install-report/v1", "attemptId":id.to_string(),
                 "origin": if owner.is_some() {"gui"} else {"cli"}, "owner":owner,
@@ -116,18 +119,45 @@ impl Attempt {
     pub fn stage(&mut self, stage: &str) {
         self.report["stage"] = json!(stage);
         self.report["progress"] = Value::Null;
+        self.report["activity"] = Value::Null;
+        self.progress_at = None;
         self.save();
     }
 
     pub fn progress(&mut self, completed: u64, total: u64) {
         if total == 0 {
             self.report["progress"] = Value::Null;
-        } else {
-            self.report["progress"] = json!({
-                "completedBytes": completed.min(total),
-                "totalBytes": total,
-            });
+            self.progress_at = None;
+            self.save();
+            return;
         }
+        let completed = completed.min(total);
+        let now = Instant::now();
+        // Persist once a second or per mebibyte, and always at the end.
+        if completed < total
+            && self.progress_at.is_some_and(|(bytes, at)| {
+                completed.saturating_sub(bytes) < 1 << 20
+                    && now.duration_since(at) < Duration::from_secs(1)
+            })
+        {
+            return;
+        }
+        self.report["progress"] = json!({
+            "completedBytes": completed,
+            "totalBytes": total,
+        });
+        self.progress_at = Some((completed, now));
+        self.save();
+    }
+
+    /// Latest bounded, redacted line from a slow installer.
+    pub fn activity(&mut self, line: &str) {
+        let redacted = redact(line.trim());
+        let line = bounded(&redacted, 200).to_string();
+        if line.is_empty() || self.report["activity"].as_str() == Some(line.as_str()) {
+            return;
+        }
+        self.report["activity"] = json!(line);
         self.save();
     }
 
@@ -692,11 +722,27 @@ async fn drain(
     output: &mut Vec<u8>,
     truncated: &mut bool,
     cap: usize,
+    mut activity: Option<&mut Attempt>,
 ) -> std::io::Result<()> {
     let mut chunk = [0; 8192];
+    let mut pending = Vec::new();
+    let mut discarding = false;
+    let mut latest = None;
+    let mut reported = Instant::now() - Duration::from_secs(5);
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
+            if let Some(attempt) = activity {
+                if !discarding && !pending.is_empty() {
+                    let line = String::from_utf8_lossy(&pending);
+                    if !line.trim().is_empty() {
+                        latest = Some(line.into_owned());
+                    }
+                }
+                if let Some(latest) = latest {
+                    attempt.activity(&latest);
+                }
+            }
             return Ok(());
         }
         let overflow = (output.len() + n).saturating_sub(cap);
@@ -706,6 +752,35 @@ async fn drain(
             *truncated = true;
         }
         output.extend_from_slice(&chunk[..n]);
+        let Some(attempt) = activity.as_deref_mut() else {
+            continue;
+        };
+        for &byte in &chunk[..n] {
+            if matches!(byte, b'\n' | b'\r') {
+                if !discarding {
+                    let line = String::from_utf8_lossy(&pending);
+                    if !line.trim().is_empty() {
+                        latest = Some(line.into_owned());
+                    }
+                }
+                pending.clear();
+                discarding = false;
+            } else if !discarding {
+                // A suffix may have lost its credential marker: skip oversized lines.
+                if pending.len() == chunk.len() {
+                    pending.clear();
+                    discarding = true;
+                } else {
+                    pending.push(byte);
+                }
+            }
+        }
+        if reported.elapsed() >= Duration::from_millis(300)
+            && let Some(latest) = latest.take()
+        {
+            attempt.activity(&latest);
+            reported = Instant::now();
+        }
     }
 }
 
@@ -737,11 +812,13 @@ pub(crate) async fn run(
     } else {
         TAIL_LIMIT
     };
+    // stderr carries installer progress; only that drain borrows the report.
+    let mut live = attempt.take();
     let result = timeout(deadline, async {
         let (status, _, _) = tokio::try_join!(
             child.wait(),
-            drain(stdout, &mut out, &mut out_cut, cap),
-            drain(stderr, &mut err, &mut err_cut, cap)
+            drain(stdout, &mut out, &mut out_cut, cap, None),
+            drain(stderr, &mut err, &mut err_cut, cap, live.as_deref_mut())
         )?;
         Ok::<_, std::io::Error>(status)
     })
@@ -767,7 +844,7 @@ pub(crate) async fn run(
     };
     let out = captured(&out, out_cut);
     let err = captured(&err, err_cut);
-    if let Some(attempt) = attempt.as_mut() {
+    if let Some(attempt) = live.as_mut() {
         let offset = attempt.bytes;
         attempt.output(&format!("{name} stdout"), &out);
         attempt.output(&format!("{name} stderr"), &err);
@@ -820,6 +897,137 @@ mod tests {
                 .contains("dependency missing")
         );
         assert!(!r.to_string().contains("user:password"));
+    }
+
+    #[tokio::test]
+    async fn slow_installers_report_live_activity_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut attempt = Attempt::start(root, None, json!({"plugin":"demo"}), None, root).unwrap();
+        attempt.stage("runtime_acquisition");
+        let mut child = Command::new("sh");
+        child.arg("-c").arg("printf 'Downloading torch 45%%\\r' >&2; printf 'Downloading torch 90%%\\r' >&2; exit 0");
+        run(
+            child,
+            Duration::from_secs(10),
+            "pip install",
+            Some(&mut attempt),
+        )
+        .await
+        .unwrap();
+        let reading = read(root, attempt.id(), None).unwrap();
+        assert_eq!(reading["report"]["activity"], "Downloading torch 90%");
+    }
+
+    #[tokio::test]
+    async fn activity_survives_long_unicode_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut attempt = Attempt::start(root, None, json!({"plugin":"demo"}), None, root).unwrap();
+        let input = format!("{}\nDownloading torch 90%\n", "中".repeat(3000));
+        drain(
+            input.as_bytes(),
+            &mut Vec::new(),
+            &mut false,
+            TAIL_LIMIT * 2,
+            Some(&mut attempt),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(root, attempt.id(), None).unwrap()["report"]["activity"],
+            "Downloading torch 90%"
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_does_not_expose_the_suffix_of_an_oversized_credential_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut attempt = Attempt::start(root, None, json!({"plugin":"demo"}), None, root).unwrap();
+        attempt.activity("Preparing dependencies");
+        let input = format!("token={}\n", "X".repeat(17000));
+        drain(
+            input.as_bytes(),
+            &mut Vec::new(),
+            &mut false,
+            TAIL_LIMIT * 4,
+            Some(&mut attempt),
+        )
+        .await
+        .unwrap();
+        let reading = read(root, attempt.id(), None).unwrap();
+        assert!(!reading.to_string().contains("XXXX"));
+        assert_eq!(reading["report"]["activity"], "Preparing dependencies");
+    }
+
+    #[tokio::test]
+    async fn activity_flushes_the_latest_split_line_when_the_installer_finishes() {
+        use tokio::io::AsyncWriteExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut attempt = Attempt::start(root, None, json!({"plugin":"demo"}), None, root).unwrap();
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let writing = tokio::spawn(async move {
+            writer
+                .write_all(b"Downloading torch 45%\rDownloading torch 90%")
+                .await
+                .unwrap();
+        });
+        drain(
+            reader,
+            &mut Vec::new(),
+            &mut false,
+            TAIL_LIMIT,
+            Some(&mut attempt),
+        )
+        .await
+        .unwrap();
+        writing.await.unwrap();
+        assert_eq!(
+            read(root, attempt.id(), None).unwrap()["report"]["activity"],
+            "Downloading torch 90%"
+        );
+    }
+
+    #[test]
+    fn activity_is_redacted_bounded_and_cleared_at_the_next_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut attempt = Attempt::start(root, None, json!({"plugin":"demo"}), None, root).unwrap();
+        attempt.activity(&format!(
+            "https://user:private-credential@example.org/install {}",
+            "中".repeat(300)
+        ));
+        let reading = read(root, attempt.id(), None).unwrap();
+        assert!(!reading.to_string().contains("private-credential"));
+        assert!(reading["report"]["activity"].as_str().unwrap().len() <= 200);
+        attempt.stage("runtime_probe");
+        assert!(read(root, attempt.id(), None).unwrap()["report"]["activity"].is_null());
+    }
+
+    #[test]
+    fn byte_progress_is_throttled_and_the_final_offset_always_lands() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut attempt = Attempt::start(root, None, json!({"plugin":"demo"}), None, root).unwrap();
+        let id = attempt.id().to_string();
+        attempt.stage("runtime_download");
+        attempt.progress(1, 1000);
+        assert_eq!(
+            read(root, &id, None).unwrap()["report"]["progress"]["completedBytes"],
+            1
+        );
+        attempt.progress(2, 1000);
+        assert_eq!(
+            read(root, &id, None).unwrap()["report"]["progress"]["completedBytes"],
+            1
+        );
+        attempt.progress(1000, 1000);
+        assert_eq!(
+            read(root, &id, None).unwrap()["report"]["progress"]["completedBytes"],
+            1000
+        );
     }
 
     #[test]

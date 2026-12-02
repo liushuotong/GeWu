@@ -507,6 +507,7 @@ impl MarketplaceClient {
                     &partial.with_extension("json"),
                     &mut file,
                     &mut offset,
+                    report.as_deref_mut(),
                 )
                 .await
                 {
@@ -825,6 +826,7 @@ fn retryable(error: &MarketplaceError) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_chunk(
     client: &reqwest::Client,
     url: &str,
@@ -833,6 +835,7 @@ async fn fetch_chunk(
     receipt: &Path,
     file: &mut File,
     offset: &mut u64,
+    mut report: Option<&mut Attempt>,
 ) -> Result<(), MarketplaceError> {
     use std::io::{Seek, SeekFrom, Write};
     let start = *offset;
@@ -890,6 +893,9 @@ async fn fetch_chunk(
         }
         file.write_all(&chunk)
             .map_err(|error| MarketplaceError::Cache(error.to_string()))?;
+        if let Some(report) = report.as_deref_mut() {
+            report.progress(start + received, total);
+        }
     }
     if received != expected {
         return Err(MarketplaceError::Network(format!(

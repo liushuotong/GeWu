@@ -86,6 +86,65 @@ test('an expired missing report leaves an actionable retry', async ({page}) => {
   await expect(page.getByRole('button', {name:'View details', exact:true})).toBeVisible();
 });
 
+test('a slow runtime download shows live bytes, speed and time left', async ({page}) => {
+  await page.clock.install();
+  await mount(page);
+  await page.getByRole('button', {name:'Install', exact:true}).click();
+  await page.waitForFunction(() => window.reports.length === 1);
+  await page.evaluate(() => window.reports[0].resolve({report:{outcome:'running', stage:'runtime_download',
+    startedAt:new Date(Date.now() - 5000).toISOString(),
+    progress:{completedBytes:100 * 1024 * 1024, totalBytes:400 * 1024 * 1024},
+    activity:'Downloading torch 30%'}}));
+  await expect(page.locator('.plugin-card-status')).toContainText('100 MB / 400 MB');
+  await expect(page.locator('.plugin-card-status')).toContainText('Downloading torch 30%');
+  await expect(page.locator('.plugin-card-status')).toContainText('5s elapsed');
+  await expect(page.locator('progress')).toHaveAttribute('aria-valuetext', /100 MB \/ 400 MB/);
+
+  await page.clock.runFor(1600);
+  await page.waitForFunction(() => window.reports.length === 2);
+  await page.evaluate(() => window.reports[1].resolve({report:{outcome:'running', stage:'runtime_download',
+    startedAt:new Date(Date.now() - 6600).toISOString(),
+    progress:{completedBytes:200 * 1024 * 1024, totalBytes:400 * 1024 * 1024}}}));
+  await expect(page.locator('.plugin-card-status')).toContainText('200 MB / 400 MB');
+  await expect(page.locator('.plugin-card-status')).toContainText('MB/s');
+  await expect(page.locator('.plugin-card-status')).toContainText('left');
+});
+
+test('a managed runtime install names the phase and its slowest step', async ({page}) => {
+  await page.clock.install();
+  await mount(page);
+  await page.getByRole('button', {name:'Install', exact:true}).click();
+  await page.waitForFunction(() => window.reports.length === 1);
+  await page.evaluate(() => window.reports[0].resolve({report:{outcome:'running', stage:'runtime_acquisition',
+    startedAt:new Date(Date.now() - 90_000).toISOString(), activity:'Downloading torch 61%'}}));
+  await expect(page.locator('.plugin-card-status')).toContainText('Installing runtime (micromamba / pip)');
+  await expect(page.locator('.plugin-card-status')).toContainText('Downloading torch 61%');
+  await expect(page.locator('.plugin-card-status')).toContainText('1m 30s elapsed');
+  await expect(page.locator('progress')).toHaveAttribute('aria-valuetext', /micromamba/);
+});
+
+test('transfer estimates do not mix phases, restarted offsets or different artifact totals', async ({page}) => {
+  await page.clock.install();
+  await mount(page);
+  await page.getByRole('button', {name:'Install', exact:true}).click();
+  const cases = [
+    {stage:'package_download', completed:50, total:100, rate:false},
+    {stage:'runtime_download', completed:100, total:400, rate:false},
+    {stage:'runtime_download', completed:200, total:400, rate:true},
+    {stage:'runtime_download', completed:20, total:400, rate:false},
+    {stage:'runtime_download', completed:40, total:800, rate:false},
+  ];
+  for (const [index, fixture] of cases.entries()) {
+    if (index) await page.clock.runFor(1600);
+    await page.waitForFunction(count => window.reports.length === count, index + 1);
+    await page.evaluate(({index, fixture}) => window.reports[index].resolve({report:{outcome:'running',
+      stage:fixture.stage, progress:{completedBytes:fixture.completed * 1024 * 1024, totalBytes:fixture.total * 1024 * 1024}}}), {index, fixture});
+    await expect(page.locator('.plugin-card-status')).toContainText(`${fixture.completed} MB / ${fixture.total} MB`);
+    if (fixture.rate) await expect(page.locator('.plugin-card-status')).toContainText('MB/s');
+    else await expect(page.locator('.plugin-card-status')).not.toContainText('MB/s');
+  }
+});
+
 test('an installed plugin offers the update it can install', async ({page}) => {
   await mount(page, {
     releases: [

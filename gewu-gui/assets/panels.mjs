@@ -33,6 +33,8 @@ const INSTALL_RANGES = {
   package_download: [10, 25],
   runtime_download: [25, 75],
   artifact_verify: [75, 80],
+  // Managed environment installers have no byte totals.
+  runtime_acquisition: [80, 80],
   extract: [80, 86],
   runtime_preparation: [86, 92],
   runtime_probe: [92, 98],
@@ -46,6 +48,7 @@ const INSTALL_LABELS = {
   package_download: 'Downloading plugin',
   runtime_download: 'Downloading runtime',
   artifact_verify: 'Verifying artifacts',
+  runtime_acquisition: 'Installing runtime (micromamba / pip)',
   extract: 'Unpacking',
   runtime_preparation: 'Preparing runtime',
   runtime_probe: 'Checking plugin operation',
@@ -67,7 +70,56 @@ export function installProgress(report = {}) {
       label: INSTALL_LABELS[stage] ?? 'Installing',
     };
   }
-  return {indeterminate: ['package_download', 'runtime_download'].includes(stage), value: range[0], label: INSTALL_LABELS[stage] ?? 'Installing'};
+  return {indeterminate: ['package_download', 'runtime_download', 'runtime_acquisition'].includes(stage), value: range[0], label: INSTALL_LABELS[stage] ?? 'Installing'};
+}
+
+export function formatBytes(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let value = Math.max(0, Number(bytes) || 0);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return `${unit > 0 && value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
+export function formatDuration(ms) {
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return `${hours}h ${minutes}m`;
+  if (minutes) return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+  return `${seconds}s`;
+}
+
+/// Bytes per second over the sampled window, or null until two samples exist.
+export function transferRate(samples = []) {
+  if (samples.length < 2) return null;
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  const seconds = (last.at - first.at) / 1000;
+  if (!(seconds >= 0.5)) return null;
+  const bytes = last.completed - first.completed;
+  return bytes > 0 ? bytes / seconds : null;
+}
+
+/// Current bytes, speed, time left and the last installer activity.
+export function installDetail(report = {}, {startedAt, samples = []} = {}) {
+  const total = Number(report.progress?.totalBytes);
+  const completed = Number(report.progress?.completedBytes);
+  const bits = [];
+  if (Number.isFinite(total) && total > 0 && Number.isFinite(completed)) {
+    bits.push(`${formatBytes(completed)} / ${formatBytes(total)}`);
+    const rate = transferRate(samples);
+    if (rate > 0) {
+      bits.push(`${formatBytes(rate)}/s`);
+      const seconds = (total - completed) / rate;
+      if (seconds >= 1) bits.push(`~${formatDuration(seconds * 1000)} left`);
+    }
+  }
+  if (report.activity) bits.push(String(report.activity));
+  const elapsed = Number.isFinite(startedAt) ? Date.now() - startedAt : null;
+  if (elapsed != null && elapsed >= 1000) bits.push(`${formatDuration(elapsed)} elapsed`);
+  return bits.join(' · ');
 }
 
 
@@ -611,10 +663,14 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
             try { localStorage.removeItem(jobKey); } catch {}
           }
         };
-        const setInstallProgress = (report) => {
+        const setInstallProgress = (job, report) => {
           const state = installProgress(report);
           progress.hidden = false;
-          progress.setAttribute('aria-valuetext', `${state.label}; stage-based progress, not a time estimate`);
+          const startedAt = Date.parse(report.startedAt);
+          const detail = installDetail(report, {startedAt, samples: job.samples});
+          progress.setAttribute('aria-valuetext', detail
+            ? `${state.label}; ${detail}`
+            : `${state.label}; stage-based progress, not a time estimate`);
           if (state.indeterminate) {
             progress.removeAttribute('value');
             progress.dataset.kind = 'indeterminate';
@@ -622,7 +678,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
             progress.value = state.value;
             delete progress.dataset.kind;
           }
-          if (state.label) setStatus(`${state.label}…`, 'progress');
+          if (state.label) setStatus(`${state.label}…${detail ? ` ${detail}` : ''}`, 'progress');
         };
         const showInstallFailure = (job, response) => {
           const {outcome, stage, error: cause} = response?.report ?? {};
@@ -709,7 +765,19 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
             clearTimeout(job.timer);
             if (report.outcome === 'succeeded') await showInstalled(job);
             else showInstallFailure(job, response);
-          } else setInstallProgress(report);
+          } else {
+            const completed = Number(report.progress?.completedBytes);
+            const total = Number(report.progress?.totalBytes);
+            if (job.stage !== report.stage || job.total !== total || completed < job.samples.at(-1)?.completed) job.samples = [];
+            job.stage = report.stage;
+            job.total = total;
+            if (Number.isFinite(completed) && total > 0) {
+              const at = Date.now();
+              job.samples = [...(job.samples ?? []), {at, completed}]
+                .filter((sample) => at - sample.at <= 15000);
+            }
+            setInstallProgress(job, report);
+          }
         };
         const pollInstall = async job => {
           if (!current(job) || job.settled || job.polling) return;
@@ -734,7 +802,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
         };
         const watchInstall = saved => {
           attempt?.cancel();
-          const job = {...saved, settled:false, cancelled:false, polling:false};
+          const job = {...saved, settled:false, cancelled:false, polling:false, samples:[]};
           job.cancel = () => {
             job.cancelled = true;
             clearTimeout(job.timer);

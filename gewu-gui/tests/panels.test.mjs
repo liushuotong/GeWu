@@ -62,6 +62,33 @@ test('install progress uses real download bytes inside the runtime phase', () =>
   assert.equal(installProgress({stage: 'registry_refresh'}).value, 100);
 });
 
+test('a managed runtime install names the slow micromamba/pip phase', () => {
+  const state = installProgress({stage: 'runtime_acquisition'});
+  assert.equal(state.indeterminate, true);
+  assert.match(state.label, /micromamba \/ pip/);
+});
+
+test('installation detail shows live bytes, speed and what the installer is doing', () => {
+  assert.equal(typeof panels.installDetail, 'function');
+  const startedAt = 1_000_000;
+  const realNow = Date.now;
+  Date.now = () => startedAt + 90_000;
+  try {
+    const samples = [{at: startedAt + 80_000, completed: 100 * 1024 * 1024}, {at: startedAt + 90_000, completed: 300 * 1024 * 1024}];
+    const detail = panels.installDetail({stage:'runtime_download',
+      progress:{completedBytes:300 * 1024 * 1024, totalBytes:500 * 1024 * 1024},
+      activity:'Downloading torch 61%'}, {startedAt, samples});
+    assert.match(detail, /300 MB \/ 500 MB/);
+    assert.match(detail, /20 MB\/s/);
+    assert.match(detail, /~10s left/);
+    assert.match(detail, /Downloading torch 61%/);
+    assert.match(detail, /1m 30s elapsed/);
+  } finally { Date.now = realNow; }
+  assert.equal(panels.formatBytes(1536), '1.5 KB');
+  assert.equal(panels.formatDuration(3_725_000), '1h 2m');
+  assert.equal(panels.transferRate([{at:0, completed:1000}]), null);
+});
+
 test('workspace and conversation delimiters do not alias saved panel state', () => {
   assert.notEqual(dismissedKey(scope('a:b', 'c')), dismissedKey(scope('a', 'b:c')));
   assert.notEqual(dismissedKey(scope('a', 's1')), dismissedKey(scope('a', 's2')));
