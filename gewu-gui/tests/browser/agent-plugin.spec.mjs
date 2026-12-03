@@ -58,6 +58,7 @@ test('a conversation opens the application in Preview without manual setup', asy
     await page.goto(fixture.url);
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.fill('Please open the demo');
     await prompt.press('Enter');
     // The agent's plugin_open reaches the same host action the panel uses, so
