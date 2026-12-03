@@ -469,3 +469,22 @@ fn test_file_attachment() {
     assert_eq!(attachment.mime.unwrap(), "text/plain");
     assert_eq!(attachment.size, 1024);
 }
+
+#[tokio::test]
+async fn progress_sink_redacts_direct_and_raw_events() {
+    use gewu_core::types::ProgressSink;
+    gewu_core::redaction::register_secret("canary-progress-secret");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink = ProgressSink::new("probe", tx);
+    sink.send("status canary-progress-secret");
+    sink.send_event(AgentEvent::ToolProgress {
+        tool: "probe".into(),
+        message: "raw canary-progress-secret".into(),
+    });
+    for expected in ["status [redacted]", "raw [redacted]"] {
+        match rx.recv().await.unwrap() {
+            AgentEvent::ToolProgress { message, .. } => assert_eq!(message, expected),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+}

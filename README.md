@@ -107,3 +107,38 @@ the left sidebar. Each session remembers its root across restarts; switching
 is rejected while a turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
+
+### Application plugins
+
+Open **PREVIEW** in the right sidebar to manage application plugins, view their
+panels and browse the signed Marketplace. The build agent can discover and call
+opened applications; the plan profile keeps its existing tool policy.
+
+See [installation](docs/plugins/installation.md), the
+[adapter protocol](docs/plugins/protocol-v1.md) and
+[authoring guide](docs/plugins/authoring.md).
+
+## Verify
+
+Use Rust 1.96.0, Python 3.11+ with `jsonschema`, Node.js and Playwright Chromium:
+
+```sh
+npm --prefix gewu-gui/tests/browser ci
+(cd gewu-gui/tests/browser && npx playwright install chromium)
+export RUSTUP_TOOLCHAIN=1.96.0
+cargo fmt --all --check
+bash -n install.sh
+cargo build --workspace --locked
+test_home=$(mktemp -d)
+CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$test_home" cargo test --workspace --locked
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s sdk/python -p 'test_*.py'
+node --test gewu-gui/tests/panels.test.mjs gewu-gui/tests/plugin_app_bridge.test.mjs
+npm --prefix gewu-gui/tests/browser test
+```
+
+This runs workspace tests, adapter contracts and fixture browser tests. Release
+packers and isolated-install acceptance live in the Marketplace repository.
+The disposable test HOME keeps personal plugin installations out of the fixtures.
+Real application packages and native runtimes use the separate
+[application gate](docs/plugins/compatibility.md).

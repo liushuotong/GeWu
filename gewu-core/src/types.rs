@@ -304,6 +304,12 @@ pub enum AgentEvent {
     },
     /// An error occurred during agent execution.
     Error { error: String },
+    /// The run was stopped by its owner instead of finishing or failing.
+    ///
+    /// The agent loop itself never emits this: cancelling means dropping the
+    /// stream. A host that owns the cancellation token emits it so the
+    /// frontend can distinguish "stopped by the user" from a real error.
+    Cancelled { reason: String },
 }
 
 impl AgentEvent {
@@ -619,13 +625,20 @@ impl ProgressSink {
     pub fn send(&self, message: impl Into<String>) {
         let _ = self.sender.send(AgentEvent::ToolProgress {
             tool: self.tool.clone(),
-            message: message.into(),
+            message: crate::redaction::redact_text(&message.into()),
         });
     }
 
     /// Sends a raw event on the tool's channel. Used for events tied to the
     /// tool call that are not plain progress text.
     pub fn send_event(&self, event: AgentEvent) {
+        let event = match event {
+            AgentEvent::ToolProgress { tool, message } => AgentEvent::ToolProgress {
+                tool,
+                message: crate::redaction::redact_text(&message),
+            },
+            other => other,
+        };
         let _ = self.sender.send(event);
     }
 }

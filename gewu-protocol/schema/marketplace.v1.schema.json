@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:gewu:marketplace:v1",
+  "$ref": "#/$defs/SignedMarketplaceIndex",
+  "$defs": {
+    "Version": {"const": "gewu.marketplace/v1"},
+    "Signature": {"type": "object", "additionalProperties": false, "required": ["algorithm", "keyId", "value"], "properties": {
+      "algorithm": {"const": "ed25519"},
+      "keyId": {"type": "string", "minLength": 1},
+      "value": {"type": "string", "minLength": 1}
+    }},
+    "Index": {"type": "object", "additionalProperties": false, "required": ["schemaVersion", "repository", "generatedAt", "expiresAt", "keyId", "releases"], "properties": {
+      "schemaVersion": {"$ref": "#/$defs/Version"},
+      "repository": {"type": "string", "minLength": 1},
+      "generatedAt": {"type": "string", "minLength": 1},
+      "expiresAt": {"type": "string", "minLength": 1},
+      "keyId": {"type": "string", "minLength": 1},
+      "releases": {"type": "array", "items": {"$ref": "urn:gewu:release:v1"}}
+    }},
+    "SignedMarketplaceIndex": {"type": "object", "additionalProperties": false, "required": ["index", "signature"], "properties": {
+      "index": {"$ref": "#/$defs/Index"},
+      "signature": {"$ref": "#/$defs/Signature"}
+    }}
+  }
+}
