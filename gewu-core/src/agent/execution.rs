@@ -251,6 +251,7 @@ pub(super) fn normalize_tool_result(
     };
     let finish = AgentEvent::ToolFinish {
         tool: tool_name.clone(),
+        invocation_id: None,
         title: result.title,
         output: result.output.clone(),
         metadata: result.metadata,
@@ -269,6 +270,7 @@ pub(super) fn normalize_tool_result(
         finish,
         message: Message::Tool {
             tool_call_id: call.id.clone(),
+            invocation_id: None,
             tool_name: Some(tool_name),
             content,
             media,
@@ -554,11 +556,11 @@ mod tests {
             let normalized = normalize_tool_result(&call("tool", "{}"), Some(Ok(result)));
             assert!(normalized.error.is_none());
             assert!(
-                matches!(normalized.finish, AgentEvent::ToolFinish { tool, title, output: raw, metadata }
+                matches!(normalized.finish, AgentEvent::ToolFinish { tool, title, output: raw, metadata, .. }
                 if tool == "tool" && title == "image title" && raw == output && metadata["key"] == 1)
             );
             assert!(
-                matches!(normalized.message, Message::Tool { tool_call_id, tool_name, content, media }
+                matches!(normalized.message, Message::Tool { tool_call_id, tool_name, content, media, .. }
                 if tool_call_id == "id" && tool_name.as_deref() == Some("tool") && content == expected
                 && matches!(media.last(), Some(ContentPart::Image { data, .. }) if data == "ZmFrZQ=="))
             );

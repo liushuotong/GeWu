@@ -35,15 +35,17 @@ pub(crate) struct Call {
 struct ScriptedLlm {
     response: String,
     fail_stream: bool,
+    requests: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 
 #[async_trait::async_trait]
 impl LlmProvider for ScriptedLlm {
     fn build(
         &self,
-        _messages: &[Message],
+        messages: &[Message],
         _tools: &[Arc<dyn Tool>],
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+        self.requests.lock().unwrap().push(messages.to_vec());
         Ok(serde_json::json!({ "model": "mock" }))
     }
 
@@ -87,6 +89,7 @@ pub(crate) struct ScriptedFactory {
     fail_stream: Mutex<HashSet<String>>,
     sessions: AtomicUsize,
     pub(crate) calls: Mutex<Vec<Call>>,
+    pub(crate) requests: Arc<Mutex<Vec<Vec<Message>>>>,
     /// Currently executing agent calls (for concurrency assertions).
     pub(crate) running: Arc<AtomicUsize>,
     /// High-water mark of `running`.
@@ -102,6 +105,7 @@ impl ScriptedFactory {
             fail_stream: Mutex::new(HashSet::new()),
             sessions: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
+            requests: Arc::new(Mutex::new(Vec::new())),
             running: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
         }
@@ -160,6 +164,7 @@ impl ScriptedFactory {
             .llm(Arc::new(ScriptedLlm {
                 response,
                 fail_stream,
+                requests: self.requests.clone(),
             }))
             .build()
             .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
@@ -201,5 +206,116 @@ impl AgentFactory for ScriptedFactory {
             parent_session: parent_session.to_string(),
         });
         self.spawn(base, overrides, parent_session).await
+    }
+}
+
+/// A real agent/tool turn whose cooperative cleanup waits on an explicit barrier.
+#[derive(Default)]
+pub(crate) struct DrainingFactory {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub cleaning: Arc<tokio::sync::Notify>,
+    pub release: Arc<tokio::sync::Notify>,
+    pub cleaned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct ToolProvider(AtomicUsize);
+
+#[async_trait::async_trait]
+impl LlmProvider for ToolProvider {
+    fn build(
+        &self,
+        _: &[Message],
+        _: &[Arc<dyn Tool>],
+    ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+        Ok(serde_json::json!({}))
+    }
+    async fn send<'a>(
+        &'a self,
+        _: serde_json::Value,
+    ) -> Result<
+        BoxStream<'a, Result<ProviderEvent, Box<dyn Error + Send + Sync>>>,
+        Box<dyn Error + Send + Sync>,
+    > {
+        let events = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            vec![
+                ProviderEvent::ToolCallStart {
+                    id: "c".into(),
+                    name: "drain".into(),
+                },
+                ProviderEvent::ToolCallDelta {
+                    id: "c".into(),
+                    delta: "{}".into(),
+                },
+                ProviderEvent::Finish {
+                    reason: Some("tool_calls".into()),
+                },
+            ]
+        } else {
+            vec![ProviderEvent::Finish { reason: None }]
+        };
+        Ok(Box::pin(futures_util::stream::iter(
+            events.into_iter().map(Ok),
+        )))
+    }
+    async fn list_models(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        Ok(vec![])
+    }
+}
+
+struct DrainingTool {
+    entered: Arc<tokio::sync::Notify>,
+    cleaning: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    cleaned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Tool for DrainingTool {
+    fn name(&self) -> &str {
+        "drain"
+    }
+    fn description(&self) -> &str {
+        "cooperative cleanup fixture"
+    }
+    fn schema(&self) -> schemars::schema::RootSchema {
+        schemars::schema_for!(serde_json::Value)
+    }
+    async fn execute(
+        &self,
+        _: serde_json::Value,
+        ctx: &gewu_core::types::ToolContext,
+    ) -> Result<gewu_core::types::ToolResult, Box<dyn Error + Send + Sync>> {
+        self.entered.notify_one();
+        while !ctx.is_aborted() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.cleaning.notify_one();
+        self.release.notified().await;
+        self.cleaned.store(true, Ordering::SeqCst);
+        Ok(gewu_core::types::ToolResult::new("drain", "stopped"))
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentFactory for DrainingFactory {
+    async fn create(
+        &self,
+        _: &str,
+        _: Option<String>,
+        _: &str,
+    ) -> Result<(Agent, String), Box<dyn Error + Send + Sync>> {
+        let tool = DrainingTool {
+            entered: self.entered.clone(),
+            cleaning: self.cleaning.clone(),
+            release: self.release.clone(),
+            cleaned: self.cleaned.clone(),
+        };
+        Ok((
+            Agent::builder()
+                .llm(Arc::new(ToolProvider(AtomicUsize::new(0))))
+                .with_tools(vec![Arc::new(tool)])
+                .build()?,
+            "draining-session".into(),
+        ))
     }
 }

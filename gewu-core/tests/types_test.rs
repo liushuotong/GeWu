@@ -255,6 +255,7 @@ fn test_message_assistant_with_tool_calls() {
 #[test]
 fn test_message_tool() {
     let msg = Message::Tool {
+        invocation_id: None,
         tool_call_id: "call_123".to_string(),
         tool_name: Some("read_file".to_string()),
         content: "File contents".to_string(),
@@ -269,6 +270,7 @@ fn test_message_tool() {
         tool_name,
         content,
         media,
+        ..
     } = msg
     {
         assert_eq!(tool_call_id, "call_123");
@@ -334,11 +336,12 @@ fn test_agent_event_content_delta() {
 #[test]
 fn test_agent_event_tool_start() {
     let event = AgentEvent::ToolStart {
+        invocation_id: None,
         tool: "bash".to_string(),
         input: "{}".to_string(),
     };
 
-    if let AgentEvent::ToolStart { tool, input } = event {
+    if let AgentEvent::ToolStart { tool, input, .. } = event {
         assert_eq!(tool, "bash");
         assert_eq!(input, "{}");
     }
@@ -347,6 +350,7 @@ fn test_agent_event_tool_start() {
 #[test]
 fn test_agent_event_tool_finish() {
     let event = AgentEvent::ToolFinish {
+        invocation_id: None,
         tool: "bash".to_string(),
         title: "Directory listing".to_string(),
         output: "files...".to_string(),
@@ -358,6 +362,7 @@ fn test_agent_event_tool_finish() {
         title,
         output,
         metadata,
+        ..
     } = event
     {
         assert_eq!(tool, "bash");
@@ -382,6 +387,7 @@ fn test_agent_event_tool_finish_deserializes_legacy_shape() {
             title,
             output,
             metadata,
+            ..
         } => {
             assert_eq!(tool, "bash");
             assert!(title.is_empty());
@@ -478,6 +484,7 @@ async fn progress_sink_redacts_direct_and_raw_events() {
     let sink = ProgressSink::new("probe", tx);
     sink.send("status canary-progress-secret");
     sink.send_event(AgentEvent::ToolProgress {
+        invocation_id: None,
         tool: "probe".into(),
         message: "raw canary-progress-secret".into(),
     });

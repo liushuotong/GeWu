@@ -81,7 +81,7 @@ async fn run_agent(agent: &mut gewu_core::Agent, prompt: &str, inbox: &Steering)
                                 spinner_frame = 0;
                             }
                         }
-                        AgentEvent::ToolStart { tool, input } => {
+                        AgentEvent::ToolStart { tool, input, .. } => {
                             stop_spinner(&mut spinner_active, is_tty)?;
                             if tool == "bash"
                                 && let Some(command) = extract_bash_command(&input)
@@ -140,7 +140,7 @@ async fn run_agent(agent: &mut gewu_core::Agent, prompt: &str, inbox: &Steering)
                         // Live tool progress (e.g. a subagent's activity
                         // inside `task`): overwrite one dim line so long
                         // waits stay visible without stacking up output.
-                        AgentEvent::ToolProgress { tool: _, message } => {
+                        AgentEvent::ToolProgress { tool: _, message, .. } => {
                             stop_spinner(&mut spinner_active, is_tty)?;
                             if is_tty {
                                 print!("\r\x1b[2K{DIM}{message}{RESET}");

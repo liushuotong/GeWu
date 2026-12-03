@@ -62,6 +62,17 @@ are never persisted. Live progress uses GeWu's redacting `ProgressSink`. The han
 must honor the supplied path-enforcement policy when invoking its tools; provenance
 alone is not filesystem containment.
 
+The `gewu-tools` workflow adapter binds shared plans: workflow nodes contain
+independent item subgraphs, and work/reviewer calls are separate activations with
+bounded redo routing. Item-slot reservations preserve **per-node** concurrency
+across work and review. Graph deadlines/cancellation replace the adapter's former
+timeout, item semaphore and retry loop. Manager cancellation waits for cooperative
+tool cleanup; dropping the manager signals its runtime instead of aborting it.
+A tool that does not stop within cleanup grace fails closed without replacement.
+Interactive sessions remain memory-only; registered bindings do not enable
+automatic session restart. Partial UI results on cancellation are not accepted
+graph outputs, and incomplete nodes remain unpublished on timeout.
+
 ```sh
 cargo run -p gewu-graph --example validated_workflow
 cargo test -p gewu-graph --all-targets

@@ -959,6 +959,7 @@ async fn patch_dangling_tool_calls(agent: &mut gewu_core::Agent) {
         agent
             .memory
             .add_message(Message::Tool {
+                invocation_id: None,
                 tool_call_id,
                 tool_name,
                 content: "Interrupted by user before the tool result was recorded.".to_string(),
@@ -3639,6 +3640,7 @@ mod tests {
         agent
             .memory
             .add_message(Message::Tool {
+                invocation_id: None,
                 tool_call_id: "call-1".to_string(),
                 tool_name: Some("echo".to_string()),
                 content: "done".to_string(),
