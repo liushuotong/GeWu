@@ -79,6 +79,7 @@ test('Marketplace shows one latest release per plugin and copies the right repai
     await page.goto(fixture.url);
     const prompt = page.getByRole('textbox', {name:'Message'});
     await expect(prompt).toBeEnabled();
+    await expect(page.getByRole('button', {name:/^Send/})).toBeEnabled();
     await prompt.fill('Initialize the conversation');
     await prompt.press('Enter');
     await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible({timeout:10000});

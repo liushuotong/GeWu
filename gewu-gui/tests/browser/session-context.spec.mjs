@@ -45,6 +45,8 @@ test('an agent can use a headless provider without opening Preview', async ({pag
   const fixture = await startFixture({contextProvider:true});
   try {
     await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message'})).toBeEnabled();
+    await expect(page.getByRole('button', {name:/^Send/})).toBeEnabled();
     const prompt = page.getByRole('textbox', {name:'Message'});
     await prompt.fill('Read the adapter evidence');
     await prompt.press('Enter');
