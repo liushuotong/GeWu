@@ -8,6 +8,8 @@
 //! - Supporting types: `GraphError`, `NodeResult`, `StreamMode`, etc.
 
 pub mod constants;
+pub mod execution;
+pub mod plan;
 pub mod state_graph;
 pub mod tool;
 
