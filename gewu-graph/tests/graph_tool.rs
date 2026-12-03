@@ -347,3 +347,141 @@ async fn test_graph_tool_schema_generation() {
     let tool = make_increment_graph();
     let _schema = tool.schema();
 }
+
+#[tokio::test]
+async fn managed_graph_tool_maps_only_safe_context_and_keeps_the_input_schema() {
+    use gewu_core::types::{AgentEvent, PathEnforcement, ProgressSink};
+    use gewu_graph::{
+        runtime::GraphRuntime,
+        store::{GraphStore, memory::MemoryStore},
+    };
+    use std::sync::Arc;
+    let root = tempfile::tempdir().unwrap();
+    let expected = root.path().to_path_buf();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut graph = StateGraph::<TestState>::new();
+    graph.add_node_with_context("work", move |state: TestState, context| {
+        let (sender, expected) = (sender.clone(), expected.clone());
+        async move {
+            assert_eq!(context.invocation.session_id.as_deref(), Some("session"));
+            assert_eq!(context.invocation.message_id.as_deref(), Some("message"));
+            assert_eq!(context.invocation.working_directory, Some(expected));
+            assert_eq!(context.invocation.enforcement, PathEnforcement::Strict);
+            context.progress.as_ref().unwrap().send("handler active");
+            sender.send(context.instance_id).unwrap();
+            partial(Some(state.count + 1), None)
+        }
+    });
+    graph.set_entry_point("work");
+    let mut parent = StateGraph::<TestState>::new();
+    parent.add_subgraph_node("child", graph.compile());
+    parent.set_entry_point("child");
+    let compiled = parent.compile();
+    let plain = GraphTool::new("tool", "description", compiled.clone());
+    let store = Arc::new(MemoryStore::default());
+    let tool = GraphTool::from_runtime(
+        "tool",
+        "description",
+        GraphRuntime::new(compiled).with_store(store.clone()),
+    );
+    assert_eq!(
+        serde_json::to_value(tool.schema()).unwrap(),
+        serde_json::to_value(plain.schema()).unwrap()
+    );
+    let (events, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let mut context = ToolContext::new("session", "message")
+        .with_working_directory(root.path())
+        .with_enforcement(PathEnforcement::Strict);
+    context
+        .metadata
+        .insert("private".into(), serde_json::json!("do-not-store"));
+    context.progress = Some(ProgressSink::new("tool", events));
+    let result = tool
+        .execute(serde_json::json!({"count":4,"messages":[]}), &context)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<TestState>(&result.output)
+            .unwrap()
+            .count,
+        5
+    );
+    let instance = store.get(&receiver.recv().await.unwrap()).await.unwrap();
+    assert!(
+        !serde_json::to_string(&instance)
+            .unwrap()
+            .contains("do-not-store")
+    );
+    assert_eq!(instance.invocation.session_id.as_deref(), Some("session"));
+    assert!(matches!(
+        progress.recv().await,
+        Some(AgentEvent::ToolProgress { .. })
+    ));
+}
+
+#[tokio::test]
+async fn graph_tool_abort_drains_cleanup_and_records_cancellation() {
+    use gewu_graph::{
+        runtime::GraphRuntime,
+        store::{GraphStore, memory::MemoryStore},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let started = Arc::new(tokio::sync::Notify::new());
+    let done = Arc::new(AtomicUsize::new(0));
+    let signal = started.clone();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut graph = StateGraph::<TestState>::new();
+    graph.add_node_with_context("work", move |_, context| {
+        let (signal, sender) = (signal.clone(), sender.clone());
+        async move {
+            sender.send(context.instance_id).unwrap();
+            signal.notify_one();
+            context.cancel.cancelled().await;
+            std::future::pending().await
+        }
+    });
+    let calls = done.clone();
+    graph
+        .set_node_cleanup("work", move |_| {
+            let calls = calls.clone();
+            async move {
+                tokio::task::yield_now().await;
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .unwrap();
+    graph.set_entry_point("work");
+    let store = Arc::new(MemoryStore::default());
+    let tool = GraphTool::from_runtime(
+        "tool",
+        "description",
+        GraphRuntime::new(graph.compile()).with_store(store.clone()),
+    );
+    let context = ToolContext::new("session", "message");
+    let abort = context.abort.clone();
+    let task = tokio::spawn(async move {
+        tool.execute(serde_json::json!({"count":0,"messages":[]}), &context)
+            .await
+    });
+    started.notified().await;
+    abort.store(true, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(done.load(Ordering::SeqCst), 1);
+    assert!(
+        store
+            .get(&receiver.recv().await.unwrap())
+            .await
+            .unwrap()
+            .cancel_requested
+    );
+}

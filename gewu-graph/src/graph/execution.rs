@@ -12,6 +12,15 @@ pub(crate) struct ScheduledTask<S: State> {
     pub node: String,
     pub input: S,
     pub path: Vec<usize>,
+    #[serde(default)]
+    pub origin: Option<SendOrigin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendOrigin {
+    pub parent_activation_id: String,
+    pub ordinal: usize,
+    pub input_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +58,7 @@ impl<S: State + 'static> ExecutionState<S> {
                 node: entry,
                 input: input.clone(),
                 path: vec![0],
+                origin: None,
             }],
             state: input,
             accepted: BTreeMap::new(),
@@ -185,8 +195,19 @@ impl<S: State + 'static> ExecutionState<S> {
                     let mut path = task.path.clone();
                     path.push(index);
                     push_tasks.push(ScheduledTask {
-                        id: uuid::Uuid::new_v4().to_string(),
+                        id: format!(
+                            "send-{}",
+                            crate::validation::digest_json(&serde_json::json!([task.id, index]))?
+                        ),
                         node: target,
+                        origin: Some(SendOrigin {
+                            parent_activation_id: task.id.clone(),
+                            ordinal: index,
+                            input_sha256: crate::validation::digest_json(
+                                &serde_json::to_value(&input)
+                                    .map_err(|e| GraphError::ExecutionError(e.to_string()))?,
+                            )?,
+                        }),
                         input,
                         path,
                     });
@@ -224,6 +245,7 @@ impl<S: State + 'static> ExecutionState<S> {
                 node,
                 input: self.state.clone(),
                 path,
+                origin: None,
             })
             .collect();
         self.frontier.extend(push_tasks);

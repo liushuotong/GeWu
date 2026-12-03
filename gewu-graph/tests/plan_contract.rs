@@ -38,6 +38,16 @@ fn registry(build: &str) -> BindingRegistry<Data> {
     registry
 }
 
+#[test]
+fn circular_child_export_dependencies_are_rejected_before_any_execution() {
+    let child = plan();
+    let root: GraphPlan=serde_json::from_value(json!({"schema_version":1,"id":"cycle","revision":1,"state_schema":{"id":"data","version":1},"entry":"a","nodes":[{"id":"a","subgraph":child,"dependencies":[{"slot":"result","source":"b","port":"result","mode":"accepted"}]},{"id":"b","subgraph":child,"dependencies":[{"slot":"result","source":"a","port":"result","mode":"accepted"}]}]})).unwrap();
+    assert!(
+        root.validate_and_bind(&registry("cycle@1")).is_err(),
+        "a dependency cycle would wait forever before either child exists"
+    );
+}
+
 #[tokio::test]
 async fn a_round_tripped_plan_binds_to_real_handlers_and_output_contracts() {
     let plan = plan();

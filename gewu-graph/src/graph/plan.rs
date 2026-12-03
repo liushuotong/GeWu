@@ -14,14 +14,16 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct BindingRef {
     pub id: String,
     pub version: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphPlan {
     pub schema_version: u32,
@@ -31,6 +33,7 @@ pub struct GraphPlan {
     pub entry: String,
     pub nodes: Vec<PlanNode>,
     #[serde(default)]
+    #[schemars(schema_with = "edge_schema")]
     pub edges: Vec<(String, String)>,
     #[serde(default)]
     pub joins: Vec<PlanJoin>,
@@ -48,12 +51,20 @@ fn default_steps() -> usize {
     1000
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn edge_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    // Homogeneous pairs preserve arity under both Draft 7 and 2020-12.
+    serde_json::from_value(json!({"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}})).expect("valid edge-pair schema")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanNode {
     pub id: String,
     pub handler: Option<BindingRef>,
     pub subgraph: Option<Box<GraphPlan>>,
+    /// A terminal, cleaned-up child failure is data for settled export consumers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub settle_failure: bool,
     #[serde(default)]
     pub config: Value,
     pub output: Option<OutputContract>,
@@ -62,16 +73,31 @@ pub struct PlanNode {
     pub cleanup: Option<BindingRef>,
     #[serde(default)]
     pub policy: NodePolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<PlanDependency>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanDependency {
+    pub slot: String,
+    pub source: String,
+    pub port: String,
+    pub mode: crate::store::exports::ExportMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanJoin {
     pub sources: Vec<String>,
     pub target: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanRoute {
     pub source: String,
@@ -82,7 +108,7 @@ pub struct PlanRoute {
     pub path_map: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportPort {
     pub node: String,
@@ -309,6 +335,28 @@ impl GraphPlan {
             node.policy
                 .validate()
                 .map_err(|e| error("INVALID_POLICY", &node.id, e.to_string()))?;
+            if node.settle_failure
+                && (node.subgraph.is_none()
+                    || !self.nodes.iter().any(|consumer| {
+                        consumer.dependencies.iter().any(|d| {
+                            d.source == node.id
+                                && d.mode == crate::store::exports::ExportMode::Settled
+                        })
+                    }))
+            {
+                return Err(error(
+                    "INVALID_POLICY",
+                    &node.id,
+                    "settle_failure requires a subgraph with an explicit settled export consumer",
+                ));
+            }
+            if node.subgraph.is_none() && !node.policy.reservations.is_empty() {
+                return Err(error(
+                    "INVALID_POLICY",
+                    &node.id,
+                    "Invocation reservations require a subgraph scope",
+                ));
+            }
             let mut handler = match (&node.handler, &node.subgraph) {
                 (Some(binding), None) => {
                     registry.handlers.get(binding).cloned().ok_or_else(|| {
@@ -334,6 +382,34 @@ impl GraphPlan {
             };
             handler.config = node.config.clone();
             handler.policy = node.policy.clone();
+            handler.settle_failure = node.settle_failure;
+            let mut slots = HashSet::new();
+            for dependency in &node.dependencies {
+                let source = self
+                    .nodes
+                    .iter()
+                    .find(|source| source.id == dependency.source)
+                    .and_then(|source| source.subgraph.as_ref())
+                    .ok_or_else(|| {
+                        error(
+                            "INVALID_DEPENDENCY",
+                            &node.id,
+                            "Dependency source must be a declared subgraph",
+                        )
+                    })?;
+                if dependency.source == node.id
+                    || dependency.slot.is_empty()
+                    || !slots.insert(&dependency.slot)
+                    || !source.exports.contains_key(&dependency.port)
+                {
+                    return Err(error(
+                        "INVALID_DEPENDENCY",
+                        &node.id,
+                        "Dependency needs a unique slot and a declared child export",
+                    ));
+                }
+            }
+            handler.dependencies = node.dependencies.clone();
             if let Some(contract) = &node.output {
                 handler.validators.push(Arc::new(
                     contract
@@ -369,6 +445,72 @@ impl GraphPlan {
             require_node(source, false)?;
             require_node(target, true)?;
             builder.add_edge(source, target);
+        }
+        if self.nodes.iter().any(|node| !node.dependencies.is_empty()) {
+            let mut links = self
+                .edges
+                .iter()
+                .map(|(from, to)| (from.as_str(), to.as_str()))
+                .collect::<Vec<_>>();
+            for node in &self.nodes {
+                links.extend(
+                    node.dependencies
+                        .iter()
+                        .map(|dependency| (dependency.source.as_str(), node.id.as_str())),
+                );
+            }
+            for join in &self.joins {
+                links.extend(
+                    join.sources
+                        .iter()
+                        .map(|source| (source.as_str(), join.target.as_str())),
+                );
+            }
+            for route in &self.routes {
+                links.extend(
+                    route
+                        .path_map
+                        .values()
+                        .map(|target| (route.source.as_str(), target.as_str())),
+                );
+            }
+            let mut incoming = self
+                .nodes
+                .iter()
+                .map(|node| (node.id.as_str(), 0usize))
+                .collect::<BTreeMap<_, _>>();
+            let mut next = BTreeMap::<&str, Vec<&str>>::new();
+            for (from, to) in links {
+                require_node(from, false)?;
+                require_node(to, true)?;
+                if to == END {
+                    continue;
+                }
+                *incoming.get_mut(to).unwrap() += 1;
+                next.entry(from).or_default().push(to);
+            }
+            let mut ready = incoming
+                .iter()
+                .filter_map(|(&node, &count)| (count == 0).then_some(node))
+                .collect::<std::collections::VecDeque<_>>();
+            let mut count = 0;
+            while let Some(node) = ready.pop_front() {
+                count += 1;
+                for target in next.get(node).into_iter().flatten() {
+                    let degree = incoming.get_mut(target).unwrap();
+                    *degree -= 1;
+                    if *degree == 0 {
+                        ready.push_back(target);
+                    }
+                }
+            }
+            if count != self.nodes.len() {
+                return Err(error(
+                    "DEPENDENCY_CYCLE",
+                    &self.id,
+                    "Declarative child dependencies require an acyclic invocation topology; use explicit activation subscriptions for loops",
+                ));
+            }
         }
         for join in &self.joins {
             require_node(&join.target, false)?;
@@ -423,6 +565,16 @@ impl GraphPlan {
             }
             .bind()
             .map_err(|e| error("INVALID_PORT", name, e.to_string()))?;
+            builder
+                .set_output_contract(
+                    &port.node,
+                    OutputContract {
+                        pointer: port.pointer.clone(),
+                        schema: port.schema.clone(),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| error("INVALID_PORT", name, e.to_string()))?;
         }
         builder.set_entry_point(&self.entry);
         builder.set_max_steps(self.max_steps);

@@ -4,12 +4,14 @@
 //! the `Tool` trait from `gewu_core`. This allows graphs to be used as tools
 //! within agent workflows.
 
+use crate::runtime::{GraphRuntime, InvocationContext};
 use async_trait::async_trait;
 use gewu_core::traits::Tool;
 use gewu_core::types::{ToolContext, ToolResult};
 use schemars::schema::RootSchema;
 use serde::Serialize;
 use std::error::Error;
+use std::{sync::Arc, time::Duration};
 
 /// A wrapper that converts a `CompiledGraph` into a `Tool`.
 ///
@@ -28,6 +30,7 @@ pub struct GraphTool<S: crate::State> {
     name: String,
     description: String,
     graph: crate::CompiledGraph<S>,
+    managed: Option<GraphRuntime<S>>,
 }
 
 impl<S: crate::State> GraphTool<S> {
@@ -42,6 +45,7 @@ impl<S: crate::State> GraphTool<S> {
             name: name.to_string(),
             description: description.to_string(),
             graph,
+            managed: None,
         }
     }
 
@@ -58,6 +62,18 @@ impl<S: crate::State> GraphTool<S> {
     /// Returns the tool's name (alias for `tool_name`).
     pub fn name(&self) -> &str {
         &self.name
+    }
+}
+
+impl<S: crate::State + 'static> GraphTool<S> {
+    /// Keeps the input/final-state schema while exposing a host-managed runtime.
+    pub fn from_runtime(name: &str, description: &str, runtime: GraphRuntime<S>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            graph: runtime.graph.clone(),
+            managed: Some(runtime),
+        }
     }
 }
 
@@ -93,10 +109,55 @@ where
     async fn execute(
         &self,
         args: serde_json::Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
         let input: S = serde_json::from_value(args)?;
-        let result = self.graph.ainvoke(input).await?;
-        Ok(ToolResult::new(&self.name, serde_json::to_string(&result)?))
+        let runtime = self.managed.clone().unwrap_or_else(|| {
+            GraphRuntime::new(self.graph.clone())
+                .with_store(Arc::new(crate::store::memory::MemoryStore::transient()))
+        });
+        let cancel = runtime.cancellation().child_token();
+        let runtime = runtime
+            .with_cancellation(cancel.clone())
+            .with_invocation(InvocationContext {
+                session_id: Some(ctx.session_id.clone()),
+                message_id: Some(ctx.message_id.clone()),
+                working_directory: ctx.working_directory.clone(),
+                enforcement: ctx.enforcement,
+            })
+            .with_progress(ctx.progress.clone());
+        let id = uuid::Uuid::new_v4().to_string();
+        ctx.report_progress(format!("Graph {id}: running"));
+        let work = runtime.run(&id, input);
+        tokio::pin!(work);
+        let aborted = async {
+            loop {
+                if ctx.is_aborted() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let outcome = tokio::select! {biased;
+            _=aborted=>{cancel.cancel();work.await},
+            outcome=&mut work=>outcome,
+        };
+        ctx.report_progress(format!(
+            "Graph {id}: {}",
+            if outcome.is_ok() {
+                "completed"
+            } else {
+                "failed"
+            }
+        ));
+        let result = outcome?;
+        let mut result = ToolResult::new(&self.name, serde_json::to_string(&result)?);
+        if self.managed.is_some() {
+            result.metadata.insert(
+                "graph_instance_id".into(),
+                serde_json::Value::String(id.clone()),
+            );
+        }
+        Ok(result)
     }
 }

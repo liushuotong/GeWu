@@ -52,6 +52,16 @@ host-supplied executable build identity. Use a real frozen build hash for produc
 not a mutable label. Anonymous closures remain valid for ordinary memory graphs;
 they have no restorable code identity.
 
+`GraphTool::new` keeps its existing input/final-state JSON schema and transient
+default execution. `GraphTool::from_runtime` accepts an explicitly managed runtime
+and returns its new instance ID in result metadata. Both bridge tool abort into
+runtime cancellation and drain cleanup before returning. Only session/message IDs,
+selected working directory and path-enforcement level become frozen invocation
+provenance (also inherited by children); metadata, inbox and session-state objects
+are never persisted. Live progress uses GeWu's redacting `ProgressSink`. The handler
+must honor the supplied path-enforcement policy when invoking its tools; provenance
+alone is not filesystem containment.
+
 ```sh
 cargo run -p gewu-graph --example validated_workflow
 cargo test -p gewu-graph --all-targets
@@ -60,6 +70,89 @@ cargo test -p gewu-graph --doc
 
 The example is deterministic and prints `{"passed":false}`: this demonstrates a
 valid report, not a scientific benchmark result.
+
+## Optional SQLite execution
+
+Enable `sqlite` and construct `store::sqlite::SqliteStore::new(existing_pool).await`.
+The store keeps graph state in normalized `gg_*` tables and checksum-checked
+`gg_schema_migrations`, independently of the host's sqlx migration ledger. It works
+with a one-connection pool: callbacks, artifact publication and model calls never
+run inside a storage transaction.
+
+Use `GraphRuntime::prepare` and `SqliteStore::create_in` inside a host-owned
+transaction when domain submission and graph creation must commit together.
+`get` returns the full ledger; `snapshot` returns the live frontier/latest attempts.
+Mutation replies contain the command's working set, not the full historical ledger.
+
+Resume binds the exact plan/schema/build and the originally frozen host options,
+paths, deadlines and attempt budgets. Accepted artifact receipts are verified before
+reuse. Expired claims become `cleanup_required`; independently fenced cleanup must
+confirm owned resources stopped before retry or releasing their persisted grants.
+Cleanup failure leaves the instance recoverable and its capacity quarantined. Hooks
+must be idempotent and check resource identity; an absent hook asserts the handler
+has no external resource requiring cleanup. Recovery context carries the original
+attempt token/paths and recorded `owned_resource` observations. Logical leases do
+not stop processes, and a lost cleanup fence does not abort owned-resource cleanup.
+
+Custom validators can implement the additive `OutputValidator::verify_reuse` hook
+for references to large, already-sealed external evidence. The runtime checks its
+ordinary content receipts first, then this effect-free hook; it never calls a
+producer again to repair corrupt evidence. Runtime observations and heartbeats are
+polled concurrently with handlers, so a short host-domain transaction can commit
+even while a graph-store operation waits for its connection or writer lock.
+Persisted cancellation also wakes active work through store notifications rather
+than waiting for the next lease heartbeat; owned cleanup still drains first.
+
+```sh
+cargo test -p gewu-graph --features sqlite --test store_contract --test checkpoint_recovery
+cargo test -p gewu-graph --features sqlite --test process_recovery
+```
+
+The process test SIGKILLs a real fixture worker after score acceptance and resumes
+the same database: score is not recalled, trace retries within its frozen budget,
+and source waits for both accepted outputs. Interrupted usage remains explicitly
+unknown. These are deterministic engineering fixtures, not scientific validation.
+
+## Children, exports and invocation exclusion
+
+Subgraph creation and parent suspension commit atomically. The child identity is
+derived from the parent instance/activation/slot; replay must match its binding and
+input digest. Suspended parents hold no execution permit. Reattachment rotates the
+coordination lease token without repeating or charging another parent attempt;
+leaf retries still consume the original frozen attempt budget. `GraphSend` records
+each parent/ordinal/input digest separately, even when targets repeat.
+
+`NodePolicy::reservations` declares invocation-scoped exclusion on a **subgraph**
+node. Acquire it before child creation, retain it while waiting, and inherit its
+scope identity in descendants instead of reacquiring the key. Release only after
+child termination and confirmed parent cleanup. Leaf nodes use `resources` for
+attempt-scoped grants; leaf reservation declarations are rejected. Persisted
+`cancel_scope` covers descendants and survives restart.
+
+`GraphStore::subscribe_export` freezes a consumer-instance/activation/slot binding
+to an exact source instance and declared port. Register all dependencies **before**
+starting the consumer driver. Port definitions bind actual output validators.
+Consumers wait without an attempt or worker permit and receive immutable dependency
+receipts through `NodeContext::exports`:
+
+- `accepted` requires validated output; failure blocks the consumer.
+- `settled` supplies an explicit accepted/failed/cancelled/blocked envelope.
+- Accepted exports wake consumers before unrelated child work completes; later
+  engineering failure does not erase them.
+- Repeated source-node activations require an explicit activation identity rather
+  than a latest-result lookup. Projection digests and original artifact receipts
+  are checked before a consumer callback runs.
+
+SQLite acceptance and dependent wakeups share one transaction. The normal
+`StoreCommand` API rejects raw child/subscription mutations that would bypass
+their atomic creation helpers. Legacy transient stores prune consumed terminal
+child checkpoints but never remove a source still referenced by an export.
+
+`PlanNode.dependencies` is the declarative sibling-child form: each dependency
+names a unique slot, source subgraph, exported port and `accepted`/`settled` mode.
+Binding happens before the consumer takes an attempt or worker permit. These
+static invocation dependencies require an acyclic topology; repeated/loop source
+activations use the explicit activation-specific subscription API instead.
 
 ## Artifacts and current boundary
 
@@ -71,10 +164,6 @@ missing/changed content on reuse. Unaccepted candidates may remain for diagnosis
 Filesystem ownership still matters: checksums detect corruption, not a malicious
 owner with permission to rewrite the receipt and the artifact together.
 
-**This layer provides the in-memory runtime.**
-There is no bundled SQLite store, process-restart recovery, durable child/export
-wakeup protocol, or invocation-scoped exclusion reservation yet. Export declarations
-are binding metadata, not an operational cross-instance subscription API. Named
-resource admission is not OS CPU/memory containment; hosts still own that enforcement.
-The benchmark/Issue Hub and GeWu workflow-tool scheduling adapters have not migrated.
-Do not deploy this milestone as the complete durable runtime.
+Named resource admission is not OS CPU/memory containment; hosts still own that
+enforcement. Application-specific scheduling, release cutovers and scientific
+acceptance remain host responsibilities, not guarantees of this crate.

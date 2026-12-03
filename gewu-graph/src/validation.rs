@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path},
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OutputContract {
     #[serde(default)]
@@ -21,7 +21,7 @@ pub struct OutputContract {
     pub artifacts: Vec<ArtifactContract>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactContract {
     pub path: String,
@@ -82,6 +82,16 @@ pub trait OutputValidator: Send + Sync {
         candidate: &Value,
         context: &NodeContext,
     ) -> Result<ValidationReceipt, Vec<Violation>>;
+
+    /// Recheck references to already-sealed external evidence without publishing
+    /// files or executing a producer again. Ordinary receipts are checked first.
+    async fn verify_reuse(
+        &self,
+        _candidate: &Value,
+        _context: &NodeContext,
+    ) -> Result<(), GraphError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

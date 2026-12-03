@@ -1,4 +1,4 @@
-use gewu_graph::runtime::{GraphRuntime, NodePolicy, RuntimeOptions};
+use gewu_graph::runtime::{AdmissionController, GraphRuntime, NodePolicy, RuntimeOptions};
 use gewu_graph::store::{GraphStore, memory::MemoryStore};
 use gewu_graph::{NodeError, NodeResult, State, StateGraph};
 use serde::{Deserialize, Serialize};
@@ -697,4 +697,192 @@ async fn losing_a_data_lease_does_not_skip_owned_resource_cleanup() {
             .values()
             .all(|a| a.attempts.iter().all(|attempt| attempt.output.is_none()))
     );
+}
+
+#[tokio::test]
+async fn transient_parent_drops_completed_child_checkpoints_after_consumption() {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut child = StateGraph::<Count>::new();
+    child.add_node_with_context("work", move |_, ctx| {
+        let sender = sender.clone();
+        async move {
+            sender.send(ctx.instance_id).unwrap();
+            NodeResult::Partial(Count(3))
+        }
+    });
+    child.set_entry_point("work");
+    let mut parent = StateGraph::<Count>::new();
+    parent.add_subgraph_node("child", child.compile());
+    parent.set_entry_point("child");
+    let store = Arc::new(MemoryStore::transient());
+    assert_eq!(
+        GraphRuntime::new(parent.compile())
+            .with_store(store.clone())
+            .run("transient_child", Count::default())
+            .await
+            .unwrap()
+            .0,
+        3
+    );
+    let child_id = receiver.recv().await.unwrap();
+    assert!(store.get(&child_id).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_host_permits_and_graph_attempts_share_one_admission_budget() {
+    let admission = Arc::new(gewu_graph::runtime::AdmissionController::new(
+        std::collections::BTreeMap::from([("worker".into(), 1)]),
+    ));
+    let legacy = admission.try_acquire(vec!["worker".into()]).unwrap();
+    assert!(admission.try_acquire(vec!["worker".into()]).is_none());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let mut graph = StateGraph::<Count>::new();
+    graph.add_node("work", move |_| {
+        let observed = observed.clone();
+        async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+            NodeResult::Partial(Count(1))
+        }
+    });
+    graph.set_entry_point("work");
+    let runtime = GraphRuntime::new(graph.compile())
+        .with_options(RuntimeOptions {
+            capacities: std::collections::BTreeMap::from([("worker".into(), 1)]),
+            ..Default::default()
+        })
+        .with_admission(admission.clone());
+    let run = runtime.run("host-and-graph", Count::default());
+    tokio::pin!(run);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), run.as_mut())
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(legacy);
+    assert_eq!(run.await.unwrap().0, 1);
+    assert_eq!(admission.in_use("worker"), 0);
+}
+
+fn worker_graph(
+    total_ms: u64,
+    queue_ms: u64,
+    sleep_ms: u64,
+    started: Option<Arc<Notify>>,
+) -> StateGraph<Count> {
+    let mut graph = StateGraph::<Count>::new();
+    graph.add_node("work", move |_| {
+        let started = started.clone();
+        async move {
+            if let Some(started) = started {
+                started.notify_one();
+            }
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            NodeResult::Partial(Count(1))
+        }
+    });
+    graph
+        .set_node_policy(
+            "work",
+            NodePolicy {
+                max_attempts: 1,
+                total_timeout_ms: Some(total_ms),
+                queue_timeout_ms: Some(queue_ms),
+                resources: vec!["worker".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    graph
+}
+
+async fn admitted_worker() -> (
+    Arc<AdmissionController>,
+    tokio::task::JoinHandle<()>,
+    Arc<Notify>,
+) {
+    let admission = Arc::new(AdmissionController::new(std::collections::BTreeMap::from(
+        [("worker".to_string(), 1)],
+    )));
+    let started = Arc::new(Notify::new());
+    let mut graph = worker_graph(5_000, 5_000, 500, Some(started.clone()));
+    graph.set_entry_point("work");
+    let runtime = GraphRuntime::new(graph.compile())
+        .with_store(Arc::new(MemoryStore::default()))
+        .with_admission(admission.clone());
+    let holder = tokio::spawn(async move {
+        runtime.run("holder", Count::default()).await.unwrap();
+    });
+    started.notified().await;
+    (admission, holder, started)
+}
+
+#[tokio::test]
+async fn queued_work_does_not_spend_the_execution_budget() {
+    let (admission, holder, _) = admitted_worker().await;
+    let mut graph = worker_graph(100, 5_000, 10, None);
+    graph.set_entry_point("work");
+    let runtime = GraphRuntime::new(graph.compile())
+        .with_store(Arc::new(MemoryStore::default()))
+        .with_admission(admission);
+    let queued = tokio::time::timeout(
+        Duration::from_secs(3),
+        runtime.run("queued", Count::default()),
+    )
+    .await
+    .expect("queued run must be released")
+    .expect("waiting longer than the execution budget must not fail the node");
+    assert_eq!(queued.0, 1);
+    holder.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_permit_that_never_arrives_fails_at_the_queue_deadline() {
+    let (admission, holder, _) = admitted_worker().await;
+    let mut graph = worker_graph(5_000, 50, 10, None);
+    graph.set_entry_point("work");
+    let runtime = GraphRuntime::new(graph.compile())
+        .with_store(Arc::new(MemoryStore::default()))
+        .with_admission(admission);
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        runtime.run("never", Count::default()),
+    )
+    .await
+    .expect("queue deadline must release the waiter")
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Queue time"), "{error}");
+    holder.await.unwrap();
+}
+
+#[tokio::test]
+async fn dependency_wait_does_not_spend_the_queue_budget() {
+    let mut graph = StateGraph::<Count>::new();
+    graph.add_node("slow", |_| async {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        NodeResult::Partial(Count(1))
+    });
+    graph.add_node("fast", |_| async { NodeResult::Partial(Count(1)) });
+    graph.add_node("joined", |_| async { NodeResult::Partial(Count(1)) });
+    graph
+        .set_node_policy(
+            "joined",
+            NodePolicy {
+                total_timeout_ms: Some(500),
+                queue_timeout_ms: Some(50),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    graph.set_entry_point("slow");
+    graph.add_edge("slow", "fast");
+    graph.add_waiting_edge(["fast", "slow"], "joined");
+    let runtime = GraphRuntime::new(graph.compile()).with_store(Arc::new(MemoryStore::default()));
+    let result = runtime
+        .run("join", Count::default())
+        .await
+        .expect("dependency wait must not consume the admission budget");
+    assert_eq!(result.0, 3);
 }

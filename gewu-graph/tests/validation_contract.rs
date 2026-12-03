@@ -3,6 +3,56 @@ use gewu_graph::{
     runtime::NodeContext,
     validation::{ArtifactContract, OutputContract, OutputValidator},
 };
+
+struct ExternalEvidence(std::sync::Arc<std::sync::atomic::AtomicBool>);
+#[async_trait::async_trait]
+impl OutputValidator for ExternalEvidence {
+    async fn validate(
+        &self,
+        candidate: &Value,
+        context: &NodeContext,
+    ) -> Result<gewu_graph::validation::ValidationReceipt, Vec<gewu_graph::validation::Violation>>
+    {
+        OutputContract::default()
+            .bind()
+            .unwrap()
+            .validate(candidate, context)
+            .await
+    }
+    async fn verify_reuse(&self, _: &Value, _: &NodeContext) -> Result<(), GraphError> {
+        if self.0.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(GraphError::ExecutionError(
+                "external evidence changed".into(),
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn reusing_a_completed_graph_rechecks_external_evidence_without_rerunning_the_node() {
+    let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let mut graph = StateGraph::<Report>::new();
+    graph.add_node("report", move |_| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async { NodeResult::Partial(json!({"report":{"passed":false}})) }
+    });
+    graph
+        .add_output_validator("report", Arc::new(ExternalEvidence(valid.clone())))
+        .unwrap();
+    graph.set_entry_point("report");
+    let runtime = gewu_graph::runtime::GraphRuntime::new(graph.compile());
+    runtime
+        .run("external-evidence", Report::default())
+        .await
+        .unwrap();
+    valid.store(false, Ordering::SeqCst);
+    assert!(runtime.resume("external-evidence").await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{
