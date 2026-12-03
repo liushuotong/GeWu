@@ -41,6 +41,21 @@ pub struct WfSpec {
     pub conditional_edges: BTreeMap<String, WfRoute>,
     #[serde(default)]
     pub entry: Option<String>,
+    #[serde(default)]
+    pub loops: Vec<WfLoop>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct WfLoop {
+    pub id: String,
+    #[serde(default)]
+    pub body: Vec<String>,
+    #[serde(default)]
+    pub max_rounds: u32,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub tail: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,6 +391,150 @@ fn render_card(
     html.push_str("</div>");
     html.push_str("</div>");
     html
+}
+
+/// New workflows render saved/checked plans, never topology guessed from chat.
+pub(crate) fn authoring_graph(result: &serde_json::Value) -> Option<String> {
+    if let Some(graph) = result.get("data")?.get("graph") {
+        let spec: WfSpec = serde_json::from_value(graph.clone()).ok()?;
+        let mut snapshot = WfSnapshot {
+            run_status: Some(
+                result["data"]["run"]["status"]
+                    .as_str()
+                    .unwrap_or("not_checked")
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        if let Some(nodes) = result["data"]["run"]["nodes"].as_array() {
+            for node in nodes {
+                if let Some(id) = node["id"].as_str() {
+                    snapshot.nodes.insert(
+                        id.into(),
+                        WfNodeState {
+                            status: match node["status"].as_str() {
+                                Some("accepted") => "ok",
+                                Some("failed" | "quarantined") => "failed",
+                                _ => "pending",
+                            }
+                            .into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        return Some(render_card(&spec, Some(&snapshot), ZOOM_UID, None));
+    }
+    let package = result.get("data")?.get("package")?;
+    let plan = package.get("plan")?;
+    let mut edges = plan["edges"].as_array()?.clone();
+    for join in plan["joins"].as_array()? {
+        for source in join["sources"].as_array()? {
+            edges.push(serde_json::json!([source, join["target"]]));
+        }
+    }
+    let nodes = plan["nodes"]
+        .as_array()?
+        .iter()
+        .map(|n| serde_json::json!({"id":n["id"],"agent":n["config"]["component"]}))
+        .collect::<Vec<_>>();
+    let spec:WfSpec=serde_json::from_value(serde_json::json!({"name":package["definition"]["name"],"entry":plan["entry"],"nodes":nodes,"edges":edges})).ok()?;
+    let snapshot = result["data"].get("run").map(|run| {
+        let mut snapshot = WfSnapshot {
+            run_status: run["status"].as_str().map(str::to_owned),
+            error: run["error"].as_str().map(str::to_owned),
+            ..Default::default()
+        };
+        if let Some(nodes) = run["nodes"].as_array() {
+            for node in nodes {
+                if let Some(id) = node["id"].as_str() {
+                    let status = match node["status"].as_str() {
+                        Some("accepted") => "ok",
+                        Some("failed" | "quarantined") => "failed",
+                        _ => "pending",
+                    };
+                    snapshot.nodes.insert(
+                        id.into(),
+                        WfNodeState {
+                            status: status.into(),
+                            done: u32::from(status == "ok"),
+                            failed: u32::from(status == "failed"),
+                        },
+                    );
+                }
+            }
+        }
+        snapshot
+    });
+    Some(render_card(&spec, snapshot.as_ref(), ZOOM_UID, None))
+}
+
+pub(crate) fn enrich_canvas(result: &mut serde_json::Value) {
+    let Some(graph) = result.get("data").and_then(|d| d.get("graph")) else {
+        return;
+    };
+    let Ok(mut spec) = serde_json::from_value::<WfSpec>(graph.clone()) else {
+        return;
+    };
+    if spec.nodes.is_empty() {
+        return;
+    }
+    for loop_spec in &spec.loops {
+        let (Some(entry), Some(tail)) = (
+            loop_spec
+                .entry
+                .clone()
+                .or_else(|| loop_spec.body.first().cloned()),
+            loop_spec
+                .tail
+                .clone()
+                .or_else(|| loop_spec.body.last().cloned()),
+        ) else {
+            continue;
+        };
+        spec.conditional_edges
+            .entry(tail)
+            .or_insert_with(|| WfRoute {
+                map: BTreeMap::new(),
+            })
+            .map
+            .insert(
+                format!("{} · revise (max {})", loop_spec.id, loop_spec.max_rounds),
+                entry,
+            );
+    }
+    let lay = layout(&spec);
+    let nodes = spec
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let (x, y) = lay.positions[i];
+            serde_json::json!({"id":node.id,"x":x,"y":y,"width":NODE_W,"height":NODE_H})
+        })
+        .collect::<Vec<_>>();
+    let mut edges=lay.edges.iter().map(|(from,to,_)|{let(x1,y1)=lay.positions[*from];let(x2,y2)=lay.positions[*to];serde_json::json!({"from":spec.nodes[*from].id,"to":spec.nodes[*to].id,"d":edge_path(x1+NODE_W,y1+NODE_H/2.,x2,y2+NODE_H/2.)})}).collect::<Vec<_>>();
+    for (index, (from, to, _)) in lay.under.iter().enumerate() {
+        let (x1, y1) = lay.positions[*from];
+        let (x2, y2) = lay.positions[*to];
+        edges.push(serde_json::json!({"from":spec.nodes[*from].id,"to":spec.nodes[*to].id,"d":under_path(x1+NODE_W/2.,y1+NODE_H,x2+NODE_W/2.,y2+NODE_H,index as f32*LOOP_STEP).0}));
+    }
+    result["data"]["layout"] =
+        serde_json::json!({"width":lay.width,"height":lay.height,"nodes":nodes,"edges":edges});
+}
+
+#[cfg(test)]
+mod canvas_tests {
+    #[test]
+    fn layout_projection_preserves_edges_from_a_longer_branch() {
+        let mut result = serde_json::json!({"data":{"graph":{"name":"unequal","entry":"start","nodes":[{"id":"start"},{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"join"}],"edges":[["start","a"],["start","b"],["a","join"],["b","c"],["c","d"],["d","join"]]}}});
+        super::enrich_canvas(&mut result);
+        assert_eq!(
+            result["data"]["layout"]["edges"].as_array().unwrap().len(),
+            6
+        );
+    }
 }
 
 /// Status chips shared by the inline card and the zoom panel.

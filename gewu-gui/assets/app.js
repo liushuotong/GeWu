@@ -618,6 +618,7 @@ import {panelHost} from './panels.mjs';
         state.transcriptTab = message.active;
         state.loadingEarlier = false;
         setTranscript(message.transcript, true);
+        markWorkflowShows();
         setStatus(message.status);
         updateSidebar(message.sidebar || "");
         setSessionSidebarHtml(message.session_sidebar);
@@ -654,18 +655,39 @@ import {panelHost} from './panels.mjs';
         if (message.error) entry.reject(Error(message.error)); else entry.resolve(message.result);
         break;
       }
+      case 'workflow':
+        coreWorkflowReply(message);
+        break;
+      case "workflow_completed": {
+        const seenKey = String(message.notification_id || message.run_id);
+        if (workflowCompletionSeen.has(seenKey)) break;
+        workflowCompletionSeen.add(seenKey);
+        const node = document.createElement("button");
+        node.type = "button";
+        node.className = `toast completion ${message.outcome === "accepted" ? "finished" : "failed"}`;
+        node.textContent = message.summary || `Workflow ${message.run_id} · ${message.outcome}`;
+        node.addEventListener("click", () => {
+          node.remove();
+          panels.openWorkflow({kind: "run", run_id: message.run_id}, null).catch(error => toast(error.message));
+        });
+        el.toasts.appendChild(node);
+        setTimeout(() => {node.classList.add("leaving");setTimeout(() => node.remove(), 260);}, 20000);
+        break;
+      }
       case "session_sidebar":
         setSessionSidebarHtml(message.html);
         break;
       case "transcript":
         state.loadingEarlier = false;
         setTranscript(message.html, false);
+        markWorkflowShows();
         break;
       case "transcript_prepend":
         prependTranscript(message.html);
         break;
       case "tool_card":
         replaceToolCard(message.first, message.html);
+        revealWorkflowShows();
         // plugin_open can change view intent before the agent turn finishes.
         schedulePanelSync();
         break;
@@ -1185,6 +1207,61 @@ import {panelHost} from './panels.mjs';
   });
 
   el.sessionsExpand.addEventListener("click", toggleSessions);
+
+  let coreWorkflowId=1000000000;
+  const coreWorkflowPending=new Map();
+  function coreWorkflow(workflow,tab=state.active) {
+    return new Promise((resolve,reject)=>{
+      const request=coreWorkflowId++;
+      const timer=setTimeout(()=>{coreWorkflowPending.delete(request);reject(Error('Workflow request timed out'));},65000);
+      coreWorkflowPending.set(request,{resolve,reject,timer});
+      if(!send({op:'workflow',tab,request,workflow})) {clearTimeout(timer);coreWorkflowPending.delete(request);reject(Error('Disconnected'));}
+    });
+  }
+  function coreWorkflowReply(message) {
+    const pending=coreWorkflowPending.get(message.request);if(!pending)return false;
+    coreWorkflowPending.delete(message.request);clearTimeout(pending.timer);
+    if(message.error || !message.result?.ok) pending.reject(Error(message.error??message.result?.error?.message??'Workflow unavailable'));
+    else pending.resolve(message);
+    return true;
+  }
+  const workflowCompletionSeen=new Set();
+  const workflowCardCache=new Map();
+  const workflowShows=new Set();
+  function workflowShowKey(card){return JSON.stringify([card.dataset.tab,card.closest('[data-card]')?.dataset.card,card.dataset.workflowCard,card.dataset.workflowNode]);}
+  function markWorkflowShows(){for(const card of document.querySelectorAll('[data-workflow-reveal="true"]'))workflowShows.add(workflowShowKey(card));}
+  function revealWorkflowShows(){for(const card of document.querySelectorAll('[data-workflow-reveal="true"]')){const key=workflowShowKey(card);if(workflowShows.has(key))continue;workflowShows.add(key);panels.openWorkflow(JSON.parse(card.dataset.workflowCard),card.dataset.workflowNode||null).catch(error=>{card.querySelector('[data-workflow-state]').textContent=error.message;});}}
+  async function hydrateWorkflowCard(card) {
+    if(card.dataset.loading || !card.isConnected || !card.getClientRects().length)return;
+    const target=JSON.parse(card.dataset.workflowCard),tab=Number(card.dataset.tab);
+    const key=JSON.stringify([tab,target]);
+    let saved=workflowCardCache.get(key);
+    if(saved && (!saved.active || Date.now()-saved.time<1000) && card.dataset.hydrated)return;
+    card.dataset.loading='true';
+    try {
+      if(!saved || (saved.active && Date.now()-saved.time>=1000)) {
+        const workflow=target.kind==='definition'?{action:'get_definition',workflow_id:target.workflow_id,revision:target.revision}:{action:'get',run_id:target.run_id,compact:true};
+        const promise=coreWorkflow(workflow,tab);
+        saved={promise,time:Date.now(),active:false};workflowCardCache.set(key,saved);
+        const reply=await promise;saved.reply=reply;saved.active=reply.result.data.run?.status==='running';
+      }
+      const reply=saved.reply??await saved.promise;
+      if(!card.isConnected)return;
+      const data=reply.result.data;
+      card.querySelector('[data-workflow-state]').textContent=data.run?`${target.run_id} · ${data.run.status}`:`Revision ${data.revision} · ${data.execution_check}`;
+      const thumbnail=card.querySelector('[data-workflow-thumbnail]');
+      if(reply.graph && thumbnail.dataset.graph!==reply.graph) {thumbnail.innerHTML=reply.graph;thumbnail.dataset.graph=reply.graph;}
+      card.dataset.hydrated='true';
+    } catch(error) {
+      workflowCardCache.set(key,{active:true,time:Date.now(),error:true});
+      if(card.isConnected)card.querySelector('[data-workflow-state]').textContent=error.message;
+      card.dataset.hydrated='true';
+    } finally {delete card.dataset.loading;}
+  }
+  function hydrateWorkflowCards(){for(const card of document.querySelectorAll('[data-workflow-card]'))hydrateWorkflowCard(card);}
+  let workflowCardsQueued=false;
+  new MutationObserver(()=>{if(workflowCardsQueued)return;workflowCardsQueued=true;requestAnimationFrame(()=>{workflowCardsQueued=false;hydrateWorkflowCards();});}).observe(document.body,{childList:true,subtree:true});
+  setInterval(()=>{if(!document.hidden)hydrateWorkflowCards();},1500);
   el.filesExpand.addEventListener("click", toggleSidebar);
   el.status.addEventListener("mousedown", (event) => {
     if (event.target.closest("[data-mode]")) event.preventDefault();
@@ -1217,6 +1294,20 @@ import {panelHost} from './panels.mjs';
   el.transcript.addEventListener("click", (event) => {
     const pluginResult=event.target.closest('[data-plugin-result]');
     if (pluginResult) { panels.agentResult(pluginResult.dataset.pluginResult); return; }
+    const workflowRun=event.target.closest('[data-workflow-run]');
+    if(workflowRun){
+      event.stopPropagation();workflowRun.disabled=true;
+      const card=workflowRun.closest('[data-workflow-card]'),target=JSON.parse(workflowRun.dataset.workflowRun),tab=Number(card.dataset.tab);
+      (async()=>{
+        const checked=(await coreWorkflow({action:'check_definition',workflow_id:target.workflow_id,revision:target.revision},tab)).result.data;
+        if(checked.execution_check!=='ready')throw Error(checked.diagnostics?.map(d=>d.message).join('\n')||'Workflow is blocked');
+        const run_id=`wf-${Date.now()}-${Math.random().toString(16).slice(2,10)}`;
+        await coreWorkflow({action:'run',workflow_id:target.workflow_id,revision:target.revision,run_id,expected_package_digest:checked.package_digest},tab);
+        await panels.openWorkflow({kind:'run',run_id});
+      })().catch(error=>{card.querySelector('[data-workflow-state]').textContent=error.message;}).finally(()=>{workflowRun.disabled=false;});return;
+    }
+    const workflowOpen=event.target.closest('[data-workflow-open]');
+    if(workflowOpen){event.stopPropagation();const card=workflowOpen.closest('[data-workflow-card]');panels.openWorkflow(JSON.parse(workflowOpen.dataset.workflowOpen),card.dataset.workflowNode||null).catch(error=>{card.querySelector('[data-workflow-state]').textContent=error.message;});return;}
     const loadEarlier = event.target.closest("[data-load-earlier]");
     if (loadEarlier) {
       if (state.loadingEarlier) return;

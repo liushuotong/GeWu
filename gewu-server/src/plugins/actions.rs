@@ -83,6 +83,141 @@ impl Record {
 }
 
 impl PluginHost {
+    fn workflow_view(
+        &self,
+        workspace: &str,
+        session: &str,
+        id: &str,
+        epoch: u64,
+    ) -> Result<ViewBinding> {
+        let view = self.view(workspace, session, id)?;
+        let entries = self.entries.read().unwrap();
+        let registered = entries
+            .get(super::builtin::STUDIO_ID)
+            .and_then(|(_, p)| p.as_ref());
+        ensure!(
+            view.ready
+                && view.instance.activation.generation == epoch
+                && self.protected.contains(super::builtin::STUDIO_ID)
+                && registered.is_some_and(|p| p.root == view.instance.package.root)
+                && view.instance.package.manifest.id == super::builtin::STUDIO_ID,
+            "WORKFLOW_VIEW_DENIED: requires a ready official Studio view and current epoch"
+        );
+        Ok(view)
+    }
+
+    pub async fn workflow_action<F, Fut>(
+        &self,
+        workspace: &str,
+        root: &Path,
+        session: &str,
+        action: HostAction,
+        execute: F,
+    ) -> Result<Value>
+    where
+        F: FnOnce(
+            String,
+            std::path::PathBuf,
+            gewu_protocol::workflow::WorkflowAction,
+            gewu_graph::runtime::InvocationContext,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Value>,
+    {
+        use gewu_protocol::workflow::{WorkflowAction as W, WorkflowTarget};
+        let (id, epoch) = match &action {
+            HostAction::Workflow {
+                view_id,
+                view_epoch,
+                ..
+            }
+            | HostAction::SelectWorkflow {
+                view_id,
+                view_epoch,
+                ..
+            } => (view_id.clone(), *view_epoch),
+            _ => bail!("Not a workflow view action"),
+        };
+        self.workflow_view(workspace, session, &id, epoch)?;
+        let root = root.canonicalize()?;
+        let owner = root.to_string_lossy();
+        let (operation, selection) = match action {
+            HostAction::Workflow { workflow, .. } => {
+                ensure!(
+                    matches!(
+                        workflow,
+                        W::Describe { .. }
+                            | W::ListDefinitions { .. }
+                            | W::GetDefinition { .. }
+                            | W::ReadDefinition { .. }
+                            | W::CheckDefinition { .. }
+                            | W::Run { .. }
+                            | W::List { .. }
+                            | W::Get { .. }
+                            | W::InspectNode { .. }
+                            | W::ReadNodeText { .. }
+                            | W::Events { .. }
+                            | W::Transcript { .. }
+                            | W::ReadTraceOutput { .. }
+                            | W::ReadOutput { .. }
+                            | W::Cancel { .. }
+                            | W::Resume { .. }
+                            | W::Show { .. }
+                    ),
+                    "Action is not available through a view"
+                );
+                (workflow, None)
+            }
+            HostAction::SelectWorkflow {
+                target, node_id, ..
+            } => {
+                let operation = match &target {
+                    WorkflowTarget::Definition {
+                        workflow_id,
+                        revision,
+                    } => W::GetDefinition {
+                        workflow_id: workflow_id.clone(),
+                        revision: Some(*revision),
+                        node_id: node_id.clone(),
+                    },
+                    WorkflowTarget::Run { run_id } => W::Get {
+                        run_id: run_id.clone(),
+                        compact: true,
+                    },
+                };
+                (operation, Some((target, node_id)))
+            }
+            _ => unreachable!(),
+        };
+        let result = execute(
+            owner.into_owned(),
+            root,
+            operation,
+            gewu_graph::runtime::InvocationContext {
+                session_id: Some(session.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        self.workflow_view(workspace, session, &id, epoch)?;
+        if let Some((target, node)) = selection {
+            ensure!(result["ok"] == true, "Selected workflow is unavailable");
+            if let Some(node) = &node {
+                ensure!(
+                    result["data"]["graph"]["nodes"]
+                        .as_array()
+                        .is_some_and(|nodes| nodes.iter().any(|n| n["id"] == *node)),
+                    "Node not found in selected workflow"
+                );
+            }
+            let summary=json!({"workflow_target":target,"node_id":node,"definition":result["data"]["definition"],"source_path":result["data"]["source_path"],"instruction":"Inspect the exact selected revision before editing; apply with expected_revision. A run is immutable."}).to_string();
+            if let Some(view) = self.calls.lock().unwrap().views.get_mut(&id) {
+                view.selection = Some(summary);
+            }
+            return Ok(json!({"selected":true}));
+        }
+        Ok(result)
+    }
+
     async fn call_status(&self, owner: &str, workspace: &str, call_id: &str) -> Result<Value> {
         if let Some(record) = {
             let state = self.calls.lock().unwrap();
@@ -308,6 +443,9 @@ impl PluginHost {
         agent: Option<&gewu_core::types::ToolContext>,
     ) -> Result<Value> {
         match action {
+            HostAction::Workflow { .. } | HostAction::SelectWorkflow { .. } => {
+                bail!("Workflow view actions require the server workflow service")
+            }
             HostAction::SetEnabled { plugin_id, enabled } => {
                 self.set_enabled(&plugin_id, enabled).await?;
                 Ok(json!({"enabled":enabled}))

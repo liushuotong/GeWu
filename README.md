@@ -117,6 +117,8 @@ validated outputs, cancellation and same-build recovery on
 
 Start with `gewu workflow describe` and
 `gewu workflow check examples/workflows/report.yaml` against a running server.
+Ask the Build agent to create/show a workflow, or open the bundled **Workflow
+Studio** in Preview to inspect, check and explicitly run an exact revision.
 See the [workflow guide](docs/workflows.md) for authoring and recovery.
 
 ### Application plugins

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Workflow Studio</title><link rel="stylesheet" href="studio.css"></head>
+<body data-pane="canvas">
+<header>
+  <div class="heading"><span class="brand">◈</span><h1>Workflow Studio</h1><span id="status" role="status">Connecting…</span></div>
+  <div class="toolbar compact actions"><button id="library-toggle" aria-label="Toggle workflow library">Library</button><button id="check">Check workflow</button><button id="run" disabled>Run workflow</button><button id="cancel" hidden>Cancel run</button><button id="resume" hidden>Resume run</button><details class="more"><summary>Details</summary><div><button id="source">View source</button><p class="notice">Local-host execution · not a sandbox. Draft revisions and frozen run packages are separate. Execution completion does not certify evidence quality.</p><code id="package-identity"></code></div></details></div>
+</header>
+<div class="run-summary"><div id="identity">Create a workflow in chat.</div><div id="progress"></div><div id="current-activity" aria-live="polite"></div></div>
+<div id="errors" role="alert" hidden></div>
+<nav id="pane-tabs" aria-label="Studio panels"><button data-pane="canvas" aria-pressed="true">Canvas</button><button data-pane="node">Node</button><button data-pane="activity">Activity</button><button data-pane="results">Results</button></nav>
+<div id="workspace">
+  <aside class="library"><h2>Definitions</h2><div id="definitions"></div><button id="more-definitions" hidden>More definitions</button><h2>Runs</h2><div id="runs"></div><button id="more-runs" hidden>More runs</button></aside>
+  <main>
+    <div class="toolbar canvas-controls"><button id="zoom-out" aria-label="Zoom out">−</button><span id="zoom">100%</span><button id="zoom-in" aria-label="Zoom in">+</button><button id="fit" aria-label="Fit graph">Fit</button><button id="follow" aria-pressed="false">Follow active</button><button id="team-toggle" aria-pressed="false">Team</button></div>
+    <section id="viewport" role="region" aria-label="Workflow canvas" tabindex="0"><div id="stage"><svg id="edges" aria-hidden="true"></svg><div id="nodes"></div></div><p id="empty">Ask the agent to create and show a workflow.</p></section>
+    <section id="team" hidden aria-label="Agent team"></section>
+  </main>
+  <aside class="details" aria-label="Node inspector"><h2 id="node-title">Select a node</h2><nav id="inspector-tabs" aria-label="Node sections"></nav><div id="node-details"></div><section id="output-panel"><h3>Accepted outputs</h3><div id="outputs"></div><p class="muted">Escaped text preview · download preserves the accepted bytes.</p><pre id="output"></pre><button id="more-output" hidden>Read next chunk</button></section></aside>
+  <section class="activity" aria-label="Agent activity"><div class="activity-heading"><h2>Activity</h2><span id="trace-state" class="chip">No run selected</span><button id="trace-pause">Pause updates</button><button id="trace-earlier" hidden>Load earlier activity</button><button id="trace-latest" hidden>Back to latest</button><select id="trace-scope" aria-label="Activity node"><option value="">All nodes</option></select><select id="trace-attempt" aria-label="Activity attempt"><option value="0">All attempts</option></select></div><p id="trace-connectivity" class="muted"></p><ol id="trace-list" aria-label="Public execution trace"></ol></section>
+</div>
+<section class="results" aria-label="Workflow results"><div id="results-summary"></div><div id="results-review"></div><div id="results-actions" class="toolbar compact"></div><pre id="results-output"></pre></section>
+<script src="studio.js" type="module"></script>
+</body></html>

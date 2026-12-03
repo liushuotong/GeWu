@@ -12,6 +12,25 @@ and server-owned service. The older JSON `workflow_start` tools remain compatibl
 and now use the same graph runtime. See [`gewu-graph`](../gewu-graph/README.md) for
 the reusable runtime, store and binding contracts.
 
+## Create and inspect in Workflow Studio
+
+In Build mode, ask the agent to create a workflow/team. It writes the YAML and
+companion scripts, calls `workflow apply` to save a revision, then `workflow show`
+to reveal that exact target. Chat cards offer **Open workflow** and a separate,
+explicit **Run workflow** action. Creating/showing a definition never runs it.
+
+Studio is bundled under **PREVIEW → Plugins → Workflow Studio → Open…**; no
+marketplace installation is needed. Its canvas supports pan/zoom/Fit, keyboard
+selection and saved per-target view state. It shows blocked drafts, readiness,
+checks/runs/cancel/resume, node settings, full prompts, bound inputs, review rounds,
+public activity and accepted-output downloads. Hidden views pause inspection.
+Progress counts accepted deliveries rather than estimating execution time.
+
+Selection is validated against the exact revision/run before entering the next
+chat turn. Edits still require the current head revision; selecting an old run
+does not permit overwriting current source. Studio reopens only in sessions that
+explicitly showed it. Completion notices open the exact run without executing it.
+
 ## Start with a check
 
 Start a configured GeWu server in the workspace containing the definition:

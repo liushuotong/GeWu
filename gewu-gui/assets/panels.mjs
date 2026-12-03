@@ -410,7 +410,8 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
           }
           return {...context, state};
         }, {
-          getContext: (_, ctx) => ctx,
+            getContext: (_, ctx) => ctx,
+            isVisible: () => !document.hidden && panel.content.getClientRects().length > 0,
           callTool: ({tool, args, contextRef}) => request({action: 'call', instanceId: instance.id, viewId, tool, args, contextRef}),
           waitCall: ({callId,timeoutMs}) => request({action:'wait_call', callId, timeoutMs}),
           resolveResource: ({resource}) => request({action: 'resource', instanceId: instance.id, viewId, resource}),
@@ -420,7 +421,31 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
             const {url}=await request({action:'resource',instanceId:instance.id,viewId,resource});
             const link=document.createElement('a');link.href=`${url}${url.includes('?')?'&':'?'}download=1`;link.download=resource.uri.split('/').at(-1)||'artifact';document.body.append(link);link.click();link.remove();return {downloaded:true};
           },
-          publishContext: ({summary}) => request({action: 'publish_context', viewId, summary}),
+            publishContext: ({summary}) => request({action: 'publish_context', viewId, summary}),
+            workflow: ({workflow}, ctx) => request({action:'workflow',viewId,viewEpoch:ctx.viewEpoch,workflow}),
+            downloadWorkflowOutput: async ({runId,node:nodeId,port,activationId,attempt},ctx) => {
+              if(instance.pluginId!=='gewu-workflow-studio')throw Error('Workflow downloads require Workflow Studio');
+              const chunks=[];let cursor=0,identity=null,total=0;
+              do {
+                const reply=await request({action:'workflow',viewId,viewEpoch:ctx.viewEpoch,workflow:{action:'read_output',run_id:runId,node:nodeId,port,activation_id:activationId??null,attempt:activationId?attempt??1:null,cursor,limit:262144}});
+                if(!reply.ok)throw Error(reply.error?.message??'Output unavailable');
+                const output=reply.data,current=JSON.stringify([output.bytes,output.sha256,output.origin]);
+                if(identity!==null&&identity!==current)throw Error('Output identity changed while downloading');
+                identity=current;
+                if(!Number.isSafeInteger(output.bytes)||output.bytes>128*1024*1024)throw Error('Output exceeds download bound');
+                const bytes=Uint8Array.from(atob(output.content_base64),c=>c.charCodeAt(0));
+                if(output.cursor!==cursor||bytes.length>262144||cursor+bytes.length>output.bytes)throw Error('Invalid output window');
+                chunks.push(bytes);total+=bytes.length;
+                const next=output.next_cursor;
+                if(next!==null&&(!Number.isSafeInteger(next)||next!==cursor+bytes.length||next<=cursor||next>=output.bytes))throw Error('Invalid output cursor');
+                if(next===null&&total!==output.bytes)throw Error('Incomplete output download');
+                cursor=next;
+              }while(cursor!==null);
+              const url=URL.createObjectURL(new Blob(chunks,{type:'application/octet-stream'}));
+              const link=document.createElement('a');link.href=url;link.download=`${runId}-${nodeId}-${port}`;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+              return {downloaded:true,bytes:total};
+            },
+            selectWorkflow: ({target,nodeId}, ctx) => request({action:'select_workflow',viewId,viewEpoch:ctx.viewEpoch,target,nodeId}),
           saveState: async ({state: next}) => { const saved = await request({action: 'save_state', viewId, state: next}); if (!disposed) write(savedKey, saved); return saved; },
           requestService: ({serviceId, path, method}) => request({action: 'service', viewId, serviceId, path, method}),
           getCall: ({callId}) => request({action: 'call_status', callId}),
@@ -949,8 +974,16 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     const epoch = tabEpoch;
     syncing = (async () => {
       try {
-        const {instances} = await request({action: 'list'});
+        const {plugins,instances} = await request({action: 'list'});
         if (tabEpoch !== epoch) return;
+        const studio=plugins?.find(plugin=>plugin.id==='gewu-workflow-studio' && plugin.builtin && (plugin.session?.enabled??plugin.enabled));
+        if(studio && !instances.some(instance=>instance.pluginId===studio.id)) {
+          const view=studio.views?.find(view=>view.id==='studio');
+          if(view && read(`${stateKey(scope,{pluginId:studio.id},view)}:visible`,false)) {
+            instances.push(await request({action:'open',pluginId:studio.id}));
+            if(tabEpoch!==epoch)return;
+          }
+        }
         const live = new Set(instances.map((i) => i.id));
         for (const [id, panel] of [...panels]) {
           if (panel.instanceId && !live.has(panel.instanceId)) {
@@ -970,6 +1003,9 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
           }
           const view = primaryView(instance);
           if (!view || dismissed.has(instance.id)) continue;
+          // A workspace-scoped Studio is visible only in sessions that opened it.
+          if (instance.pluginId === 'gewu-workflow-studio'
+              && (!scope.session_id || !read(`${stateKey(scope, instance, view)}:visible`, false))) continue;
           if (instance.autoPreview === false && !read(`${stateKey(scope, instance, view)}:visible`, false)) continue;
           if (panels.has(`${instance.id}/${view.id}`)) continue;
           // Reattaching a live app must not steal the file or result the user is viewing.
@@ -1199,5 +1235,15 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
     refresh();
   }
 
-  return {switchTab, sync, agentResult, setVisible: (on) => { if (on) sync(); }};
+  async function openWorkflow(target,nodeId=null) {
+    const instance=await requestFor()({action:'open',pluginId:'gewu-workflow-studio'});
+    const view=instance.views.find(v=>v.id==='studio');
+    if(!view) throw Error('Workflow Studio is unavailable');
+    const key=stateKey(scope,instance,view);
+    write(key,{...read(key,{}),target,focusNode:nodeId});
+    const panel=panels.get(`${instance.id}/${view.id}`);
+    if(panel) {active=`${instance.id}/${view.id}`;render();onShow?.();await panel.reload?.();}
+    else await openView(instance,view,null);
+  }
+  return {switchTab, sync, agentResult, openWorkflow, setVisible: (on) => { if (on) sync(); }};
 }

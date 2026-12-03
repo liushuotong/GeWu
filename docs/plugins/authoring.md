@@ -102,6 +102,19 @@ build. Manifest/backend/settings changes require restarting GeWu to reload the
 configuration. A registered source directory is not itself the installed package.
 GeWu does not watch source paths or replace running code automatically.
 
+## Workflows are host-owned
+
+Compose workflows through the core `workflow` tool or CLI, not one application
+package per graph. See [YAML workflows](../workflows.md). The bundled Workflow
+Studio is an inert presentation adapter over that same service.
+
+Its `workflow` / `selectWorkflow` view methods require the protected official
+package, correct workspace/session, a ready view and current view epoch. They are
+not a general third-party plugin execution grant. Source-writing actions remain
+on the core tool/CLI; the frame cannot supply credentials, SQL or host-root
+overrides. Accepted artifact downloads use the narrow parent-panel bridge,
+without relaxing the opaque-frame sandbox.
+
 ## Test
 
 Run `sdk/python/conformance.py` against the staged package. A browser spec can export `register({test,expect,startFixture})`; GeWu's `application-plugin.spec.mjs` loads that spec with `GEWU_APP_SPEC` and `GEWU_APP_PLUGIN`. `startFixture({settings})` starts the actual Rust server and GUI on loopback, returning `url`, a temporary workspace `root`, and `close()`. Keep native engine fixtures small and pass configured dependencies explicitly. Package smoke tests should fail clearly when a required binary is missing.

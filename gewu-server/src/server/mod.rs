@@ -1395,6 +1395,36 @@ async fn handle_request(
                 )
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if matches!(
+                &action,
+                gewu_protocol::plugin::HostAction::Workflow { .. }
+                    | gewu_protocol::plugin::HostAction::SelectWorkflow { .. }
+            ) {
+                let service = state
+                    .workflow_service()
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+                let result = state
+                    .bootstrap
+                    .plugins
+                    .workflow_action(
+                        &current.workspace.id,
+                        Path::new(&current.workspace.path),
+                        &current.session_id,
+                        action,
+                        move |owner, root, operation, invocation| async move {
+                            service
+                                .handle_with_invocation(&owner, &root, operation, invocation)
+                                .await
+                        },
+                    )
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+                return Ok(Handled::Reply(ServerMessage::Plugin {
+                    id: request.id,
+                    result,
+                }));
+            }
             if let gewu_protocol::plugin::HostAction::AgentResult { result_id } = &action {
                 use gewu_core::traits::SessionStateStore;
                 let id = uuid::Uuid::parse_str(result_id)

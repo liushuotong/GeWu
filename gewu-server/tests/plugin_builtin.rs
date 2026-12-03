@@ -36,6 +36,13 @@ fn bundled_marketplace_is_materialized_from_the_binary_and_protected() {
         .unwrap();
     assert_eq!(entry["builtin"], true);
     assert_eq!(entry["enabled"], true);
+    let studio = host
+        .catalog()
+        .into_iter()
+        .find(|entry| entry["id"] == "gewu-workflow-studio")
+        .expect("Workflow Studio must be bundled with the host");
+    assert_eq!(studio["builtin"], true);
+    assert_eq!(studio["enabled"], true);
     let materialized = home
         .path()
         .join(".gewu/builtin-plugins/gewu-marketplace/0.1.0");

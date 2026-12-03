@@ -574,7 +574,7 @@ fn render_tool_run(out: &mut String, tab: &Tab, run: &[Block], first: usize) {
 /// `ToggleGroup` handler both use this so they classify runs identically.
 pub(crate) fn is_workflow_run(run: &[Block]) -> bool {
     run.iter()
-        .any(|block| matches!(block, Block::Tool { tool, .. } if tool.starts_with("workflow_")))
+        .any(|block| matches!(block, Block::Tool { tool, .. } if tool == "workflow" || tool.starts_with("workflow_")))
 }
 
 /// Whether a tool run is the standalone `question` card. The card's rail and
@@ -649,6 +649,31 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str("</div>\n");
         return;
     };
+    if tool == "workflow"
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
+        && value["ok"] == true
+        && value["presentation"]["schema_version"] == 1
+        && let Ok(target) = serde_json::from_value::<gewu_protocol::workflow::WorkflowTarget>(
+            value["presentation"]["target"].clone(),
+        )
+    {
+        let target = escape(&serde_json::to_string(&target).expect("target serialization"));
+        let run_button = if value["presentation"]["target"]["kind"] == "definition" {
+            format!(
+                "<button type=\"button\" class=\"tool-more\" data-workflow-run=\"{target}\">Run workflow</button>"
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "<section class=\"wf-target-card\" data-workflow-card=\"{target}\" data-tab=\"{}\" data-workflow-reveal=\"{}\" data-workflow-node=\"{}\"><b>{}</b><span data-workflow-state>Loading workflow…</span><div data-workflow-thumbnail></div><button type=\"button\" class=\"tool-more\" data-workflow-open=\"{target}\">Open workflow</button>{run_button}</section>",
+            tab.id,
+            value["presentation"]["reveal"] == true,
+            escape(value["presentation"]["node_id"].as_str().unwrap_or("")),
+            escape(value["presentation"]["name"].as_str().unwrap_or("Workflow"))
+        );
+    }
     if (tool == "plugin_call" || tool.starts_with("plg_"))
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
         && let Some(id) = value["resultId"].as_str()
@@ -1718,6 +1743,23 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workflow_definition_cards_keep_the_exact_revision_and_explicit_run_action() {
+        let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
+            question: None,
+            tool: "workflow".into(),
+            input: "{}".into(),
+            output: Some(r#"{"ok":true,"presentation":{"schema_version":1,"target":{"kind":"definition","workflow_id":"flow","revision":2},"name":"Flow"}}"#.into()),
+            images: Vec::new(),
+            status: None,
+        }]);
+        let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+        assert!(html.contains("data-workflow-card"), "{html}");
+        assert!(html.contains("data-workflow-run"), "{html}");
+        assert!(html.contains("&quot;revision&quot;:2"), "{html}");
+    }
+
     #[test]
     fn json_plugin_result_ids_render_application_links() {
         for tool in ["plugin_call", "plg_demo_echo_123"] {
