@@ -9,11 +9,11 @@
 - Browser-native applications use `views[].kind: "webapp"` (see [authoring](authoring.md)). Local GUI uses isolated `gui.gewu.localhost` / per-view `apps.gewu.localhost` origins by default. Remote deployments configure `--public-origin` and `--plugin-app-origin-template`; without usable origins the agent tools still work but opening the view returns `APP_ORIGIN_NOT_CONFIGURED`.
 - Verified development platform: Linux. On macOS independent process-group registration is not implemented; only use adapters that can end and reap their workers on their own. No Windows lifecycle support is claimed.
 - The reference package is `gewu-server/tests/fixtures/plugin-adapter`. It exercises an opaque iframe, a native service through the separate GUI proxy, file results, progress, cancellation and real shutdown. Browser refresh can restore layouts and attach to current server activity. Restarting the server does not resume native work.
-- Run `scripts/check-plugin-host.sh --contracts --browser` for host regressions. Run `--applications` with a real release test manifest when application packages and their native runtime dependencies are ready. Fixture results are not a substitute for those smoke tests.
+- Run the explicit [Host verification commands](../../README.md#verify) for host regressions. Use Marketplace's application gate with a real release test manifest when application packages and their native runtime dependencies are ready. Fixture results are not a substitute for those smoke tests.
 
 ## Real application gate
 
-`python3 scripts/check-plugin-applications.py /path/to/applications.json` requires
+`python3 "$GEWU_MARKETPLACE_ROOT/deploy/check-plugin-applications.py" /path/to/applications.json --gewu-root "$GEWU_ROOT"` requires
 a nonempty manifest with unique plugin IDs. Use `--require-plugins id1,id2` to
 enforce the exact expected application set. Each entry supplies `id`,
 `package`, `settings`, `workspace`, `scenario`, `guiSpec` and `realSmokeArgv`

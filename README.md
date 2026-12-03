@@ -124,10 +124,21 @@ Use Rust 1.96.0, Python 3.11+ with `jsonschema`, Node.js and Playwright Chromium
 
 ```sh
 npm --prefix gewu-gui/tests/browser ci
-npm --prefix gewu-gui/tests/browser exec -- playwright install chromium
-RUSTUP_TOOLCHAIN=1.96.0 bash scripts/check-plugin-host.sh --contracts --browser
+(cd gewu-gui/tests/browser && npx playwright install chromium)
+export RUSTUP_TOOLCHAIN=1.96.0
+cargo fmt --all --check
+bash -n install.sh
+cargo build --workspace --locked
+test_home=$(mktemp -d)
+CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$test_home" cargo test --workspace --locked
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s sdk/python -p 'test_*.py'
+node --test gewu-gui/tests/panels.test.mjs gewu-gui/tests/plugin_app_bridge.test.mjs
+npm --prefix gewu-gui/tests/browser test
 ```
 
-This runs workspace tests, adapter/package contracts and fixture browser tests.
+This runs workspace tests, adapter contracts and fixture browser tests. Release
+packers and isolated-install acceptance live in the Marketplace repository.
+The disposable test HOME keeps personal plugin installations out of the fixtures.
 Real application packages and native runtimes use the separate
 [application gate](docs/plugins/compatibility.md).

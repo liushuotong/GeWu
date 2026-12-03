@@ -12,7 +12,7 @@ class AdapterConformance(unittest.TestCase):
         demo = root / "gewu-server/tests/fixtures/plugin-adapter"
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run([
-                sys.executable, str(root / "scripts/plugin-conformance.py"), "--package", str(demo),
+                sys.executable, str(root / "sdk/python/conformance.py"), "--package", str(demo),
                 "--settings", str(demo / "settings.json"), "--scenario", str(demo / "scenario.json"),
                 "--workspace", directory, "--schema-root", str(root / "gewu-protocol/schema"),
             ], capture_output=True, text=True, timeout=15,

@@ -104,4 +104,4 @@ GeWu does not watch source paths or replace running code automatically.
 
 ## Test
 
-Run `scripts/plugin-conformance.py` against the staged package. A browser spec can export `register({test,expect,startFixture})`; GeWu's `application-plugin.spec.mjs` loads that spec with `GEWU_APP_SPEC` and `GEWU_APP_PLUGIN`. `startFixture({settings})` starts the actual Rust server and GUI on loopback, returning `url`, a temporary workspace `root`, and `close()`. Keep native engine fixtures small and pass configured dependencies explicitly. Package smoke tests should fail clearly when a required binary is missing.
+Run `sdk/python/conformance.py` against the staged package. A browser spec can export `register({test,expect,startFixture})`; GeWu's `application-plugin.spec.mjs` loads that spec with `GEWU_APP_SPEC` and `GEWU_APP_PLUGIN`. `startFixture({settings})` starts the actual Rust server and GUI on loopback, returning `url`, a temporary workspace `root`, and `close()`. Keep native engine fixtures small and pass configured dependencies explicitly. Package smoke tests should fail clearly when a required binary is missing.

@@ -48,11 +48,13 @@ fetching a remote definition.
 
 ## Publication
 
-Build the package with `scripts/plugin-release.py`. Pack a prepared runtime with
+Build the package with Marketplace's `publisher/plugin_release.py`. Pack a prepared runtime with
 Python 3.11+ and the existing `jsonschema` dependency:
 
 ```sh
-python3 scripts/plugin-runtime.py --root /path/to/runtime --out /path/to/new-output \
+python3 "$GEWU_MARKETPLACE_ROOT/publisher/plugin_runtime.py" \
+  --schema-root "$GEWU_ROOT/gewu-protocol/schema" \
+  --root /path/to/runtime --out /path/to/new-output \
   --profile core --minimum-system-version 2.28
 ```
 

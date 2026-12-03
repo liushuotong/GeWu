@@ -281,7 +281,7 @@ fontconfig database and (for the Pixi packer) a CA bundle. A clean host still
 needs a supported glibc (Linux x86_64 2.28+) and, when a remote GeWu server is
 used, the plugin runs on that server rather than on the browser's computer.
 
-The repository's `scripts/check-plugin-clean-install.py` verifies signed
+Marketplace's `deploy/check-plugin-clean-install.py` verifies signed
 artifacts with a fresh HOME, hostile PATH entries for common package managers,
 and no network besides loopback. `--download-first` starts a loopback mirror
 that supports byte ranges, installs with no pre-filled artifact cache, then

@@ -19,7 +19,8 @@ env:
 jobs:
   test:
     name: Build and test workspace
-    runs-on: ubuntu-latest
+    # Locked Playwright does not support ubuntu-latest's Ubuntu 26.04 yet.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -40,11 +41,16 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install plugin test dependencies
-        run: |
-          python -m pip install jsonschema
-          npm --prefix gewu-gui/tests/browser ci
-          npm --prefix gewu-gui/tests/browser exec -- playwright install --with-deps chromium
+      - name: Install Python test dependencies
+        run: python -m pip install jsonschema
+
+      - name: Install browser test dependencies
+        working-directory: gewu-gui/tests/browser
+        run: npm ci
+
+      - name: Install Chromium
+        working-directory: gewu-gui/tests/browser
+        run: npx playwright install --with-deps chromium
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
@@ -59,4 +65,16 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test workspace
-        run: bash scripts/check-plugin-host.sh --contracts --browser
+        run: cargo test --workspace --locked
+
+      - name: Test Python SDK
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python -m unittest discover -s sdk/python -p 'test_*.py'
+
+      - name: Test GUI contracts
+        run: node --test gewu-gui/tests/panels.test.mjs gewu-gui/tests/plugin_app_bridge.test.mjs
+
+      - name: Test Chromium journeys
+        working-directory: gewu-gui/tests/browser
+        run: npm test

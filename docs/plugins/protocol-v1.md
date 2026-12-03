@@ -31,7 +31,7 @@ For a child requiring its own process group, send `type:"event"` (on a pending r
 With Python 3.11+ and `jsonschema` installed, use:
 
 ```sh
-python scripts/plugin-conformance.py --package DIR --settings settings.json \
+python sdk/python/conformance.py --package DIR --settings settings.json \
   --workspace DIR --scenario scenario.json --schema-root gewu-protocol/schema
 ```
 
