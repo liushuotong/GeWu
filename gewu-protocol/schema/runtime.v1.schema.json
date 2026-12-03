@@ -9,17 +9,29 @@
     "Target": {"type": "object", "additionalProperties": false, "required": ["os", "arch"], "properties": {
       "os": {"enum": ["linux", "macos"]},
       "arch": {"enum": ["x86_64", "aarch64"]},
-      "libc": {"type": "string", "minLength": 1}
-    }},
-    "RuntimeManifest": {"type": "object", "additionalProperties": false, "required": ["schemaVersion", "id", "version", "plugin", "target", "launcher", "probe", "capabilities"], "properties": {
+      "libc": {"const": "glibc"}
+    },
+      "if": {"properties": {"os": {"const": "linux"}}},
+      "then": {"required": ["libc"]},
+      "else": {"not": {"required": ["libc"]}}
+    },
+    "Path": {"type": "string", "pattern": "^[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*$"},
+    "RuntimeManifest": {"type": "object", "additionalProperties": false, "required": ["schemaVersion", "id", "version", "plugin", "target", "launcher", "launcherMode", "probe", "capabilities", "installation"], "properties": {
       "schemaVersion": {"$ref": "#/$defs/Version"},
       "id": {"$ref": "#/$defs/Id"},
       "version": {"$ref": "#/$defs/Semver"},
       "plugin": {"$ref": "#/$defs/Id"},
       "target": {"$ref": "#/$defs/Target"},
       "launcher": {"type": "string", "pattern": "^[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*$"},
+      "launcherMode": {"enum": ["adapter", "interpreter"]},
       "probe": {"type": "string", "pattern": "^[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*$"},
-      "capabilities": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+      "capabilities": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+      "probeTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+      "installation": {"oneOf": [
+        {"type": "object", "required": ["kind"], "additionalProperties": false, "properties": {"kind": {"const": "ready"}}},
+        {"type": "object", "required": ["kind", "archive", "unpacker", "environmentName"], "additionalProperties": false,
+         "properties": {"kind": {"const": "pixi-pack"}, "archive": {"$ref": "#/$defs/Path"}, "unpacker": {"$ref": "#/$defs/Path"}, "environmentName": {"const": "env"}}}
+      ]}
     }}
   }
 }

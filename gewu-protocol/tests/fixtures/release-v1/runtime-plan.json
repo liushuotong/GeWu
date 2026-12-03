@@ -24,7 +24,8 @@
       "version": "0.2.0",
       "target": {"os": "linux", "arch": "x86_64", "libc": "glibc"},
       "artifact": {"url": "https://plugin.regulogen.cn/releases/download/paper-0.2.0/paper-0.2.0.runtime.zip", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 200},
-      "manifest": {"url": "https://plugin.regulogen.cn/releases/download/paper-0.2.0/paper-0.2.0.runtime.zip.json", "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 300}
+      "manifest": {"url": "https://plugin.regulogen.cn/releases/download/paper-0.2.0/paper-0.2.0.runtime.zip.json", "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 300},
+      "profile":"core", "requirements":{"minimumGlibc":"2.28"}, "unpackedBytes":500, "installedBytesUpperBound":1000
     }
   ]
 }

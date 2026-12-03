@@ -34,38 +34,42 @@ test('Marketplace shows one latest release per plugin and copies the right repai
       };
       const baseManifest = JSON.parse(await readFile(join(pkg, 'plugin.json'), 'utf8'));
       const releases = [];
-      for (const {id, version, fail, fallback, reuse, missingExternal, slow} of [
+      for (const {id, version, fail, fallback, reuse, missingExternal, slow, direct} of [
         {id:'demo', version:'0.1.0', fail:false},
         {id:'demo-fail', version:'0.2.0', fail:true},
         {id:'demo-fallback', version:'0.1.0', fail:true, fallback:true},
         {id:'demo-reuse', version:'0.1.0', fail:true, reuse:true},
         {id:'demo-bundle-fallback', version:'0.1.0', fail:false, missingExternal:true},
         {id:'demo-slow', version:'0.1.0', fail:false, slow:true},
+        {id:'demo-adapter', version:'0.1.0', fail:false, direct:true},
       ]) {
         const runtime = join(temp, `runtime-${id}`);
         await mkdir(join(runtime, 'bin'), {recursive:true});
-        const manifest = JSON.stringify({schemaVersion:'gewu.runtime/v1', id:`${id}-runtime`, version, plugin:id, target, launcher:'bin/launch', probe:'bin/probe', capabilities:[]});
+        const manifest = JSON.stringify({schemaVersion:'gewu.runtime/v1', id:`${id}-runtime`, version, plugin:id, target, launcher:'bin/launch', launcherMode:direct ? 'adapter' : 'interpreter', probe:'bin/probe', capabilities:[], installation:{kind:'ready'}});
         await writeFile(join(runtime, 'runtime.json'), manifest);
-        await writeFile(join(runtime, 'bin/launch'), '#!/bin/sh\nexit 0\n', {mode:0o755});
-        await writeFile(join(runtime, 'bin/probe'), fail ? '#!/bin/sh\necho "fixture dependency was not found" >&2\necho "https://user:credential@example.org/private" >&2\nexit 17\n' : '#!/bin/sh\nexit 0\n', {mode:0o755});
-        await writeFile(join(pkg, 'plugin.json'), JSON.stringify({...baseManifest, id, version}));
+        const launch = direct ? '#!/bin/sh\nexec python3 "$GEWU_PLUGIN_ROOT/adapter.py"\n' : '#!/bin/sh\nexit 0\n';
+        const probe = fail ? '#!/bin/sh\necho "fixture dependency was not found" >&2\necho "https://user:credential@example.org/private" >&2\nexit 17\n' : '#!/bin/sh\nexit 0\n';
+        await writeFile(join(runtime, 'bin/launch'), launch, {mode:0o755});
+        await writeFile(join(runtime, 'bin/probe'), probe, {mode:0o755});
+        await writeFile(join(pkg, 'plugin.json'), JSON.stringify({...baseManifest, id, version,
+          ...(direct ? {views:baseManifest.views.map(view => view.kind === 'webview' ? {...view, title:'Adapter View'} : view)} : {})}));
         await chmod(join(pkg, 'adapter.py'), 0o755);
         await zip('zip', ['-qr', join(temp, `pkg-${id}.zip`), '.'], {cwd:pkg});
         await zip('zip', ['-qr', join(temp, `rt-${id}.zip`), '.'], {cwd:runtime});
         const ref = 'a'.repeat(40);
-        const bundled = {id:`${id}-runtime`, version, target, artifact:asset(`/runtime-${id}`, await readFile(join(temp, `rt-${id}.zip`))), manifest:asset(`/manifest-${id}`, manifest)};
-        releases.push({schemaVersion:(fallback || reuse || missingExternal) ? 'gewu.release/v2' : 'gewu.release/v1', releaseId:`${id}-${version}`, plugin:id, version,
+        const unpackedBytes = Buffer.byteLength(manifest) + Buffer.byteLength(launch) + Buffer.byteLength(probe);
+        const bundled = {kind:'bundled', id:`${id}-runtime`, version, target, artifact:asset(`/runtime-${id}`, await readFile(join(temp, `rt-${id}.zip`))), manifest:asset(`/manifest-${id}`, manifest),
+          profile:'core', requirements:target.os === 'linux' ? {minimumGlibc:'2.0'} : {minimumOsVersion:'10.0'}, unpackedBytes, installedBytesUpperBound:unpackedBytes};
+        const providers = [bundled];
+        if (fallback || reuse || missingExternal) providers.push({kind:'external', id:'fixture-python', target, executable:{commands:['python3']}, probe:{args:['-c',missingExternal ? 'raise RuntimeError("no usable browser")' : 'print("ok")'],timeoutSeconds:5}});
+        releases.push({schemaVersion:'gewu.release/v1', releaseId:`${id}-${version}`, plugin:id, version,
           channel:'stable', releaseNotes:'Create scientific figures.\n\nPackaging changes for this release.', gewu:{api:'gewu.plugin/v1', host:'>=0.1.0'},
           package:asset(`/package-${id}`, await readFile(join(temp, `pkg-${id}.zip`))),
-          runtimes:[bundled],
-          ...((fallback || reuse || missingExternal) ? {runtimePlan:{schemaVersion:'gewu.runtime-plan/v1', policies:fallback ? ['bundled','external'] : ['external','bundled'], providers:[
-            {kind:'bundled', ...bundled},
-            {kind:'external', id:'fixture-python', target, executable:{commands:['python3']}, probe:{args:['-c',missingExternal ? 'raise RuntimeError("no usable browser")' : 'print("ok")'],timeoutSeconds:5}},
-          ]}} : {}),
+          runtimePlan:{schemaVersion:'gewu.runtime-plan/v1', policies:providers.length === 1 ? ['bundled'] : fallback ? ['bundled','external'] : ['external','bundled'], providers},
           capabilities:[], permissions:[], provenance:{builder:'fixture', source:'https://github.com/example/demo', sourceCommit:ref,
             buildInputs:[`application-source=https://github.com/example/demo/tree/${ref}`, `plugin-source=https://github.com/example/demo/tree/${ref}/plugin`, `runtime-recipe=https://github.com/example/demo/blob/${ref}/runtime.toml`, `installation-guide=https://github.com/example/demo/blob/${ref}/INSTALL.md`], createdAt:new Date().toISOString()}});
       }
-      const index = Buffer.from(JSON.stringify({schemaVersion:'gewu.marketplace/v2',repository:'official',keyId:'official-v1',
+      const index = Buffer.from(JSON.stringify({schemaVersion:'gewu.marketplace/v1',repository:'official',keyId:'official-v1',
         generatedAt:new Date().toISOString(), expiresAt:new Date(Date.now() + 3_600_000).toISOString(), releases}));
       assets.set('/index.v1.json', index);
       assets.set('/index.v1.json.sig', sign(null, index, privateKey).toString('base64'));
@@ -80,8 +84,8 @@ test('Marketplace shows one latest release per plugin and copies the right repai
     await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible();
     await openPreview(page);
     await page.getByRole('button', {name:'Marketplace', exact:true}).click();
-    await expect(page.locator('.plugin-marketplace .plugin-row')).toHaveCount(6);
-    for (const [id, kind] of [['demo-reuse', 'external'], ['demo-bundle-fallback', 'bundled']]) {
+    await expect(page.locator('.plugin-marketplace .plugin-row')).toHaveCount(7);
+    for (const [id, kind] of [['demo-reuse', 'external'], ['demo-bundle-fallback', 'bundled'], ['demo-adapter', 'bundled']]) {
       const row = page.locator('.plugin-marketplace .plugin-row').filter({hasText:`${id} 0.1.0`});
       await row.getByRole('button', {name:'Install',exact:true}).click();
       await expect(row.getByRole('button', {name:'Open…',exact:true})).toBeVisible();
@@ -157,6 +161,9 @@ test('Marketplace shows one latest release per plugin and copies the right repai
     await expect(repair).not.toHaveValue(first);
     const after = JSON.parse(await readFile(join(fixture.home,'.gewu/plugins/state.json'), 'utf8'));
     expect(after.plugins.demo.activeGeneration).toBe('demo-0.1.0');
+    const direct = page.locator('.plugin-marketplace .plugin-row').filter({hasText:'demo-adapter 0.1.0'});
+    await direct.getByRole('button', {name:'Open…',exact:true}).click();
+    await expect(page.frameLocator('iframe[title="Adapter View"]').getByRole('heading')).toHaveText('GeWu connected');
   } finally {
     await fixture?.close();
     http.closeAllConnections();

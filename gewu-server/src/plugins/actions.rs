@@ -968,7 +968,7 @@ impl PluginHost {
                     let release = super::marketplace::select_for_install_reported(&index, &plugin_id, version.as_deref(), &channel, &target, &self.host_version, &runtime, app_origin, profile, Some(&mut report))?;
                     report.stage("runtime_selection");
                     let selections = if profile != "core" {
-                        vec![RuntimeSelection::Bundled(super::runtime::select_runtime_profile(&release.runtimes, &target, profile)?)]
+                        vec![RuntimeSelection::Bundled(super::runtime::select_runtime_profile(release.bundled_runtimes(), &target, profile)?)]
                     } else if runtime == "auto" {
                         RuntimeSelection::auto_candidates(release, &target, None)?
                     } else {
@@ -1014,25 +1014,7 @@ impl PluginHost {
         release: &gewu_protocol::release::Release,
         target: &gewu_protocol::release::Target,
     ) -> Vec<Value> {
-        let Some(plan) = &release.runtime_plan else {
-            let version = super::runtime::system_version();
-            return release
-                .runtimes
-                .iter()
-                .filter(|runtime| runtime.target == *target)
-                .filter(|runtime| super::runtime::profile_compatible(runtime, version.as_deref(), runtime.profile.as_deref().unwrap_or("core")))
-                .map(|runtime| {
-                    json!({
-                        "id": runtime.id,
-                        "kind": "bundled",
-                        "profile": runtime.profile.as_deref().unwrap_or("core"),
-                        "bytes": runtime.artifact.bytes,
-                        "available": release.check_host(&self.host_version).is_ok(),
-                        "detail": format!("downloads {} MB", runtime.artifact.bytes.div_ceil(1_000_000)),
-                    })
-                })
-                .collect();
-        };
+        let plan = &release.runtime_plan;
         plan.providers
             .iter()
             .filter(|provider| provider.target() == target)
@@ -1062,15 +1044,16 @@ impl PluginHost {
                         "detail": if available { format!("{manager} detected") } else { format!("{manager} is not installed") },
                     })
                 }
-                gewu_protocol::release::RuntimeProvider::Bundled { artifact, .. } => {
-                    let available = release.runtimes.iter().any(|runtime| {
-                        runtime.id == provider.id() && runtime.target == *target
-                    });
+                gewu_protocol::release::RuntimeProvider::Bundled(runtime) => {
+                    let available = release.check_host(&self.host_version).is_ok()
+                        && super::runtime::profile_compatible(runtime, super::runtime::system_version().as_deref(), &runtime.profile);
                     json!({
                         "id": provider.id(),
                         "kind": provider.kind(),
+                        "profile": runtime.profile,
+                        "bytes": runtime.artifact.bytes,
                         "available": available,
-                        "detail": if available { format!("downloads {} MB", artifact.bytes.div_ceil(1_000_000)) } else { "no matching artifact".into() },
+                        "detail": if available { format!("downloads {} MB", runtime.artifact.bytes.div_ceil(1_000_000)) } else { "Host or system requirements are not met".into() },
                     })
                 }
             })

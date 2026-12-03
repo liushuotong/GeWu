@@ -4,8 +4,8 @@ use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures::StreamExt;
 use gewu_protocol::release::{
-    Artifact, MARKETPLACE_SCHEMA, MARKETPLACE_V2_SCHEMA, MARKETPLACE_V3_SCHEMA, MarketplaceIndex,
-    RELEASE_V2_SCHEMA, RELEASE_V3_SCHEMA, Release, ReleaseSelectionError, Target,
+    Artifact, MARKETPLACE_SCHEMA, MarketplaceIndex, RELEASE_SCHEMA, Release, ReleaseSelectionError,
+    Target,
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::Value;
@@ -93,11 +93,13 @@ impl MarketplaceClient {
         deadline: Duration,
         report: &mut Attempt,
     ) -> Result<GenerationState> {
-        if release.schema_version == "gewu.release/v3"
-            && let Some(RuntimeSelection::Bundled(runtime)) = selections.first()
-            && let Some(budget) = runtime.installed_bytes_upper_bound
-        {
-            let estimate = self.install_bytes(manager, release, runtime, budget)?;
+        if let Some(RuntimeSelection::Bundled(runtime)) = selections.first() {
+            let estimate = self.install_bytes(
+                manager,
+                release,
+                runtime,
+                runtime.installed_bytes_upper_bound,
+            )?;
             #[cfg(unix)]
             anyhow::ensure!(
                 available_bytes(manager.state.root())? >= estimate,
@@ -229,45 +231,19 @@ impl MarketplaceClient {
             .map_err(|_| MarketplaceError::InvalidSignature)?;
         let value: Value = serde_json::from_slice(index_bytes)
             .map_err(|error| MarketplaceError::InvalidIndex(error.to_string()))?;
-        let schema_version = value
-            .get("schemaVersion")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                MarketplaceError::InvalidIndex("marketplace schemaVersion is missing".into())
-            })?;
-        let schema = match schema_version {
-            "gewu.marketplace/v1" => MARKETPLACE_SCHEMA,
-            "gewu.marketplace/v2" => MARKETPLACE_V2_SCHEMA,
-            "gewu.marketplace/v3" => MARKETPLACE_V3_SCHEMA,
-            _ => {
-                return Err(MarketplaceError::InvalidIndex(
-                    "unsupported marketplace schema".into(),
-                ));
-            }
-        };
         let signed = serde_json::json!({
             "index": value,
             "signature": {"algorithm": "ed25519", "keyId": repository.key_id, "value": signature_text},
         });
-        let schema: Value = serde_json::from_str(schema)
+        let schema: Value = serde_json::from_str(MARKETPLACE_SCHEMA)
             .map_err(|error| MarketplaceError::InvalidIndex(error.to_string()))?;
         fn invalid(error: impl fmt::Display) -> MarketplaceError {
             MarketplaceError::InvalidIndex(error.to_string())
         }
         let registry = jsonschema::Registry::new()
             .add(
-                "urn:gewu:release:v2",
-                serde_json::from_str::<Value>(RELEASE_V2_SCHEMA).expect("embedded schema"),
-            )
-            .map_err(invalid)?
-            .add(
-                "urn:gewu:release:v3",
-                serde_json::from_str::<Value>(RELEASE_V3_SCHEMA).expect("embedded schema"),
-            )
-            .map_err(invalid)?
-            .add(
-                "urn:gewu:marketplace:v2",
-                serde_json::from_str::<Value>(MARKETPLACE_V2_SCHEMA).expect("embedded schema"),
+                "urn:gewu:release:v1",
+                serde_json::from_str::<Value>(RELEASE_SCHEMA).expect("embedded schema"),
             )
             .map_err(invalid)?
             .prepare()
@@ -290,19 +266,7 @@ impl MarketplaceClient {
             ));
         }
         for release in &index.releases {
-            if release.schema_version == "gewu.release/v3" {
-                for (i, runtime) in release.runtimes.iter().enumerate() {
-                    if runtime.installed_bytes_upper_bound < runtime.unpacked_bytes
-                        || release.runtimes[..i]
-                            .iter()
-                            .any(|r| r.target == runtime.target && r.profile == runtime.profile)
-                    {
-                        return Err(MarketplaceError::InvalidIndex(
-                            "invalid runtime size or duplicate target/profile".into(),
-                        ));
-                    }
-                }
-            }
+            super::lifecycle::validate_release(release).map_err(invalid)?;
         }
         Ok(index)
     }
@@ -321,8 +285,7 @@ impl MarketplaceClient {
         let _lock =
             super::state::lock_file(&self.cache_dir.join("snapshot.lock")).map_err(cache_error)?;
         if let Ok(old) = self.load_cached()
-            && old.schema_version == "gewu.marketplace/v3"
-            && (index.schema_version != old.schema_version || index.generated_at < old.generated_at)
+            && index.generated_at < old.generated_at
         {
             return Err(MarketplaceError::InvalidIndex(
                 "marketplace snapshot would go backwards".into(),
@@ -366,7 +329,7 @@ impl MarketplaceClient {
         let base = reqwest::Url::parse(&self.repository.index_url)
             .map_err(|e| MarketplaceError::InvalidIndex(e.to_string()))?;
         if base.path().ends_with("/index.v1.json") {
-            let pointer = base.join("catalog/current.v3.json").map_err(cache_error)?;
+            let pointer = base.join("catalog/current.v1.json").map_err(cache_error)?;
             match fetch_bounded(&client, pointer.as_str(), 4096).await {
                 Ok(bytes) => {
                     #[derive(serde::Deserialize)]
@@ -662,7 +625,7 @@ pub fn install_blocker(
     }
     for feature in &release.required_features {
         match feature.as_str() {
-            "runtime-v2" | "offline-pixi-pack" => {}
+            "offline-pixi-pack" => {}
             "webapp-origin" if app_origin => {}
             "webapp-origin" => {
                 return blocked(
@@ -682,17 +645,23 @@ pub fn install_blocker(
     }
     if profile == "core"
         && policy != "bundled"
-        && release
-            .runtime_plan
-            .as_ref()
-            .is_some_and(|plan| plan.select(policy, target).is_some())
+        && release.runtime_plan.providers.iter().any(|provider| {
+            provider.target() == target
+                && matches!(provider.kind(), "external" | "managed")
+                && (policy == provider.kind()
+                    || policy == "auto"
+                        && release
+                            .runtime_plan
+                            .policies
+                            .iter()
+                            .any(|kind| kind == provider.kind()))
+        })
     {
         return None;
     }
     let target_name = super::runtime::target_label(target);
     let runtimes: Vec<_> = release
-        .runtimes
-        .iter()
+        .bundled_runtimes()
         .filter(|r| &r.target == target)
         .collect();
     if !matches!(policy, "auto" | "bundled") || runtimes.is_empty() {
@@ -703,10 +672,7 @@ pub fn install_blocker(
             ),
         );
     }
-    let matching: Vec<_> = runtimes
-        .iter()
-        .filter(|r| r.profile.as_deref().unwrap_or("core") == profile)
-        .collect();
+    let matching: Vec<_> = runtimes.iter().filter(|r| r.profile == profile).collect();
     if matching.is_empty() {
         return blocked(
             "runtime_profile",

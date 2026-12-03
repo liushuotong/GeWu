@@ -580,7 +580,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
         }
 
         const runtimeOptions = release.runtimeOptions ?? [];
-        const prebuilt = release.schemaVersion === 'gewu.release/v3';
+        const prebuilt = release.runtimePlan?.providers?.every(provider => provider.kind === 'bundled') ?? false;
         const blocker = prebuilt && release.requiredFeatures?.includes('webapp-origin') && data.appOriginReady === false
           ? 'The GeWu GUI needs an app origin configured by the host administrator.'
           : release.installBlocker?.message ?? (prebuilt && !runtimeOptions.some(option => option.available && (option.profile ?? 'core') === 'core')

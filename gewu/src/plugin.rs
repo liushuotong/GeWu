@@ -599,7 +599,7 @@ async fn marketplace_install(
         report.stage("runtime_selection");
     }
     let mut selections = if profile != "core" {
-        vec![RuntimeSelection::Bundled(runtime::select_runtime_profile(&release.runtimes, &target, profile)?)]
+        vec![RuntimeSelection::Bundled(runtime::select_runtime_profile(release.bundled_runtimes(), &target, profile)?)]
     } else if policy == "auto" && !dry_run {
         RuntimeSelection::auto_candidates(release, &target, executable)?
     } else {
@@ -621,7 +621,7 @@ async fn marketplace_install(
                 .then_some(artifact.bytes).unwrap_or(0)
         };
         let (runtime_bytes, disk) = match selection {
-            RuntimeSelection::Bundled(r) => (missing_bytes(&r.artifact), r.installed_bytes_upper_bound),
+            RuntimeSelection::Bundled(r) => (missing_bytes(&r.artifact), Some(r.installed_bytes_upper_bound)),
             _ => (0, None),
         };
         let value = serde_json::json!({
@@ -670,55 +670,54 @@ async fn runtime_discover(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let target = runtime::current_target().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let mut rows = Vec::new();
-    if let Some(plan) = &release.runtime_plan {
-        for provider in &plan.providers {
-            if provider.target() != &target {
-                continue;
-            }
-            let mut row = serde_json::json!({"provider": provider.id(), "kind": provider.kind(), "available": false, "detail": ""});
-            match provider {
-                RuntimeProvider::External { probe: spec, .. } => {
-                    match providers::resolve_external(provider, None) {
-                        Ok(path) => {
-                            row["available"] = true.into();
-                            row["detail"] = path.display().to_string().into();
-                            row["executable"] = path.display().to_string().into();
-                            if probe {
-                                match providers::probe_executable(&path, spec).await {
-                                    Ok(()) => row["probe"] = "ok".into(),
-                                    Err(error) => {
-                                        row["available"] = false.into();
-                                        row["detail"] = error.to_string().into();
-                                        row["probe"] = error.to_string().into();
-                                    }
+    let plan = &release.runtime_plan;
+    for provider in &plan.providers {
+        if provider.target() != &target {
+            continue;
+        }
+        let mut row = serde_json::json!({"provider": provider.id(), "kind": provider.kind(), "available": false, "detail": ""});
+        match provider {
+            RuntimeProvider::External { probe: spec, .. } => {
+                match providers::resolve_external(provider, None) {
+                    Ok(path) => {
+                        row["available"] = true.into();
+                        row["detail"] = path.display().to_string().into();
+                        row["executable"] = path.display().to_string().into();
+                        if probe {
+                            match providers::probe_executable(&path, spec).await {
+                                Ok(()) => row["probe"] = "ok".into(),
+                                Err(error) => {
+                                    row["available"] = false.into();
+                                    row["detail"] = error.to_string().into();
+                                    row["probe"] = error.to_string().into();
                                 }
                             }
                         }
-                        Err(error) => row["detail"] = error.to_string().into(),
                     }
-                }
-                RuntimeProvider::Managed { manager, .. } => {
-                    let available = providers::managed_available(manager);
-                    row["available"] = available.into();
-                    row["detail"] = if available {
-                        format!("{manager} is installed")
-                    } else {
-                        format!("{manager} is not installed")
-                    }
-                    .into();
-                }
-                RuntimeProvider::Bundled { artifact, .. } => {
-                    row["available"] = true.into();
-                    row["detail"] = format!("downloads {} bytes", artifact.bytes).into();
+                    Err(error) => row["detail"] = error.to_string().into(),
                 }
             }
-            rows.push(row);
+            RuntimeProvider::Managed { manager, .. } => {
+                let available = providers::managed_available(manager);
+                row["available"] = available.into();
+                row["detail"] = if available {
+                    format!("{manager} is installed")
+                } else {
+                    format!("{manager} is not installed")
+                }
+                .into();
+            }
+            RuntimeProvider::Bundled(runtime_ref) => {
+                row["available"] =
+                    (runtime::select_runtime_profile([runtime_ref], &target, &runtime_ref.profile)
+                        .is_ok()
+                        && release.check_host(env!("CARGO_PKG_VERSION")).is_ok())
+                    .into();
+                row["profile"] = runtime_ref.profile.clone().into();
+                row["detail"] = format!("downloads {} bytes", runtime_ref.artifact.bytes).into();
+            }
         }
-    }
-    for runtime_ref in &release.runtimes {
-        if runtime_ref.target == target {
-            rows.push(serde_json::json!({"provider": runtime_ref.id, "kind": "bundled", "available": true, "detail": format!("downloads {} bytes", runtime_ref.artifact.bytes)}));
-        }
+        rows.push(row);
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -761,8 +760,7 @@ async fn runtime_plan(
     let target = runtime::current_target().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let provider = release
         .runtime_plan
-        .as_ref()
-        .and_then(|plan| plan.select(policy, &target))
+        .select(policy, &target)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "release {} has no compatible runtime plan for {}",
@@ -806,12 +804,9 @@ async fn runtime_probe(
     let target = runtime::current_target().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let provider = release
         .runtime_plan
-        .as_ref()
-        .and_then(|plan| {
-            plan.providers
-                .iter()
-                .find(|provider| provider.kind() == "external" && provider.target() == &target)
-        })
+        .providers
+        .iter()
+        .find(|provider| provider.kind() == "external" && provider.target() == &target)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "release {} has no external runtime provider for {}",

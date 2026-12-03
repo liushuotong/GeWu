@@ -58,7 +58,7 @@ pub mod release;
 pub use release::{
     Artifact, ExecutableHint, GeWuCompatibility, MarketplaceIndex, MarketplaceSignature, ProbeSpec,
     Provenance, Release, ReleaseSelectionError, Revocation, RuntimeManifest, RuntimePlan,
-    RuntimeProvider, RuntimeRef, SignedMarketplaceIndex, Target,
+    RuntimeProvider, RuntimeRef, SignedMarketplaceIndex, SystemRequirements, Target,
 };
 
 pub use gewu_core::question::{Question, QuestionOption};

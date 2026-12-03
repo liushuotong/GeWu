@@ -5,7 +5,7 @@
 //! before probe and activation, so verification and rollback stay uniform.
 
 use anyhow::{Context, Result, ensure};
-use gewu_protocol::release::{Release, RuntimeProvider, RuntimeRef, Target};
+use gewu_protocol::release::{RELEASE_SCHEMA, Release, RuntimeProvider, RuntimeRef, Target};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -40,25 +40,17 @@ impl<'a> RuntimeSelection<'a> {
         executable: Option<&Path>,
     ) -> Result<Vec<Self>> {
         let mut candidates = Vec::new();
-        if let Some(plan) = &release.runtime_plan {
-            for kind in &plan.policies {
-                for provider in plan
-                    .providers
-                    .iter()
-                    .filter(|provider| provider.kind() == kind && provider.target() == target)
-                {
-                    if let Some(candidate) = Self::from_provider(release, provider, executable) {
-                        candidates.push(candidate);
-                    }
+        let plan = &release.runtime_plan;
+        for kind in &plan.policies {
+            for provider in plan
+                .providers
+                .iter()
+                .filter(|provider| provider.kind() == kind && provider.target() == target)
+            {
+                if let Some(candidate) = Self::from_provider(provider, executable) {
+                    candidates.push(candidate);
                 }
             }
-        }
-        if !candidates
-            .iter()
-            .any(|candidate| matches!(candidate, Self::Bundled(_)))
-            && let Ok(runtime) = select_runtime(&release.runtimes, target)
-        {
-            candidates.push(Self::Bundled(runtime));
         }
         ensure!(
             !candidates.is_empty(),
@@ -69,26 +61,19 @@ impl<'a> RuntimeSelection<'a> {
         Ok(candidates)
     }
 
-    fn from_provider(
-        release: &'a Release,
-        provider: &'a RuntimeProvider,
-        executable: Option<&Path>,
-    ) -> Option<Self> {
+    fn from_provider(provider: &'a RuntimeProvider, executable: Option<&Path>) -> Option<Self> {
         match provider {
             RuntimeProvider::External { .. } => Some(Self::External {
                 provider,
                 executable: executable.map(Path::to_path_buf),
             }),
             RuntimeProvider::Managed { .. } => Some(Self::Managed { provider }),
-            RuntimeProvider::Bundled { id, target, .. } => release
-                .runtimes
-                .iter()
-                .find(|runtime| {
-                    runtime.id == *id
-                        && runtime.target == *target
-                        && runtime.profile.as_deref().unwrap_or("core") == "core"
-                })
-                .map(Self::Bundled),
+            RuntimeProvider::Bundled(runtime) => super::runtime::profile_compatible(
+                runtime,
+                super::runtime::system_version().as_deref(),
+                "core",
+            )
+            .then_some(Self::Bundled(runtime)),
         }
     }
     /// Plan without running probes or installations; execution tries candidates lazily.
@@ -118,12 +103,11 @@ impl<'a> RuntimeSelection<'a> {
                 })
                 .context("no runtime provider is available on this host");
         }
-        if policy != "bundled"
-            && let Some(plan) = &release.runtime_plan
-        {
-            return plan
+        if policy != "bundled" {
+            return release
+                .runtime_plan
                 .select(policy, target)
-                .and_then(|provider| Self::from_provider(release, provider, executable))
+                .and_then(|provider| Self::from_provider(provider, executable))
                 .with_context(|| {
                     format!(
                         "release {} has no {policy} runtime for {}",
@@ -132,7 +116,7 @@ impl<'a> RuntimeSelection<'a> {
                     )
                 });
         }
-        let bundled = select_runtime(&release.runtimes, target)
+        let bundled = select_runtime(release.bundled_runtimes(), target)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         Ok(Self::Bundled(bundled))
     }
@@ -144,6 +128,27 @@ pub struct InstallManager {
     pub state: StateStore,
 }
 
+pub(super) fn validate_release(release: &Release) -> Result<()> {
+    ensure!(
+        release.schema_version == "gewu.release/v1"
+            && release.runtime_plan.schema_version == "gewu.runtime-plan/v1",
+        "unsupported release or runtime plan schema"
+    );
+    let value = serde_json::to_value(release)?;
+    let schema = serde_json::from_str(RELEASE_SCHEMA)?;
+    let validator = jsonschema::validator_for(&schema)?;
+    if let Err(error) = validator.validate(&value) {
+        anyhow::bail!("invalid release metadata at {}", error.instance_path());
+    }
+    let runtimes: Vec<_> = release.bundled_runtimes().collect();
+    for (index, runtime) in runtimes.iter().enumerate() {
+        ensure!(runtime.installed_bytes_upper_bound >= runtime.unpacked_bytes
+            && !runtimes[..index].iter().any(|other| other.target == runtime.target && other.profile == runtime.profile),
+            "invalid runtime size or duplicate target/profile");
+    }
+    Ok(())
+}
+
 impl InstallManager {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -153,7 +158,7 @@ impl InstallManager {
         }
     }
 
-    /// Legacy path: both archives already provided.
+    /// Install an already-downloaded package and bundled runtime.
     pub async fn install_archives(
         &self,
         release: &Release,
@@ -163,7 +168,7 @@ impl InstallManager {
         workspace_root: &Path,
         probe_deadline: Duration,
     ) -> Result<GenerationState> {
-        let runtime = select_runtime(&release.runtimes, target)
+        let runtime = select_runtime(release.bundled_runtimes(), target)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         self.install_release(
             release,
@@ -209,6 +214,7 @@ impl InstallManager {
         mut report: Option<&mut Attempt>,
     ) -> Result<GenerationState> {
         let mut probe_deadline = probe_deadline;
+        validate_release(release)?;
         if let Some(report) = report.as_mut() {
             report.stage("artifact_verify");
         }
@@ -224,20 +230,13 @@ impl InstallManager {
         )?;
         let generation_id = match &selection {
             RuntimeSelection::Bundled(runtime)
-                if matches!(runtime.profile.as_deref(), Some("pdf" | "tex")) =>
+                if matches!(runtime.profile.as_str(), "pdf" | "tex") =>
             {
-                format!(
-                    "{}-{}",
-                    release.release_id,
-                    runtime.profile.as_deref().unwrap()
-                )
+                format!("{}-{}", release.release_id, runtime.profile)
             }
             _ => release.release_id.clone(),
         };
-        let fixed_runtime = if release.schema_version == "gewu.release/v3" {
-            let RuntimeSelection::Bundled(runtime) = &selection else {
-                anyhow::bail!("release/v3 requires a bundled runtime");
-            };
+        let fixed_runtime = if let RuntimeSelection::Bundled(runtime) = &selection {
             super::artifacts::validate_digest(&runtime.artifact.sha256)?;
             Some(format!("runtimes/{}", runtime.artifact.sha256))
         } else {
@@ -368,16 +367,7 @@ impl InstallManager {
                 "package manifest does not match the release"
             );
             match &selection {
-                RuntimeSelection::Bundled(_) if fixed_runtime.is_some() => {}
-                RuntimeSelection::Bundled(runtime) => {
-                    let blob = runtime_blob
-                        .as_ref()
-                        .context("bundled runtime blob is missing")?;
-                    self.artifacts.extract_zip(blob, &runtime_root)?;
-                    let loaded = RuntimeBundle::load(&runtime_root, &release.plugin, &host_target)
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    check_bundle(&loaded, runtime, "gewu.runtime/v1")?;
-                }
+                RuntimeSelection::Bundled(_) => {}
                 RuntimeSelection::External { provider, .. } => {
                     let resolved = executable
                         .as_ref()
@@ -441,7 +431,7 @@ impl InstallManager {
                 )?;
             }
             let bundle = RuntimeBundle::load(&root, &release.plugin, &host_target)?;
-            check_bundle(&bundle, runtime, "gewu.runtime/v2")?;
+            check_bundle(&bundle, runtime)?;
             if !complete {
                 bundle.prepare(report.as_deref_mut()).await?;
                 super::state::atomic_json(&receipt, &bundle.root)?;
@@ -481,7 +471,7 @@ impl InstallManager {
     }
 }
 
-fn check_bundle(bundle: &RuntimeBundle, runtime: &RuntimeRef, schema: &str) -> Result<()> {
+fn check_bundle(bundle: &RuntimeBundle, runtime: &RuntimeRef) -> Result<()> {
     let manifest = std::fs::read(bundle.root.join("runtime.json"))?;
     ensure!(
         manifest.len() as u64 == runtime.manifest.bytes
@@ -491,10 +481,6 @@ fn check_bundle(bundle: &RuntimeBundle, runtime: &RuntimeRef, schema: &str) -> R
     ensure!(
         bundle.manifest.version == runtime.version && bundle.manifest.id == runtime.id,
         "runtime identity does not match the release"
-    );
-    ensure!(
-        bundle.manifest.schema_version == schema,
-        "runtime schema does not match the release"
     );
     Ok(())
 }
@@ -523,9 +509,9 @@ mod tests {
         }
     }
 
-    fn release(plan: RuntimePlan, runtimes: Vec<RuntimeRef>) -> Release {
+    fn release(plan: RuntimePlan) -> Release {
         Release {
-            schema_version: "gewu.release/v2".into(),
+            schema_version: "gewu.release/v1".into(),
             release_id: "demo-1.0.0".into(),
             plugin: "demo".into(),
             version: "1.0.0".into(),
@@ -535,8 +521,7 @@ mod tests {
                 host: ">=0.1.0".into(),
             },
             package: artifact("demo.package.zip"),
-            runtimes,
-            runtime_plan: Some(plan),
+            runtime_plan: plan,
             required_features: vec![],
             capabilities: vec![],
             permissions: vec![],
@@ -569,6 +554,23 @@ mod tests {
         }
     }
 
+    fn bundled() -> RuntimeProvider {
+        RuntimeProvider::Bundled(RuntimeRef {
+            id: "demo-runtime".into(),
+            version: "1.0.0".into(),
+            target: target(),
+            artifact: artifact("runtime.zip"),
+            manifest: artifact("runtime.json"),
+            profile: "core".into(),
+            requirements: gewu_protocol::SystemRequirements {
+                minimum_glibc: Some("2.0".into()),
+                minimum_os_version: None,
+            },
+            unpacked_bytes: 1,
+            installed_bytes_upper_bound: 1,
+        })
+    }
+
     #[test]
     fn auto_skips_unavailable_providers_and_uses_bundled() {
         let plan = RuntimePlan {
@@ -591,28 +593,10 @@ mod tests {
                     },
                     binaries: Default::default(),
                 },
-                RuntimeProvider::Bundled {
-                    id: "demo-runtime".into(),
-                    version: "1.0.0".into(),
-                    target: target(),
-                    artifact: artifact("demo.runtime.zip"),
-                    manifest: artifact("demo.runtime.zip.json"),
-                },
+                bundled(),
             ],
         };
-        let runtime = RuntimeRef {
-            id: "demo-runtime".into(),
-            version: "1.0.0".into(),
-            target: target(),
-            artifact: artifact("demo.runtime.zip"),
-            manifest: artifact("demo.runtime.zip.json"),
-            runtime_schema: None,
-            profile: None,
-            requirements: None,
-            unpacked_bytes: None,
-            installed_bytes_upper_bound: None,
-        };
-        let release = release(plan, vec![runtime]);
+        let release = release(plan);
         assert!(matches!(
             RuntimeSelection::select(&release, "auto", &target(), None).unwrap(),
             RuntimeSelection::Bundled(_)
@@ -626,7 +610,7 @@ mod tests {
             policies: vec!["external".into(), "bundled".into()],
             providers: vec![external("host-python", vec!["python3"])],
         };
-        let release = release(plan, vec![]);
+        let release = release(plan);
         assert!(matches!(
             RuntimeSelection::select(&release, "auto", &target(), None).unwrap(),
             RuntimeSelection::External { .. }
@@ -644,33 +628,11 @@ mod tests {
                 format!("open({:?}, 'w').write('ran')", marker.to_str().unwrap()),
             ];
         }
-        let runtime = RuntimeRef {
-            id: "demo-runtime".into(),
-            version: "1.0.0".into(),
-            target: target(),
-            artifact: artifact("runtime.zip"),
-            manifest: artifact("runtime.json"),
-            runtime_schema: None,
-            profile: None,
-            requirements: None,
-            unpacked_bytes: None,
-            installed_bytes_upper_bound: None,
-        };
-        let bundled = RuntimeProvider::Bundled {
-            id: runtime.id.clone(),
-            version: runtime.version.clone(),
-            target: runtime.target.clone(),
-            artifact: runtime.artifact.clone(),
-            manifest: runtime.manifest.clone(),
-        };
-        let release = release(
-            RuntimePlan {
-                schema_version: "gewu.runtime-plan/v1".into(),
-                policies: vec!["bundled".into(), "external".into()],
-                providers: vec![bundled, fallback],
-            },
-            vec![runtime],
-        );
+        let release = release(RuntimePlan {
+            schema_version: "gewu.runtime-plan/v1".into(),
+            policies: vec!["bundled".into(), "external".into()],
+            providers: vec![bundled(), fallback],
+        });
         let candidates = RuntimeSelection::auto_candidates(&release, &target(), None).unwrap();
         assert!(matches!(candidates[0], RuntimeSelection::Bundled(_)));
         assert!(

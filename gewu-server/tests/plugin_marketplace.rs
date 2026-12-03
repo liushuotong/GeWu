@@ -11,7 +11,9 @@ use futures::stream;
 use gewu_protocol::release::Artifact;
 use gewu_server::plugins::artifacts::{ArtifactStore, sha256_bytes};
 use gewu_server::plugins::diagnostics::{self, Attempt};
-use gewu_server::plugins::marketplace::{MarketplaceClient, MarketplaceRepository};
+use gewu_server::plugins::marketplace::{
+    MarketplaceClient, MarketplaceError, MarketplaceRepository,
+};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::sync::{
     Arc, Mutex,
@@ -141,6 +143,101 @@ fn repository() -> (MarketplaceRepository, Vec<u8>, Vec<u8>) {
         key_id: "official-v1".into(),
     };
     (repository, index.to_vec(), signature)
+}
+
+#[test]
+fn signed_development_catalog_versions_are_rejected() {
+    let (repository, index, _) = repository();
+    let signing = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    for version in ["gewu.marketplace/v2", "gewu.marketplace/v3"] {
+        let mut value: serde_json::Value = serde_json::from_slice(&index).unwrap();
+        value["schemaVersion"] = version.into();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let signature = BASE64.encode(signing.sign(&bytes).as_ref());
+        assert!(
+            matches!(
+                MarketplaceClient::verify(&bytes, signature.as_bytes(), &repository),
+                Err(MarketplaceError::InvalidIndex(_))
+            ),
+            "accepted {version}"
+        );
+    }
+}
+
+#[test]
+fn formal_v1_cache_rejects_an_older_signed_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let (repository, index, signature) = repository();
+    let signing = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let client = MarketplaceClient::new(repository, temp.path());
+    client.cache(&index, &signature).unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    old["generatedAt"] = "2026-11-18T00:00:00Z".into();
+    let old = serde_json::to_vec(&old).unwrap();
+    let signature = BASE64.encode(signing.sign(&old).as_ref());
+    assert!(matches!(
+        client.cache(&old, signature.as_bytes()),
+        Err(MarketplaceError::InvalidIndex(_))
+    ));
+    assert_eq!(
+        client.load_cached().unwrap().generated_at,
+        "2026-11-19T00:00:00Z"
+    );
+}
+
+#[test]
+fn formal_v1_signed_bundles_keep_size_profile_and_schema_checks() {
+    let (repository, index, _) = repository();
+    let signing = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let mut index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    let release: serde_json::Value = serde_json::from_str(include_str!(
+        "../../gewu-protocol/tests/fixtures/release-v1/valid.json"
+    ))
+    .unwrap();
+    index["releases"] = serde_json::json!([release]);
+    let verify = |value: &serde_json::Value| {
+        let bytes = serde_json::to_vec(value).unwrap();
+        let signature = BASE64.encode(signing.sign(&bytes).as_ref());
+        MarketplaceClient::verify(&bytes, signature.as_bytes(), &repository)
+    };
+    assert_eq!(
+        verify(&index).unwrap().releases[0]
+            .bundled_runtimes()
+            .next()
+            .unwrap()
+            .profile,
+        "core"
+    );
+    for invalid in [
+        "size",
+        "duplicate",
+        "release-version",
+        "plan-version",
+        "version-feature",
+    ] {
+        let mut bad = index.clone();
+        match invalid {
+            "size" => {
+                bad["releases"][0]["runtimePlan"]["providers"][0]["installedBytesUpperBound"] =
+                    499.into()
+            }
+            "duplicate" => {
+                let providers = bad["releases"][0]["runtimePlan"]["providers"]
+                    .as_array_mut()
+                    .unwrap();
+                providers.push(providers[0].clone());
+            }
+            "release-version" => bad["releases"][0]["schemaVersion"] = "gewu.release/v2".into(),
+            "plan-version" => {
+                bad["releases"][0]["runtimePlan"]["schemaVersion"] = "gewu.runtime-plan/v2".into()
+            }
+            _ => bad["releases"][0]["requiredFeatures"] = serde_json::json!(["runtime-v2"]),
+        }
+        assert!(
+            matches!(verify(&bad), Err(MarketplaceError::InvalidIndex(_))),
+            "accepted {invalid}"
+        );
+    }
 }
 
 #[test]

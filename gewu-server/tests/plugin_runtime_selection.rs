@@ -11,17 +11,26 @@ fn fixture() -> MarketplaceIndex {
         json!({"minimumGlibc":"2.28"})
     };
     serde_json::from_value(json!({
-        "schemaVersion":"gewu.marketplace/v3","repository":"test","keyId":"test",
+        "schemaVersion":"gewu.marketplace/v1","repository":"test","keyId":"test",
         "generatedAt":"2026-11-20T00:00:00Z","expiresAt":"2099-01-01T00:00:00Z","releases":[{
-            "schemaVersion":"gewu.release/v3","releaseId":"paper-2.0.0","plugin":"paper","version":"2.0.0",
+            "schemaVersion":"gewu.release/v1","releaseId":"paper-2.0.0","plugin":"paper","version":"2.0.0",
             "channel":"beta","gewu":{"api":"gewu.plugin/v1","host":">=0.1.8"},
-            "requiredFeatures":["runtime-v2","webapp-origin"],"package":artifact,"runtimes":[{
-                "id":"paper-pdf","version":"2.0.0","target":target,"artifact":artifact,"manifest":artifact,
-                "profile":"pdf","runtimeSchema":"gewu.runtime/v2","requirements":requirements,"unpackedBytes":10,"installedBytesUpperBound":20
-            }],"capabilities":[],"permissions":[],"provenance":{"builder":"test","source":"fixture",
+            "requiredFeatures":["webapp-origin"],"package":artifact,
+            "runtimePlan":{"schemaVersion":"gewu.runtime-plan/v1","policies":["bundled"],"providers":[{
+                "kind":"bundled","id":"paper-pdf","version":"2.0.0","target":target,"artifact":artifact,"manifest":artifact,
+                "profile":"pdf","requirements":requirements,"unpackedBytes":10,"installedBytesUpperBound":20
+            }]},"capabilities":[],"permissions":[],"provenance":{"builder":"test","source":"fixture",
             "sourceCommit":"aaaaaaaa","buildInputs":[],"createdAt":"2026-11-20T00:00:00Z"}
         }]
     })).unwrap()
+}
+
+fn runtime_mut(release: &mut gewu_protocol::Release) -> &mut gewu_protocol::RuntimeRef {
+    let gewu_protocol::RuntimeProvider::Bundled(runtime) = &mut release.runtime_plan.providers[0]
+    else {
+        panic!("expected bundled fixture")
+    };
+    runtime
 }
 
 #[test]
@@ -47,10 +56,7 @@ fn preflight_rejects_wrong_host_and_selects_profile_before_download() {
     );
     assert_eq!(select("0.1.8", true, "pdf").unwrap().version, "2.0.0");
     let mut newer_platform = index.clone();
-    let req = newer_platform.releases[0].runtimes[0]
-        .requirements
-        .as_mut()
-        .unwrap();
+    let req = &mut runtime_mut(&mut newer_platform.releases[0]).requirements;
     if target.os == "macos" {
         req.minimum_os_version = Some("99.0".into());
     } else {
@@ -96,15 +102,15 @@ fn minimum_017_keeps_version_feature_target_and_system_checks() {
     release.required_features.push("future-feature".into());
     assert_eq!(code(release, "0.1.7", true, "pdf"), Some("host_feature"));
     release.required_features.pop();
-    release.runtimes[0].target.arch = if target.arch == "aarch64" {
+    runtime_mut(release).target.arch = if target.arch == "aarch64" {
         "x86_64"
     } else {
         "aarch64"
     }
     .into();
     assert_eq!(code(release, "0.1.7", true, "pdf"), Some("runtime_target"));
-    release.runtimes[0].target = target.clone();
-    let req = release.runtimes[0].requirements.as_mut().unwrap();
+    runtime_mut(release).target = target.clone();
+    let req = &mut runtime_mut(release).requirements;
     req.minimum_glibc = Some("99.0".into());
     req.minimum_os_version = Some("99.0".into());
     assert_eq!(

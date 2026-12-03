@@ -16,7 +16,7 @@ fn target() -> Target {
 fn bundle(root: &std::path::Path, probe: &str) {
     let target = target();
     std::fs::write(root.join("runtime.json"), serde_json::json!({
-        "schemaVersion":"gewu.runtime/v1", "id":"paper-runtime", "version":"0.2.0", "plugin":"paper", "target":target, "launcher":"bin/launch", "probe":"bin/probe", "capabilities":["html"]
+        "schemaVersion":"gewu.runtime/v1", "id":"paper-runtime", "version":"0.2.0", "plugin":"paper", "target":target, "launcher":"bin/launch", "launcherMode":"interpreter", "probe":"bin/probe", "capabilities":["html"], "installation":{"kind":"ready"}
     }).to_string()).unwrap();
     std::fs::create_dir(root.join("bin")).unwrap();
     executable(&root.join("bin/launch"), "#!/bin/sh\nexit 0\n");
@@ -88,14 +88,41 @@ fn runtime_selector_requires_exact_target() {
             sha256: "b".repeat(64),
             bytes: 1,
         },
-        runtime_schema: None,
-        profile: None,
-        requirements: None,
-        unpacked_bytes: None,
-        installed_bytes_upper_bound: None,
+        profile: "core".into(),
+        requirements: gewu_protocol::SystemRequirements {
+            minimum_glibc: (target.os == "linux").then(|| "2.0".into()),
+            minimum_os_version: (target.os == "macos").then(|| "10.0".into()),
+        },
+        unpacked_bytes: 1,
+        installed_bytes_upper_bound: 1,
     };
     assert_eq!(
         select_runtime(&[runtime], &target).unwrap().id,
         "paper-runtime"
     );
+}
+
+#[test]
+fn runtime_loader_rejects_development_versions_and_missing_installation() {
+    let temp = tempfile::tempdir().unwrap();
+    bundle(temp.path(), "#!/bin/sh\nexit 0\n");
+    let path = temp.path().join("runtime.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["installation"] = serde_json::json!({"kind":"ready"});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    RuntimeBundle::load(temp.path(), "paper", &target()).unwrap();
+    manifest["schemaVersion"] = "gewu.runtime/v2".into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    assert!(matches!(
+        RuntimeBundle::load(temp.path(), "paper", &target()),
+        Err(RuntimeError::Invalid(_))
+    ));
+    manifest["schemaVersion"] = "gewu.runtime/v1".into();
+    manifest.as_object_mut().unwrap().remove("installation");
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    assert!(matches!(
+        RuntimeBundle::load(temp.path(), "paper", &target()),
+        Err(RuntimeError::Invalid(_))
+    ));
 }

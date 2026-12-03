@@ -184,15 +184,15 @@ impl Attempt {
         let source = source_url(&release.provenance.source);
         let providers: Vec<_> = release
             .runtime_plan
+            .providers
             .iter()
-            .flat_map(|plan| &plan.providers)
             .filter(|provider| provider.target() == target)
             .collect();
         let external = providers
             .iter()
             .any(|provider| provider.kind() == "external");
         // Only store the plan for this machine, and bound it before exporting.
-        let plan = json!({"policies":release.runtime_plan.as_ref().map(|p| &p.policies), "providers":providers});
+        let plan = json!({"policies":release.runtime_plan.policies, "providers":providers});
         let plan = redact_value(plan);
         self.report["release"] = json!({
             "id":release.release_id,"plugin":release.plugin,"version":release.version,"channel":release.channel,

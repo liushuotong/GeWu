@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
-use gewu_protocol::{Artifact, GeWuCompatibility, Provenance, Release, RuntimeRef};
+use gewu_protocol::{
+    Artifact, GeWuCompatibility, Provenance, Release, RuntimePlan, RuntimeProvider, RuntimeRef,
+    SystemRequirements,
+};
 use gewu_server::plugins::{
     artifacts::sha256_file, lifecycle::InstallManager, runtime::current_target,
 };
@@ -30,6 +33,42 @@ fn artifact(path: &Path) -> Artifact {
 }
 
 #[tokio::test]
+async fn archive_install_rejects_development_versions_before_touching_artifacts() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = InstallManager::new(temp.path().join("state"));
+    let release: Release = serde_json::from_str(include_str!(
+        "../../gewu-protocol/tests/fixtures/release-v1/valid.json"
+    ))
+    .unwrap();
+    for version in ["gewu.release/v2", "gewu.release/v3", "plan-v2"] {
+        let mut invalid = release.clone();
+        if version == "plan-v2" {
+            invalid.runtime_plan.schema_version = "gewu.runtime-plan/v2".into();
+        } else {
+            invalid.schema_version = version.into();
+        }
+        let error = manager
+            .install_archives(
+                &invalid,
+                &temp.path().join("missing-package.zip"),
+                &temp.path().join("missing-runtime.zip"),
+                &release.bundled_runtimes().next().unwrap().target,
+                temp.path(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported release or runtime plan schema"),
+            "{version}: {error:#}"
+        );
+        assert!(!manager.state.root().exists());
+    }
+}
+
+#[tokio::test]
 async fn install_verifies_extracts_probes_and_commits_only_after_success() {
     exercise_bundled_install(false).await;
 }
@@ -53,9 +92,9 @@ async fn exercise_bundled_install(packed: bool) {
         ],
     );
     let target = current_target().unwrap();
-    let mut runtime_manifest = serde_json::json!({"schemaVersion":"gewu.runtime/v1","id":"demo-runtime","version":"1.0.0","plugin":"demo","target":target,"launcher":"bin/launch","probe":"bin/probe","capabilities":[]});
+    let mut runtime_manifest = serde_json::json!({"schemaVersion":"gewu.runtime/v1","id":"demo-runtime","version":"1.0.0","plugin":"demo","target":target,"launcher":"bin/launch","launcherMode":"interpreter","probe":"bin/probe","capabilities":[],"installation":{"kind":"ready"}});
     if packed {
-        runtime_manifest["schemaVersion"] = "gewu.runtime/v2".into();
+        runtime_manifest["launcherMode"] = "adapter".into();
         runtime_manifest["installation"] = serde_json::json!({"kind":"pixi-pack","archive":"payload/environment.tar","unpacker":"tools/pixi-unpack","environmentName":"env"});
     }
     let runtime_manifest = runtime_manifest.to_string();
@@ -75,12 +114,7 @@ async fn exercise_bundled_install(packed: bool) {
         ],
     );
     let release = Release {
-        schema_version: if packed {
-            "gewu.release/v3"
-        } else {
-            "gewu.release/v1"
-        }
-        .into(),
+        schema_version: "gewu.release/v1".into(),
         release_id: "demo-1.0.0".into(),
         plugin: "demo".into(),
         version: "1.0.0".into(),
@@ -90,24 +124,31 @@ async fn exercise_bundled_install(packed: bool) {
             host: ">=0.1.0".into(),
         },
         package: artifact(&package),
-        runtimes: vec![RuntimeRef {
-            id: "demo-runtime".into(),
-            version: "1.0.0".into(),
-            target: target.clone(),
-            artifact: artifact(&runtime),
-            manifest: Artifact {
-                url: "https://example.invalid/runtime.json".into(),
-                sha256: gewu_server::plugins::artifacts::sha256_bytes(runtime_manifest.as_bytes()),
-                bytes: runtime_manifest.len() as u64,
-            },
-            runtime_schema: None,
-            profile: None,
-            requirements: None,
-            unpacked_bytes: None,
-            installed_bytes_upper_bound: None,
-        }],
+        runtime_plan: RuntimePlan {
+            schema_version: "gewu.runtime-plan/v1".into(),
+            policies: vec!["bundled".into()],
+            providers: vec![RuntimeProvider::Bundled(RuntimeRef {
+                id: "demo-runtime".into(),
+                version: "1.0.0".into(),
+                target: target.clone(),
+                artifact: artifact(&runtime),
+                manifest: Artifact {
+                    url: "https://example.invalid/runtime.json".into(),
+                    sha256: gewu_server::plugins::artifacts::sha256_bytes(
+                        runtime_manifest.as_bytes(),
+                    ),
+                    bytes: runtime_manifest.len() as u64,
+                },
+                profile: "core".into(),
+                requirements: SystemRequirements {
+                    minimum_glibc: (target.os == "linux").then(|| "2.0".into()),
+                    minimum_os_version: (target.os == "macos").then(|| "10.0".into()),
+                },
+                unpacked_bytes: 1000,
+                installed_bytes_upper_bound: 10000,
+            })],
+        },
         required_features: vec![],
-        runtime_plan: None,
         capabilities: vec![],
         permissions: vec![],
         provenance: Provenance {
@@ -191,7 +232,7 @@ async fn external_provider_reuses_the_host_interpreter_without_a_runtime_archive
         binaries: Default::default(),
     };
     let release = Release {
-        schema_version: "gewu.release/v2".into(),
+        schema_version: "gewu.release/v1".into(),
         release_id: "demo-1.0.0".into(),
         plugin: "demo".into(),
         version: "1.0.0".into(),
@@ -201,13 +242,12 @@ async fn external_provider_reuses_the_host_interpreter_without_a_runtime_archive
             host: ">=0.1.0".into(),
         },
         package: artifact(&package),
-        runtimes: vec![],
         required_features: vec![],
-        runtime_plan: Some(gewu_protocol::RuntimePlan {
+        runtime_plan: gewu_protocol::RuntimePlan {
             schema_version: "gewu.runtime-plan/v1".into(),
             policies: vec!["external".into()],
             providers: vec![provider.clone()],
-        }),
+        },
         capabilities: vec![],
         permissions: vec![],
         provenance: Provenance {
@@ -283,7 +323,7 @@ async fn a_failed_external_probe_does_not_activate_a_generation() {
         binaries: Default::default(),
     };
     let release = Release {
-        schema_version: "gewu.release/v2".into(),
+        schema_version: "gewu.release/v1".into(),
         release_id: "demo-1.0.0".into(),
         plugin: "demo".into(),
         version: "1.0.0".into(),
@@ -293,13 +333,12 @@ async fn a_failed_external_probe_does_not_activate_a_generation() {
             host: ">=0.1.0".into(),
         },
         package: artifact(&package),
-        runtimes: vec![],
         required_features: vec![],
-        runtime_plan: Some(gewu_protocol::RuntimePlan {
+        runtime_plan: gewu_protocol::RuntimePlan {
             schema_version: "gewu.runtime-plan/v1".into(),
             policies: vec!["external".into()],
             providers: vec![provider.clone()],
-        }),
+        },
         capabilities: vec![],
         permissions: vec![],
         provenance: Provenance {

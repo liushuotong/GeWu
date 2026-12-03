@@ -745,7 +745,9 @@ impl PluginHost {
             .transpose()?
             .flatten();
         let command = if let Some(runtime) = &runtime_bundle {
-            if runtime.manifest.installation.is_some() {
+            if runtime.manifest.launcher_mode
+                == gewu_protocol::release::RuntimeLauncherMode::Adapter
+            {
                 runtime.command(&runtime.launcher, &package.root, &root)
             } else {
                 runtime

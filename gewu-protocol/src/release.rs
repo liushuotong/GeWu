@@ -8,14 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const RELEASE_SCHEMA: &str = include_str!("../schema/release.v1.schema.json");
-pub const RELEASE_V2_SCHEMA: &str = include_str!("../schema/release.v2.schema.json");
-pub const RELEASE_V3_SCHEMA: &str = include_str!("../schema/release.v3.schema.json");
 pub const RUNTIME_SCHEMA: &str = include_str!("../schema/runtime.v1.schema.json");
-pub const RUNTIME_V2_SCHEMA: &str = include_str!("../schema/runtime.v2.schema.json");
 pub const RUNTIME_PLAN_SCHEMA: &str = include_str!("../schema/runtime-plan.v1.schema.json");
 pub const MARKETPLACE_SCHEMA: &str = include_str!("../schema/marketplace.v1.schema.json");
-pub const MARKETPLACE_V2_SCHEMA: &str = include_str!("../schema/marketplace.v2.schema.json");
-pub const MARKETPLACE_V3_SCHEMA: &str = include_str!("../schema/marketplace.v3.schema.json");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -49,16 +44,10 @@ pub struct RuntimeRef {
     pub target: Target,
     pub artifact: Artifact,
     pub manifest: Artifact,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_schema: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requirements: Option<SystemRequirements>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unpacked_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_bytes_upper_bound: Option<u64>,
+    pub profile: String,
+    pub requirements: SystemRequirements,
+    pub unpacked_bytes: u64,
+    pub installed_bytes_upper_bound: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +66,7 @@ pub struct Provenance {
     pub source: String,
     pub source_commit: String,
     pub build_inputs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sbom: Option<String>,
     pub created_at: String,
 }
@@ -91,6 +81,7 @@ pub struct Revocation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutableHint {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
     #[serde(default)]
     pub commands: Vec<String>,
@@ -100,6 +91,7 @@ pub struct ExecutableHint {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProbeSpec {
     pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
 }
 
@@ -107,7 +99,12 @@ pub struct ProbeSpec {
 /// discriminator; the variants carry only typed, bounded data so an Agent can
 /// choose a provider without executing catalog text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum RuntimeProvider {
     External {
         id: String,
@@ -134,13 +131,7 @@ pub enum RuntimeProvider {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         binaries: BTreeMap<String, String>,
     },
-    Bundled {
-        id: String,
-        version: String,
-        target: Target,
-        artifact: Artifact,
-        manifest: Artifact,
-    },
+    Bundled(RuntimeRef),
 }
 
 impl RuntimeProvider {
@@ -148,21 +139,21 @@ impl RuntimeProvider {
         match self {
             Self::External { .. } => "external",
             Self::Managed { .. } => "managed",
-            Self::Bundled { .. } => "bundled",
+            Self::Bundled(_) => "bundled",
         }
     }
 
     pub fn id(&self) -> &str {
         match self {
-            Self::External { id, .. } | Self::Managed { id, .. } | Self::Bundled { id, .. } => id,
+            Self::External { id, .. } | Self::Managed { id, .. } => id,
+            Self::Bundled(runtime) => &runtime.id,
         }
     }
 
     pub fn target(&self) -> &Target {
         match self {
-            Self::External { target, .. }
-            | Self::Managed { target, .. }
-            | Self::Bundled { target, .. } => target,
+            Self::External { target, .. } | Self::Managed { target, .. } => target,
+            Self::Bundled(runtime) => &runtime.target,
         }
     }
 }
@@ -201,16 +192,15 @@ pub struct Release {
     pub channel: String,
     pub gewu: GeWuCompatibility,
     pub package: Artifact,
-    #[serde(default)]
-    pub runtimes: Vec<RuntimeRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_plan: Option<RuntimePlan>,
+    pub runtime_plan: RuntimePlan,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_features: Vec<String>,
     pub capabilities: Vec<String>,
     pub permissions: Vec<String>,
     pub provenance: Provenance,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub release_notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub revocation: Option<Revocation>,
 }
 
@@ -249,10 +239,10 @@ pub struct RuntimeManifest {
     pub plugin: String,
     pub target: Target,
     pub launcher: String,
+    pub launcher_mode: RuntimeLauncherMode,
     pub probe: String,
     pub capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installation: Option<RuntimeInstallation>,
+    pub installation: RuntimeInstallation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_timeout_seconds: Option<u64>,
 }
@@ -271,6 +261,13 @@ pub enum RuntimeInstallation {
         unpacker: String,
         environment_name: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeLauncherMode {
+    Adapter,
+    Interpreter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,15 +325,13 @@ impl MarketplaceIndex {
     ) -> Result<(&Release, &RuntimeRef), ReleaseSelectionError> {
         let release = self.select_matching(plugin, version, channel, now, |release| {
             release
-                .runtimes
-                .iter()
+                .bundled_runtimes()
                 .any(|r| r.target == *target)
                 .then_some(())
                 .ok_or(ReleaseSelectionError::RuntimeUnavailable)
         })?;
         let runtime = release
-            .runtimes
-            .iter()
+            .bundled_runtimes()
             .find(|runtime| runtime.target == *target)
             .ok_or(ReleaseSelectionError::RuntimeUnavailable)?;
         Ok((release, runtime))
@@ -379,10 +374,7 @@ impl MarketplaceIndex {
             let result = if release.revocation.is_some() {
                 Err(ReleaseSelectionError::Revoked)
             } else if release.gewu.api != "gewu.plugin/v1"
-                || !matches!(
-                    release.schema_version.as_str(),
-                    "gewu.release/v1" | "gewu.release/v2" | "gewu.release/v3"
-                )
+                || release.schema_version != "gewu.release/v1"
             {
                 Err(ReleaseSelectionError::IncompatibleApi)
             } else {
@@ -400,6 +392,16 @@ impl MarketplaceIndex {
 }
 
 impl Release {
+    pub fn bundled_runtimes(&self) -> impl Iterator<Item = &RuntimeRef> {
+        self.runtime_plan
+            .providers
+            .iter()
+            .filter_map(|provider| match provider {
+                RuntimeProvider::Bundled(runtime) => Some(runtime),
+                _ => None,
+            })
+    }
+
     pub fn check_host(&self, version: &str) -> Result<(), ReleaseSelectionError> {
         let requirement = semver::VersionReq::parse(&self.gewu.host)
             .map_err(|_| ReleaseSelectionError::IncompatibleHost)?;

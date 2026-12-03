@@ -494,8 +494,10 @@ fn write_runtime_root(
         "plugin": plugin,
         "target": target,
         "launcher": launcher,
+        "launcherMode": "interpreter",
         "probe": probe,
         "capabilities": ["external-runtime"],
+        "installation": {"kind":"ready"},
     });
     std::fs::write(
         root.join("runtime.json"),

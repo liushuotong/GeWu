@@ -1,7 +1,7 @@
 //! Packed-runtime selection, validation, and probe contract.
 
 use gewu_protocol::release::{
-    RUNTIME_SCHEMA, RUNTIME_V2_SCHEMA, RuntimeInstallation, RuntimeManifest, RuntimeRef, Target,
+    RUNTIME_SCHEMA, RuntimeInstallation, RuntimeManifest, RuntimeRef, Target,
 };
 use serde_json::Value;
 use std::{
@@ -135,12 +135,10 @@ pub(super) fn profile_compatible(
     version: Option<&str>,
     profile: &str,
 ) -> bool {
-    if runtime.profile.as_deref().unwrap_or("core") != profile {
+    if runtime.profile != profile {
         return false;
     }
-    let Some(requirements) = &runtime.requirements else {
-        return true;
-    };
+    let requirements = &runtime.requirements;
     let minimum = requirements
         .minimum_glibc
         .as_deref()
@@ -168,20 +166,20 @@ pub fn target_label(target: &Target) -> String {
 }
 
 pub fn select_runtime<'a>(
-    runtimes: &'a [RuntimeRef],
+    runtimes: impl IntoIterator<Item = &'a RuntimeRef>,
     target: &Target,
 ) -> Result<&'a RuntimeRef, RuntimeError> {
     select_runtime_profile(runtimes, target, "core")
 }
 
 pub fn select_runtime_profile<'a>(
-    runtimes: &'a [RuntimeRef],
+    runtimes: impl IntoIterator<Item = &'a RuntimeRef>,
     target: &Target,
     profile: &str,
 ) -> Result<&'a RuntimeRef, RuntimeError> {
     let version = system_version();
     runtimes
-        .iter()
+        .into_iter()
         .find(|runtime| {
             runtime.target == *target && profile_compatible(runtime, version.as_deref(), profile)
         })
@@ -203,13 +201,8 @@ impl RuntimeBundle {
             std::fs::read(&manifest_path).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
-        let schema = match value.get("schemaVersion").and_then(Value::as_str) {
-            Some("gewu.runtime/v1") => RUNTIME_SCHEMA,
-            Some("gewu.runtime/v2") => RUNTIME_V2_SCHEMA,
-            _ => return Err(RuntimeError::Invalid("unknown runtime schema".into())),
-        };
-        let schema: Value =
-            serde_json::from_str(schema).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
+        let schema: Value = serde_json::from_str(RUNTIME_SCHEMA)
+            .map_err(|e| RuntimeError::Invalid(e.to_string()))?;
         let validator =
             jsonschema::validator_for(&schema).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
         if let Err(error) = validator.validate(&value) {
@@ -331,11 +324,11 @@ impl RuntimeBundle {
         &self,
         report: Option<&mut super::diagnostics::Attempt>,
     ) -> anyhow::Result<()> {
-        if let Some(RuntimeInstallation::PixiPack {
+        if let RuntimeInstallation::PixiPack {
             archive,
             unpacker,
             environment_name,
-        }) = &self.manifest.installation
+        } = &self.manifest.installation
         {
             let archive = contained(&self.root, Path::new(archive))?;
             let unpacker = contained(&self.root, Path::new(unpacker))?;

@@ -20,9 +20,10 @@ async fn marketplace_search_reads_the_signed_offline_cache() {
             "schemaVersion":"gewu.release/v1","releaseId":"demo-1.0.0","plugin":"demo","version":"1.0.0",
             "channel":"beta","gewu":{"api":"gewu.plugin/v1","host":">=99.0.0"},
             "package":{"url":"https://example.invalid/package.zip","sha256":"a".repeat(64),"bytes":1},
-            "runtimes":[{"id":"demo-runtime","version":"1.0.0","target":{"os":"linux","arch":"x86_64","libc":"glibc"},
+            "runtimePlan":{"schemaVersion":"gewu.runtime-plan/v1","policies":["bundled"],"providers":[{"kind":"bundled","id":"demo-runtime","version":"1.0.0","target":{"os":"linux","arch":"x86_64","libc":"glibc"},
                 "artifact":{"url":"https://example.invalid/runtime.zip","sha256":"c".repeat(64),"bytes":1},
-                "manifest":{"url":"https://example.invalid/runtime.json","sha256":"d".repeat(64),"bytes":1}}],
+                "manifest":{"url":"https://example.invalid/runtime.json","sha256":"d".repeat(64),"bytes":1},
+                "profile":"core","requirements":{"minimumGlibc":"2.28"},"unpackedBytes":1,"installedBytesUpperBound":1}]},
             "capabilities":[],"permissions":[],
             "provenance":{"builder":"test","source":"https://github.com/example/demo","sourceCommit":"b".repeat(40),"buildInputs":[],"createdAt":"2026-11-19T00:00:00Z"}
         }]

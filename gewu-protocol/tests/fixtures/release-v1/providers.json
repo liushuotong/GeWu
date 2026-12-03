@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "gewu.release/v2",
+  "schemaVersion": "gewu.release/v1",
   "releaseId": "manimble-0.2.0",
   "plugin": "manimble",
   "version": "0.2.0",
