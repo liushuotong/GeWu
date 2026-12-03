@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {dismissedKey, installProgress, latestReleases, marketplaceStatus, runtimeOptionLabel, stateKey} from '../assets/panels.mjs';
+
+test('blocked installations never report a verified runtime', () => {
+  assert.equal(marketplaceStatus({plugin:'demo', releaseId:'demo-1.0.0'}, {
+    demo:{activeGeneration:'demo-1.0.0', runtime:{kind:'bundled'}, blocked:true, error:'runtime is unavailable'},
+  }), 'Blocked · runtime is unavailable');
+});
 import * as panels from '../assets/panels.mjs';
 
 const scope = (workspace, session) => ({workspace, session_id: session, id: 1});

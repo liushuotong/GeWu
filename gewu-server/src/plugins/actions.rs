@@ -1084,6 +1084,9 @@ impl PluginHost {
             let entry = installed
                 .entry(id.to_string())
                 .or_insert_with(|| json!({"state": "local"}));
+            entry["blocked"] = plugin["blocked"].clone();
+            entry["error"] = plugin["error"].clone();
+            entry["available"] = plugin["available"].clone();
             if entry["state"] == "local" {
                 entry["version"] = plugin["version"].clone();
                 entry["configured"] = plugin["configured"].clone();

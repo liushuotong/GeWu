@@ -1,9 +1,26 @@
 #[test]
 fn bundled_marketplace_is_materialized_from_the_binary_and_protected() {
     let home = tempfile::tempdir().unwrap();
-    let invalid = home.path().join(".gewu/plugins/broken/1.0.0");
+    let invalid = home
+        .path()
+        .join(".gewu/plugins/broken/generations/broken-1.0.0/package");
     std::fs::create_dir_all(&invalid).unwrap();
     std::fs::write(invalid.join("plugin.json"), "not-json").unwrap();
+    gewu_server::plugins::state::StateStore::new(home.path().join(".gewu"))
+        .commit_active(
+            "broken",
+            gewu_server::plugins::state::GenerationState {
+                release_id: "broken-1.0.0".into(),
+                package_path: "plugins/broken/generations/broken-1.0.0/package".into(),
+                runtime_path: None,
+                package_sha256: "local-directory".into(),
+                runtime_sha256: None,
+                installed_at: "local".into(),
+                runtime: None,
+            },
+            "stable",
+        )
+        .unwrap();
     // SAFETY: this binary has one test, so no other thread reads the environment.
     unsafe { std::env::set_var("HOME", home.path()) };
     let host = gewu_server::plugins::PluginHost::from_config(

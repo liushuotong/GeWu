@@ -241,6 +241,7 @@ export function latestReleases(releases = []) {
 
 export function marketplaceStatus(release, installed = {}, catalog = [], releases = []) {
   const state = installed[release.plugin];
+  if (state?.blocked) return `Blocked · ${state.error ?? 'installation unavailable'}`;
   if (state?.activeGeneration === release.releaseId) {
     return state.runtime?.kind ? `Installed · ${state.runtime.kind}` : 'Package installed · runtime not verified';
   }
@@ -558,7 +559,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
           : undefined;
         const packageInstalled = state?.activeGeneration === release.releaseId
           || catalog.some((plugin) => plugin.id === release.plugin && plugin.version === release.version);
-        const runtimeReady = state?.activeGeneration === release.releaseId && Boolean(state.runtime?.kind);
+        const runtimeReady = !state?.blocked && state?.activeGeneration === release.releaseId && Boolean(state.runtime?.kind);
         const updatable = !runtimeReady && Boolean(installedVersion) && compareVersions(release.version, installedVersion) > 0;
         const downgrade = !runtimeReady && Boolean(installedVersion) && compareVersions(release.version, installedVersion) < 0;
         row.classList.toggle('is-installed', runtimeReady);
@@ -635,7 +636,10 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
         const showOpen = (plugin) => {
           next.replaceChildren();
           row.classList.toggle('is-warn', plugin?.settingsValid === false);
-          if (!plugin || plugin.version !== release.version || !plugin.configured || plugin.available === false) {
+          if (plugin?.blocked) {
+            setStatus(`Blocked: ${plugin.error ?? 'installation unavailable'}`, 'warn');
+            setBadge('Blocked', 'warn');
+          } else if (!plugin || plugin.version !== release.version || !plugin.configured || plugin.available === false) {
             setStatus('This release is not active in Plugins', 'warn');
             setBadge('Installed', 'muted');
           } else if (plugin.settingsValid === false) {
@@ -850,7 +854,8 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
         install.className = runtimeReady ? 'installed' : 'primary';
         install.disabled = runtimeReady || Boolean(blocker);
         install.hidden = runtimeReady;
-        if (runtimeReady) setStatus('Ready to open', 'ok');
+        if (state?.blocked) setStatus(`Blocked: ${state.error ?? 'installation unavailable'}`, 'warn');
+        else if (runtimeReady) setStatus('Ready to open', 'ok');
         else if (blocker) setStatus(blocker, 'warn');
         const restored = read(jobKey, null);
         if (restored?.attemptId) {
@@ -1018,7 +1023,7 @@ export function panelHost(root, rpc, {onShow, onHide, onActiveView, onMaximize} 
         if (plugin.version) name.append(node('code', ` v${plugin.version}`));
         head.append(name, node('span', pluginStatus(plugin, session)));
         row.append(head);
-        if (plugin.available === false && plugin.reason) row.append(node('p', plugin.reason));
+        if (plugin.available === false && (plugin.error || plugin.reason)) row.append(node('p', plugin.error || plugin.reason));
         const advanced = node('details');
         advanced.className = 'plugin-advanced';
         advanced.append(node('summary', 'Advanced'));

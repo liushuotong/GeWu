@@ -12,10 +12,12 @@ fn fixture() -> std::path::PathBuf {
 }
 
 #[tokio::test]
-async fn installed_but_unconfigured_packages_are_listed_and_refuse_enabling() {
+async fn installed_generations_and_explicit_development_packages_keep_enable_overrides() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let installed = home.path().join(".gewu/plugins/demo/0.1.0");
+    let installed = home
+        .path()
+        .join(".gewu/plugins/demo/generations/demo-0.1.0/package");
     std::fs::create_dir_all(installed.join("web")).unwrap();
     for file in ["plugin.json", "adapter.py", "web/index.html"] {
         std::fs::copy(fixture().join(file), installed.join(file)).unwrap();
@@ -25,6 +27,18 @@ async fn installed_but_unconfigured_packages_are_listed_and_refuse_enabling() {
         installed.join("gewu_plugin.py"),
     )
     .unwrap();
+    let store = gewu_server::plugins::state::StateStore::new(home.path().join(".gewu"));
+    store
+        .save(
+            &serde_json::from_value(json!({"version":1,"plugins":{"demo":{
+                "channel":"stable","enabled":false,"activeGeneration":"demo-0.1.0",
+                "generations":{"demo-0.1.0":{"releaseId":"demo-0.1.0",
+                    "packagePath":"plugins/demo/generations/demo-0.1.0/package","runtimePath":null,
+                    "packageSha256":"local-directory","runtimeSha256":null,"installedAt":"local"}}
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
     // SAFETY: this binary has a single test, so no other thread reads the env.
     unsafe { std::env::set_var("HOME", home.path()) };
     // A real config path is what marks this host as persistent; probes without
@@ -36,30 +50,34 @@ async fn installed_but_unconfigured_packages_are_listed_and_refuse_enabling() {
     let catalog = host.catalog();
     let demo = catalog.iter().find(|entry| entry["id"] == "demo").unwrap();
     assert_eq!(demo["version"], "0.1.0");
-    assert_eq!(demo["configured"], false);
+    assert_eq!(demo["configured"], true);
     assert_eq!(demo["enabled"], false);
 
-    let error = host
-        .action(
-            "workspace",
-            workspace.path(),
-            "conversation",
-            HostAction::SetEnabled {
-                plugin_id: "demo".into(),
-                enabled: true,
-            },
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("not configured"), "{error}");
+    host.action(
+        "workspace",
+        workspace.path(),
+        "conversation",
+        HostAction::SetEnabled {
+            plugin_id: "demo".into(),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        host.catalog()
+            .iter()
+            .any(|row| row["id"] == "demo" && row["enabled"] == true)
+    );
 
-    // Enabling a configured plugin is remembered for the next start.
-    unsafe { std::env::set_var("HOME", home.path()) };
+    // Explicit development packages live outside the host-owned installation.
+    let source = home.path().join("development");
+    std::fs::create_dir(&source).unwrap();
+    gewu_server::plugins::package::copy_dir(&installed, &source).unwrap();
     let entries = BTreeMap::from([(
         "demo".to_string(),
         serde_json::from_value(json!({
-            "package": installed,
+            "package": source,
             "enabled": true,
             "settings": {},
             "sources": {"adapter": fixture(), "application": workspace.path()},
@@ -69,7 +87,7 @@ async fn installed_but_unconfigured_packages_are_listed_and_refuse_enabling() {
     let host = PluginHost::from_config(&entries, Some(&config), Limits::default()).unwrap();
     assert_eq!(host.catalog()[0]["enabled"], true);
     assert_eq!(host.catalog()[0]["settingsValid"], true);
-    assert_eq!(host.catalog()[0]["package"], json!(installed));
+    assert_eq!(host.catalog()[0]["package"], json!(source));
     assert_eq!(host.catalog()[0]["sources"]["adapter"], json!(fixture()));
     assert_eq!(
         host.catalog()[0]["sources"]["application"],

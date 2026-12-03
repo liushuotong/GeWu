@@ -5,12 +5,26 @@ fn generation(id: &str) -> GenerationState {
     GenerationState {
         release_id: id.into(),
         package_path: format!("plugins/paper/generations/{id}/package"),
-        runtime_path: Some(format!("plugins/paper/generations/{id}/runtime")),
+        runtime_path: None,
         package_sha256: "a".repeat(64),
-        runtime_sha256: Some("b".repeat(64)),
+        runtime_sha256: None,
         installed_at: "2026-11-19T00:00:00Z".into(),
         runtime: None,
     }
+}
+
+fn stage(store: &StateStore, value: &GenerationState) {
+    store.stage_generation("paper", value, |root| {
+        let package = root.join("package");
+        std::fs::create_dir(&package)?;
+        std::fs::write(package.join("plugin.json"), r#"{"apiVersion":"gewu.plugin/v1","id":"paper","title":"Paper","version":"1.0.0","scope":"workspace","backend":{"connector":"gewu-stdio","config":{"entry":"adapter"}}}"#)?;
+        std::fs::write(package.join("adapter"), "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(package.join("adapter"), std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -41,7 +55,7 @@ fn uninstall_preserves_another_plugins_update_while_waiting_for_state_lock() {
     let temp = tempfile::tempdir().unwrap();
     let store = StateStore::new(temp.path());
     let paper = generation("paper-1.0.0");
-    store.stage_generation("paper", &paper, |_| Ok(())).unwrap();
+    stage(&store, &paper);
     store.commit_active("paper", paper, "stable").unwrap();
     store
         .commit_active("manimble", generation("manimble-1.0.0"), "stable")
@@ -91,19 +105,9 @@ fn active_pointer_is_atomic_and_rollback_keeps_user_data_outside_plugin_root() {
     let store = StateStore::new(temp.path().join(".gewu"));
     let first = generation("paper-0.1.0");
     let second = generation("paper-0.2.0");
-    store
-        .stage_generation("paper", &first, |root| {
-            std::fs::create_dir_all(root.join("package"))?;
-            Ok(())
-        })
-        .unwrap();
+    stage(&store, &first);
     store.commit_active("paper", first, "stable").unwrap();
-    store
-        .stage_generation("paper", &second, |root| {
-            std::fs::create_dir_all(root.join("runtime"))?;
-            Ok(())
-        })
-        .unwrap();
+    stage(&store, &second);
     store.commit_active("paper", second, "stable").unwrap();
     assert_eq!(store.rollback("paper").unwrap(), "paper-0.1.0");
     let state = store.load().unwrap();
@@ -148,19 +152,9 @@ fn removing_one_generation_preserves_the_other_generation_and_rollback_state() {
     let store = StateStore::new(temp.path().join(".gewu"));
     let first = generation("paper-0.1.0");
     let second = generation("paper-0.2.0");
-    store
-        .stage_generation("paper", &first, |root| {
-            std::fs::create_dir_all(root.join("package"))?;
-            Ok(())
-        })
-        .unwrap();
+    stage(&store, &first);
     store.commit_active("paper", first, "stable").unwrap();
-    store
-        .stage_generation("paper", &second, |root| {
-            std::fs::create_dir_all(root.join("package"))?;
-            Ok(())
-        })
-        .unwrap();
+    stage(&store, &second);
     store.commit_active("paper", second, "stable").unwrap();
 
     store.remove_generation("paper", "paper-0.1.0").unwrap();
@@ -189,12 +183,7 @@ fn removing_the_active_generation_rolls_back_to_the_previous_generation() {
     let first = generation("paper-0.1.0");
     let second = generation("paper-0.2.0");
     for value in [first, second] {
-        store
-            .stage_generation("paper", &value, |root| {
-                std::fs::create_dir_all(root.join("package"))?;
-                Ok(())
-            })
-            .unwrap();
+        stage(&store, &value);
         store.commit_active("paper", value, "stable").unwrap();
     }
 
@@ -203,4 +192,104 @@ fn removing_the_active_generation_rolls_back_to_the_previous_generation() {
     let paper = state.plugins.get("paper").unwrap();
     assert_eq!(paper.active_generation.as_deref(), Some("paper-0.1.0"));
     assert_eq!(paper.previous_generation, None);
+}
+
+#[test]
+fn missing_retired_generation_can_be_removed_without_losing_active_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(temp.path());
+    for id in ["paper-0.1.0", "paper-0.2.0"] {
+        let value = generation(id);
+        stage(&store, &value);
+        store.commit_active("paper", value, "stable").unwrap();
+    }
+    std::fs::remove_dir_all(store.generation_root("paper", "paper-0.1.0").unwrap()).unwrap();
+    store.remove_generation("paper", "paper-0.1.0").unwrap();
+    let state = store.load().unwrap();
+    assert_eq!(
+        state.plugins["paper"].active_generation.as_deref(),
+        Some("paper-0.2.0")
+    );
+    assert_eq!(state.plugins["paper"].previous_generation, None);
+    assert_eq!(state.plugins["paper"].generations.len(), 1);
+}
+
+#[test]
+fn missing_rollback_or_replacement_is_rejected_without_mutating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(temp.path());
+    for id in ["paper-0.1.0", "paper-0.2.0"] {
+        let value = generation(id);
+        stage(&store, &value);
+        store.commit_active("paper", value, "stable").unwrap();
+    }
+    std::fs::remove_dir_all(store.generation_root("paper", "paper-0.1.0").unwrap()).unwrap();
+    let before = std::fs::read(store.state_path()).unwrap();
+    assert!(store.rollback("paper").is_err());
+    assert_eq!(std::fs::read(store.state_path()).unwrap(), before);
+    let error = store
+        .remove_generation("paper", "paper-0.2.0")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uninstall"), "{error}");
+    assert_eq!(std::fs::read(store.state_path()).unwrap(), before);
+    store.uninstall("paper").unwrap();
+    assert!(store.load().unwrap().plugins.is_empty());
+}
+
+#[test]
+fn removing_a_generation_does_not_roll_back_when_the_derived_pointer_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(temp.path());
+    for id in ["paper-0.1.0", "paper-0.2.0"] {
+        let value = generation(id);
+        stage(&store, &value);
+        store.commit_active("paper", value, "stable").unwrap();
+    }
+    let pointer = store.root().join("plugins/paper/active.json");
+    std::fs::remove_file(&pointer).unwrap();
+    std::fs::create_dir(&pointer).unwrap();
+    store.remove_generation("paper", "paper-0.2.0").unwrap();
+    assert_eq!(
+        store.load().unwrap().plugins["paper"]
+            .active_generation
+            .as_deref(),
+        Some("paper-0.1.0")
+    );
+    assert!(
+        !store
+            .generation_root("paper", "paper-0.2.0")
+            .unwrap()
+            .exists()
+    );
+}
+
+#[test]
+fn invalid_package_or_runtime_cannot_become_a_rollback_or_removal_target() {
+    for runtime in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StateStore::new(temp.path());
+        for id in ["paper-0.1.0", "paper-0.2.0"] {
+            let mut value = generation(id);
+            stage(&store, &value);
+            if id == "paper-0.1.0" {
+                if runtime {
+                    let path = format!("plugins/paper/generations/{id}/runtime");
+                    std::fs::create_dir(store.root().join(&path)).unwrap();
+                    value.runtime_path = Some(path);
+                } else {
+                    std::fs::write(
+                        store.root().join(&value.package_path).join("plugin.json"),
+                        "not-json",
+                    )
+                    .unwrap();
+                }
+            }
+            store.commit_active("paper", value, "stable").unwrap();
+        }
+        let before = std::fs::read(store.state_path()).unwrap();
+        assert!(store.rollback("paper").is_err());
+        assert!(store.remove_generation("paper", "paper-0.2.0").is_err());
+        assert_eq!(std::fs::read(store.state_path()).unwrap(), before);
+    }
 }

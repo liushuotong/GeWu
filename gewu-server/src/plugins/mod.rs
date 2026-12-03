@@ -50,10 +50,7 @@ pub struct PluginHost {
     editor: changes::Editor,
     store: Option<gewu_core::types::SessionState>,
     session_states: Mutex<HashMap<(String, String), SessionPluginState>>,
-    /// Packages found under `~/.gewu/plugins`, including ones no config entry
-    /// references yet; the Plugins panel lists both.
-    installed: Vec<Package>,
-    blocked: Vec<package::PackageIssue>,
+    blocked: RwLock<BTreeMap<String, String>>,
     /// `~/.gewu/plugin-state.json`: enabled overrides kept out of the user's
     /// config so enabling never rewrites comments or secrets.
     state_file: Option<PathBuf>,
@@ -161,23 +158,13 @@ impl PluginHost {
             .as_ref()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let installation_state = installation_root.as_ref().map(state::StateStore::new);
-        if let Some(store) = installation_state.as_ref() {
-            store.recover()?;
-        }
         let installation = installation_state
             .as_ref()
             .map(state::StateStore::load)
             .transpose()?
             .unwrap_or_default();
-        let (installed, blocked) = installed_root
-            .as_ref()
-            .map(|root| package::installed_report(root))
-            .transpose()?
-            .unwrap_or_default();
         let mut host = Self {
             limits,
-            installed,
-            blocked,
             state_file,
             persist: config_path.is_some(),
             installation_root: installation_root.clone(),
@@ -200,46 +187,16 @@ impl PluginHost {
             .unwrap_or_else(|| Path::new("."));
         for (id, entry) in entries {
             let mut entry = entry.clone();
-            if entry.package.as_os_str().is_empty() {
-                let plugin_state = installation.plugins.get(id).with_context(|| {
-                    format!("'{id}' has no installed generation; run `gewu plugin marketplace-install {id}`")
-                })?;
-                let release_id = plugin_state
-                    .active_generation
-                    .as_ref()
-                    .with_context(|| format!("'{id}' has no active generation"))?;
-                let generation = plugin_state
-                    .generations
-                    .get(release_id)
-                    .with_context(|| format!("active generation for '{id}' is missing"))?;
-                let root = installation_root
-                    .as_ref()
-                    .context("host has no installation root")?;
-                entry.package = root.join(&generation.package_path);
-                if let Some(runtime_path) = generation.runtime_path.as_deref() {
-                    let target = runtime::current_target()
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    let bundle = runtime::RuntimeBundle::load(root.join(runtime_path), id, &target)
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    host.runtimes.write().unwrap().insert(id.clone(), bundle);
-                }
+            let implicit = entry.package.as_os_str().is_empty();
+            if implicit {
+                ensure!(
+                    installation.plugins.contains_key(id),
+                    format!(
+                        "'{id}' has no installed generation; run `gewu plugin marketplace-install {id}`"
+                    )
+                );
             } else {
                 entry.package = base.join(&entry.package);
-                // A config entry may point at an installed generation; the
-                // runtime bundle still belongs to that generation.
-                if let Some(root) = installation_root.as_ref()
-                    && let Some(plugin_state) = installation.plugins.get(id)
-                    && let Some(release_id) = plugin_state.active_generation.as_ref()
-                    && let Some(generation) = plugin_state.generations.get(release_id)
-                    && let Some(runtime_path) = generation.runtime_path.as_deref()
-                    && root.join(&generation.package_path) == entry.package
-                {
-                    let target = runtime::current_target()
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    let bundle = runtime::RuntimeBundle::load(root.join(runtime_path), id, &target)
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    host.runtimes.write().unwrap().insert(id.clone(), bundle);
-                }
             }
             for path in entry.sources.values_mut() {
                 *path = base.join(&*path);
@@ -247,7 +204,22 @@ impl PluginHost {
             if let Some(enabled) = overrides.get(id) {
                 entry.enabled = *enabled;
             }
-            let package = if entry.enabled {
+            let installed = implicit
+                || installation_root.as_ref().is_some_and(|root| {
+                    installation
+                        .plugins
+                        .get(id)
+                        .and_then(|plugin| {
+                            plugin
+                                .active_generation
+                                .as_ref()
+                                .and_then(|release| plugin.generations.get(release))
+                        })
+                        .is_some_and(|generation| {
+                            root.join(&generation.package_path) == entry.package
+                        })
+                });
+            let package = if entry.enabled && !installed {
                 Some(load_entry(id, &entry)?)
             } else {
                 None
@@ -257,14 +229,11 @@ impl PluginHost {
                 .unwrap()
                 .insert(id.clone(), (entry, package));
         }
-        // Marketplace generations are host-owned and do not require a manual
-        // absolute package path in config.json. Explicit config still wins so
-        // legacy development installations keep their existing behavior.
-        for id in installation.plugins.keys().cloned().collect::<Vec<_>>() {
-            if host.entries.read().unwrap().contains_key(&id) {
-                continue;
+        // One damaged installation must not prevent healthy plugins from loading.
+        for id in installation.plugins.keys() {
+            if let Err(error) = host.refresh_installation(id) {
+                tracing::warn!(plugin = %id, %error, "installed plugin is blocked");
             }
-            host.refresh_installation(&id)?;
         }
         let marketplace_root = builtin::marketplace_root();
         if marketplace_root.is_dir() {
@@ -288,9 +257,9 @@ impl PluginHost {
     }
 
     /// Re-read one host-owned marketplace generation into the live registry.
-    /// Config entries are never replaced: an explicit local package still wins.
+    /// An explicit source package outside the installed generation still wins.
     pub(crate) fn refresh_installation(&self, id: &str) -> Result<()> {
-        if self.configured_packages.get(id) == Some(&true) || self.protected.contains(id) {
+        if self.protected.contains(id) {
             return Ok(());
         }
         let root = self
@@ -298,22 +267,22 @@ impl PluginHost {
             .as_ref()
             .context("host has no installation root")?;
         let installation = state::StateStore::new(root).load()?;
-        let plugin_state = installation
-            .plugins
-            .get(id)
-            .with_context(|| format!("'{id}' has no installation state"))?;
-        let release_id = plugin_state
-            .active_generation
-            .as_ref()
-            .with_context(|| format!("'{id}' has no active generation"))?;
-        let generation = plugin_state
-            .generations
-            .get(release_id)
-            .with_context(|| format!("active generation for '{id}' is missing"))?;
-        let package_root = root.join(&generation.package_path);
-        let package = package::Package::read(&package_root)
-            .with_context(|| format!("active installed generation for '{id}' is invalid"))?;
         let mut entries = self.entries.write().unwrap();
+        if self.configured_packages.get(id) == Some(&true)
+            && entries.get(id).is_some_and(|(entry, _)| {
+                !entry
+                    .package
+                    .starts_with(root.join("plugins").join(id).join("generations"))
+            })
+        {
+            return Ok(());
+        }
+        let Some(plugin_state) = installation.plugins.get(id) else {
+            entries.remove(id);
+            self.runtimes.write().unwrap().remove(id);
+            self.blocked.write().unwrap().remove(id);
+            return Ok(());
+        };
         let mut entry = entries
             .get(id)
             .map(|(entry, _)| entry.clone())
@@ -325,30 +294,52 @@ impl PluginHost {
                 service_origins: Default::default(),
                 sources: Default::default(),
             });
-        entry.package = package_root;
         if !entries.contains_key(id) && self.persist {
             if let Some(enabled) = self.enabled_overrides().get(id) {
                 entry.enabled = *enabled;
             }
         }
-        {
-            let mut runtimes = self.runtimes.write().unwrap();
-            match generation.runtime_path.as_deref() {
-                Some(runtime_path) => {
-                    let target = runtime::current_target()
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    let bundle = runtime::RuntimeBundle::load(root.join(runtime_path), id, &target)
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let loaded = (|| -> Result<_> {
+            let generation = plugin_state
+                .active_generation
+                .as_ref()
+                .and_then(|release| plugin_state.generations.get(release))
+                .with_context(|| format!("active generation for '{id}' is missing"))?;
+            entry.package = root.join(&generation.package_path);
+            let package = Package::read(&entry.package)?;
+            ensure!(
+                package.manifest.id == id,
+                "installed package identity does not match state"
+            );
+            let bundle = generation
+                .runtime_path
+                .as_ref()
+                .map(|path| {
+                    runtime::RuntimeBundle::load(root.join(path), id, &runtime::current_target()?)
+                })
+                .transpose()?;
+            Ok((package, bundle))
+        })();
+        let mut runtimes = self.runtimes.write().unwrap();
+        let mut blocked = self.blocked.write().unwrap();
+        match loaded {
+            Ok((package, bundle)) => {
+                runtimes.remove(id);
+                if let Some(bundle) = bundle {
                     runtimes.insert(id.into(), bundle);
                 }
-                None => {
-                    runtimes.remove(id);
-                }
+                blocked.remove(id);
+                let enabled = entry.enabled;
+                entries.insert(id.into(), (entry, enabled.then_some(package)));
+                Ok(())
+            }
+            Err(error) => {
+                runtimes.remove(id);
+                blocked.insert(id.into(), format!("{error:#}"));
+                entries.insert(id.into(), (entry, None));
+                Err(error)
             }
         }
-        let enabled = entry.enabled;
-        entries.insert(id.into(), (entry, enabled.then_some(package)));
-        Ok(())
     }
 
     fn enabled_overrides(&self) -> BTreeMap<String, bool> {
@@ -447,24 +438,14 @@ impl PluginHost {
         let Ok(installed) = state::StateStore::new(root).load() else {
             return;
         };
-        for (id, plugin_state) in &installed.plugins {
-            let Some(generation) = plugin_state
-                .active_generation
-                .as_ref()
-                .and_then(|release| plugin_state.generations.get(release))
-            else {
-                continue;
-            };
-            let wanted = root.join(&generation.package_path);
-            let current = self
-                .entries
-                .read()
-                .unwrap()
-                .get(id)
-                .map(|(entry, _)| entry.package.clone());
-            if current.as_ref() != Some(&wanted)
-                && let Err(error) = self.refresh_installation(id)
-            {
+        let ids: HashSet<_> = installed
+            .plugins
+            .keys()
+            .cloned()
+            .chain(self.entries.read().unwrap().keys().cloned())
+            .collect();
+        for id in ids {
+            if let Err(error) = self.refresh_installation(&id) {
                 tracing::warn!(plugin = %id, %error, "could not load a newly installed generation");
             }
         }
@@ -472,7 +453,8 @@ impl PluginHost {
 
     fn catalog_for(&self, workspace: Option<&str>) -> Vec<Value> {
         let entries = self.entries.read().unwrap();
-        let mut out: Vec<Value> = entries
+        let blocked = self.blocked.read().unwrap();
+        entries
             .iter()
             .map(|(id, (entry, package))| {
                 // A globally disabled plugin keeps its manifest metadata so the
@@ -480,12 +462,14 @@ impl PluginHost {
                 // empty row. Reading is cheap and only happens while disabled.
                 let meta = package
                     .clone()
-                    .or_else(|| Package::read(&entry.package).ok());
+                    .or_else(|| Package::read(&entry.package).ok())
+                    .filter(|_| !blocked.contains_key(id));
                 let settings = workspace.and_then(|id| entry.workspace_settings.get(id)).unwrap_or(&entry.settings);
                 let settings_error = meta.as_ref().and_then(|package| package.validate_settings(settings).err()).map(|error| error.to_string());
                 json!({
                     "id":id, "enabled":package.is_some(), "configured":true,
                     "available":meta.is_some(),
+                    "blocked":blocked.contains_key(id), "error":blocked.get(id),
                     "settingsValid":meta.is_some() && settings_error.is_none(), "settingsError":settings_error,
                     "builtin":self.protected.contains(id),
                     "title":meta.as_ref().map(|p| &p.manifest.title),
@@ -497,31 +481,7 @@ impl PluginHost {
                     "reason":if meta.is_none() {"package unavailable"} else if package.is_some() {"enabled"} else {"disabled by default"},
                 })
             })
-            .collect();
-        // Installed packages no config entry points at: the user needs to know
-        // they exist before they can be configured.
-        for package in &self.installed {
-            if entries.contains_key(&package.manifest.id) {
-                continue;
-            }
-            out.push(json!({
-                "id":package.manifest.id, "enabled":false, "configured":false,
-                "title":package.manifest.title, "version":package.manifest.version,
-                "scope":package.manifest.scope, "views":package.manifest.views,
-                "package":package.root,
-            }));
-        }
-        for issue in &self.blocked {
-            out.push(json!({
-                "id": issue.root.parent().and_then(Path::file_name).and_then(|name| name.to_str()),
-                "enabled": false,
-                "configured": false,
-                "blocked": true,
-                "error": issue.error,
-                "package": issue.root,
-            }));
-        }
-        out
+            .collect()
     }
 
     pub fn has_enabled(&self) -> bool {
@@ -541,6 +501,10 @@ impl PluginHost {
 
     async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         ensure!(
+            !enabled || !self.blocked.read().unwrap().contains_key(id),
+            "plugin '{id}' is blocked; reinstall or uninstall it"
+        );
+        ensure!(
             !self.protected.contains(id) || enabled,
             "bundled system plugin cannot be disabled"
         );
@@ -557,6 +521,7 @@ impl PluginHost {
             } else {
                 None
             };
+            entry.enabled = enabled;
         }
         if !enabled {
             let slots: Vec<_> = self
@@ -601,6 +566,10 @@ impl PluginHost {
         binding_resource: Option<ResourceRef>,
         session: Option<&str>,
     ) -> Result<Arc<Instance>> {
+        ensure!(
+            !self.blocked.read().unwrap().contains_key(id),
+            "plugin '{id}' is blocked; reinstall or uninstall it"
+        );
         let (entry, package, runtime_bundle) = {
             let entries = self.entries.read().unwrap();
             let (entry, package) = entries.get(id).cloned().context("unknown plugin")?;

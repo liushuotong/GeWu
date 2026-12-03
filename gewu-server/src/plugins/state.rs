@@ -7,7 +7,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const STATE_VERSION: u32 = 1;
@@ -53,7 +52,7 @@ pub struct GenerationState {
     pub package_sha256: String,
     pub runtime_sha256: Option<String>,
     pub installed_at: String,
-    /// How the active runtime was acquired. Absent for legacy generations.
+    /// How the runtime was acquired. Local-directory installs have no runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeIdentity>,
 }
@@ -119,70 +118,6 @@ impl StateStore {
             "unsupported plugin installation state version"
         );
         Ok(state)
-    }
-
-    /// Restore the pre-state-first deletion window from the old implementation.
-    /// A generation is never guessed: exactly one matching trash directory must
-    /// exist, or recovery stops with an actionable error.
-    pub fn recover(&self) -> Result<()> {
-        let _lock = lock_file(&self.root.join("plugins/state.lock"))?;
-        let state = self.read_state()?;
-        for (plugin, row) in &state.plugins {
-            for release_id in row.generations.keys() {
-                let destination = self.generation_root(plugin, release_id)?;
-                if destination.exists() {
-                    continue;
-                }
-                let parent = destination
-                    .parent()
-                    .context("generation path has no parent")?;
-                if !parent.exists() {
-                    continue;
-                }
-                let mut matches = Vec::new();
-                for entry in fs::read_dir(parent)? {
-                    let path = entry?.path();
-                    if !path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with(".generation-remove-"))
-                    {
-                        continue;
-                    }
-                    let manifest = path.join("package/plugin.json");
-                    let Ok(bytes) = fs::read(manifest) else {
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                        continue;
-                    };
-                    let same_id = value.get("id").and_then(|v| v.as_str()) == Some(plugin);
-                    let same_version =
-                        value
-                            .get("version")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|version| {
-                                release_id == &format!("{plugin}-{version}")
-                                    || release_id.starts_with(&format!("{plugin}-{version}-"))
-                            });
-                    if same_id && same_version {
-                        matches.push(path);
-                    }
-                }
-                match matches.as_slice() {
-                    [trash] => fs::rename(trash, &destination).with_context(|| {
-                        format!("could not restore interrupted removal for {plugin}/{release_id}")
-                    })?,
-                    [] => bail!(
-                        "generation {plugin}/{release_id} is missing and no matching .generation-remove-* directory exists"
-                    ),
-                    _ => bail!(
-                        "generation {plugin}/{release_id} is missing and multiple .generation-remove-* candidates match"
-                    ),
-                }
-            }
-        }
-        Ok(())
     }
 
     pub fn save(&self, state: &InstallationState) -> Result<()> {
@@ -389,6 +324,13 @@ impl StateStore {
             .clone()
             .filter(|id| id != &active)
             .context("plugin has no previous generation")?;
+        ensure!(
+            plugin_state
+                .generations
+                .get(&previous)
+                .is_some_and(|generation| self.generation_available(plugin, generation)),
+            "previous generation is unavailable; reinstall or uninstall {plugin}"
+        );
         plugin_state.active_generation = Some(previous.clone());
         plugin_state.previous_generation = Some(active);
         self.save(&state)?;
@@ -418,18 +360,33 @@ impl StateStore {
             .and_then(|runtime| runtime.prefix.as_deref())
             .map(PathBuf::from);
         let remaining = || {
-            plugin_state
-                .generations
-                .iter()
-                .filter(|(id, _)| id.as_str() != release_id)
+            plugin_state.generations.iter().filter(|(id, generation)| {
+                id.as_str() != release_id && self.generation_available(plugin, generation)
+            })
         };
-        let new_active = if active.as_deref() == Some(release_id) {
+        let new_active = if active.as_deref() == Some(release_id)
+            || active.as_ref().is_none_or(|id| {
+                plugin_state
+                    .generations
+                    .get(id)
+                    .is_none_or(|generation| !self.generation_available(plugin, generation))
+            }) {
             previous
                 .as_deref()
-                .filter(|id| *id != release_id && plugin_state.generations.contains_key(*id))
+                .filter(|id| {
+                    *id != release_id
+                        && plugin_state
+                            .generations
+                            .get(*id)
+                            .is_some_and(|generation| self.generation_available(plugin, generation))
+                })
                 .map(str::to_owned)
                 .or_else(|| newest_generation(remaining(), &[release_id]))
-                .context("cannot remove the only installed generation")?
+                .with_context(|| {
+                    format!(
+                        "no available replacement generation; use `gewu plugin uninstall {plugin}`"
+                    )
+                })?
         } else {
             active.clone().context("plugin has no active generation")?
         };
@@ -437,15 +394,16 @@ impl StateStore {
             if previous.as_deref() == Some(release_id) || active.as_deref() == Some(release_id) {
                 newest_generation(remaining(), &[release_id, new_active.as_str()])
             } else {
-                previous.filter(|id| id != release_id)
+                previous.filter(|id| {
+                    id != release_id
+                        && plugin_state
+                            .generations
+                            .get(id)
+                            .is_some_and(|generation| self.generation_available(plugin, generation))
+                })
             };
 
         let destination = self.generation_root(plugin, release_id)?;
-        ensure!(
-            destination.exists(),
-            "generation directory is missing: {plugin}/{release_id}"
-        );
-
         let mut new_state = old_state.clone();
         let plugin_state = new_state.plugins.get_mut(plugin).unwrap();
         plugin_state.generations.remove(release_id);
@@ -456,7 +414,10 @@ impl StateStore {
         self.save(&new_state)?;
         self.sync_active_pointer(plugin, &new_active);
         if let Err(error) = fs::remove_dir_all(&destination) {
-            tracing::warn!(%error, %plugin, %release_id, "retired generation left for collection");
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error)
+                    .context("state updated, but retired generation could not be deleted");
+            }
         }
         if let Some(prefix) = retired_runtime {
             let prefix_text = prefix.to_string_lossy().to_string();
@@ -487,6 +448,18 @@ impl StateStore {
             .context("plugin has no installation state")?;
         plugin_state.enabled = enabled;
         self.save(&state)
+    }
+
+    fn generation_available(&self, plugin: &str, generation: &GenerationState) -> bool {
+        super::package::Package::read(&self.root.join(&generation.package_path))
+            .is_ok_and(|package| package.manifest.id == plugin)
+            && generation.runtime_path.as_ref().is_none_or(|path| {
+                super::runtime::current_target()
+                    .and_then(|target| {
+                        super::runtime::RuntimeBundle::load(self.root.join(path), plugin, &target)
+                    })
+                    .is_ok()
+            })
     }
 
     pub fn uninstall(&self, plugin: &str) -> Result<()> {
@@ -598,11 +571,4 @@ pub(crate) fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
-}
-
-fn _timestamp() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs().to_string())
-        .unwrap_or_else(|_| "0".into())
 }

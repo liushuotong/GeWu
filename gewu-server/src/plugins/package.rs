@@ -46,12 +46,6 @@ pub struct Package {
     pub(crate) skills: Vec<gewu_tools::SkillInfo>,
 }
 
-#[derive(Clone, Debug)]
-pub struct PackageIssue {
-    pub root: PathBuf,
-    pub error: String,
-}
-
 pub fn validator(schema: &Value) -> Result<jsonschema::Validator> {
     // No network/filesystem retriever: embedded $defs and local document refs only.
     jsonschema::options()
@@ -213,7 +207,7 @@ impl Package {
     }
 
     /// Add the host-owned runtime ABI to a normal adapter command. The
-    /// development command remains available for legacy local packages.
+    /// Source packages keep their own development command.
     pub fn command_with_runtime(&self, cwd: &Path, runtime: &RuntimeEnvironment) -> Command {
         let mut command = self.command(cwd);
         for (key, value) in runtime.variables() {
@@ -221,36 +215,6 @@ impl Package {
         }
         command
     }
-}
-
-pub fn install(root: &Path, source: &Path) -> Result<PathBuf> {
-    let package = Package::read(source)?;
-    fs::create_dir_all(root)?;
-    let root = root.canonicalize()?;
-    ensure!(
-        !root.starts_with(&package.root),
-        "installation directory must not be inside source package"
-    );
-    let namespace = root.join(&package.manifest.id);
-    if !namespace.exists() {
-        fs::create_dir(&namespace)?;
-    }
-    ensure!(
-        namespace.symlink_metadata()?.file_type().is_dir(),
-        "plugin namespace is not a normal directory"
-    );
-    let dest = namespace.join(&package.manifest.version);
-    ensure!(
-        dest.symlink_metadata().is_err(),
-        "this plugin version is already installed"
-    );
-    let staging = tempfile::Builder::new()
-        .prefix(".stage-")
-        .tempdir_in(namespace)?;
-    copy_dir(&package.root, staging.path())?;
-    Package::read(staging.path())?;
-    fs::rename(staging.path(), &dest)?;
-    Ok(dest)
 }
 
 pub fn copy_dir(source: &Path, dest: &Path) -> Result<()> {
@@ -268,59 +232,4 @@ pub fn copy_dir(source: &Path, dest: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn installed(root: &Path) -> Result<Vec<Package>> {
-    let (packages, issues) = installed_report(root)?;
-    if let Some(issue) = issues.first() {
-        anyhow::bail!(
-            "invalid installed package {}: {}",
-            issue.root.display(),
-            issue.error
-        );
-    }
-    Ok(packages)
-}
-
-pub fn installed_report(root: &Path) -> Result<(Vec<Package>, Vec<PackageIssue>)> {
-    if !root.exists() {
-        return Ok((vec![], vec![]));
-    }
-    let mut packages = Vec::new();
-    let mut issues = Vec::new();
-    for namespace in fs::read_dir(root)? {
-        let namespace = namespace?;
-        if !namespace.file_type()?.is_dir() {
-            continue;
-        }
-        for version in fs::read_dir(namespace.path())? {
-            let version = version?;
-            if version.file_name() == "generations" {
-                continue;
-            }
-            if !version.file_type()?.is_dir()
-                || version.file_name().to_string_lossy().starts_with('.')
-            {
-                continue;
-            }
-            match Package::read(&version.path()).and_then(|package| {
-                ensure!(
-                    namespace.file_name() == package.manifest.id.as_str()
-                        && version.file_name() == package.manifest.version.as_str(),
-                    "installed package identity does not match its directory"
-                );
-                Ok(package)
-            }) {
-                Ok(package) => packages.push(package),
-                Err(error) => issues.push(PackageIssue {
-                    root: version.path(),
-                    error: error.to_string(),
-                }),
-            }
-        }
-    }
-    packages.sort_by(|a, b| {
-        (&a.manifest.id, &a.manifest.version).cmp(&(&b.manifest.id, &b.manifest.version))
-    });
-    Ok((packages, issues))
 }

@@ -1,7 +1,34 @@
 import {expect,test} from '@playwright/test';
-import {writeFile} from 'node:fs/promises';
+import {cp,mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {startFixture,openPreview} from './fixtures.mjs';
+
+test('a missing installed runtime is shown as blocked without offering Open', async ({page}) => {
+  const fixture = await startFixture({marketplace:async ({temp,pkg}) => {
+    const root = join(temp,'.gewu');
+    const packagePath = 'plugins/demo/generations/demo-0.1.0/package';
+    await mkdir(join(root,packagePath), {recursive:true});
+    await cp(pkg,join(root,packagePath), {recursive:true});
+    await writeFile(join(root,'plugins/state.json'),JSON.stringify({version:1,plugins:{demo:{
+      channel:'stable',enabled:true,activeGeneration:'demo-0.1.0',generations:{'demo-0.1.0':{
+        releaseId:'demo-0.1.0',packagePath,runtimePath:'plugins/demo/generations/demo-0.1.0/runtime',
+        packageSha256:'local-directory',runtimeSha256:null,installedAt:'local',
+      }},
+    }}}));
+    return {};
+  }});
+  try {
+    await page.goto(fixture.url);
+    await page.getByRole('textbox',{name:'Message'}).fill('Initialize blocked inventory');
+    await page.getByRole('button',{name:/^Send/}).click();
+    await expect(page.getByText('No plugin tool selected.',{exact:true})).toBeVisible();
+    await openPreview(page);
+    const row = page.locator('.plugin-row').filter({has:page.locator('.plugin-head strong',{hasText:'demo'})});
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText('runtime');
+    await expect(row.getByRole('button',{name:/^Open/})).toHaveCount(0);
+  } finally { await fixture.close(); }
+});
 
 for (const disabled of [false,true]) {
   test(`ordinary previews, attachments and sessions with plugin disabled=${disabled}`, async ({page})=>{

@@ -173,22 +173,19 @@ pub async fn run(action: Action) -> Result<()> {
         .context("cannot determine home directory")?
         .join(".gewu/plugins");
     let state = StateStore::new(root.parent().context("plugin root has no parent")?);
-    state.recover()?;
     let select = |id: &str, version: Option<&str>| -> Result<package::Package> {
-        let mut installed = package::installed(&root)?;
-        if let Ok(saved) = state.load() {
-            if let Some(plugin) = saved.plugins.get(id) {
-                for generation in plugin.generations.values() {
-                    let path = state.root().join(&generation.package_path);
-                    if let Ok(package) = package::Package::read(&path) {
-                        installed.push(package);
-                    }
-                }
-            }
-        }
-        let mut matching = installed
-            .into_iter()
-            .filter(|p| p.manifest.id == id && version.is_none_or(|v| p.manifest.version == v));
+        let saved = state.load()?;
+        let plugin = saved.plugins.get(id).context("plugin is not installed")?;
+        let mut matching = plugin
+            .generations
+            .iter()
+            .filter_map(|(release, generation)| {
+                let package =
+                    package::Package::read(&state.root().join(&generation.package_path)).ok()?;
+                (package.manifest.id == id
+                    && version.is_none_or(|v| v == release || package.manifest.version == v))
+                .then_some(package)
+            });
         let found = matching.next().context("plugin is not installed")?;
         ensure!(
             matching.next().is_none(),
@@ -228,18 +225,29 @@ pub async fn run(action: Action) -> Result<()> {
         }
         Action::List { json } => {
             let mut rows = Vec::new();
-            for p in package::installed(&root)? {
-                rows.push(serde_json::json!({"id":p.manifest.id,"version":p.manifest.version,"path":p.root,"active":false,"enabled":false}));
-            }
-            if let Ok(saved) = state.load() {
-                for (id, plugin) in saved.plugins {
-                    for generation in plugin.generations.values() {
-                        let path = state.root().join(&generation.package_path);
-                        let version = package::Package::read(&path)
-                            .map(|package| package.manifest.version)
-                            .unwrap_or_else(|_| generation.release_id.clone());
-                        rows.push(serde_json::json!({"id":id,"version":version,"path":path,"active":plugin.active_generation.as_deref()==Some(generation.release_id.as_str()),"enabled":plugin.enabled}));
-                    }
+            for (id, plugin) in state.load()?.plugins {
+                for generation in plugin.generations.values() {
+                    let path = state.root().join(&generation.package_path);
+                    let checked = package::Package::read(&path).and_then(|package| {
+                        ensure!(
+                            package.manifest.id == id,
+                            "installed package identity does not match state"
+                        );
+                        if let Some(runtime_path) = &generation.runtime_path {
+                            runtime::RuntimeBundle::load(
+                                state.root().join(runtime_path),
+                                &id,
+                                &runtime::current_target()?,
+                            )?;
+                        }
+                        Ok(package)
+                    });
+                    let version = checked
+                        .as_ref()
+                        .map(|p| p.manifest.version.clone())
+                        .unwrap_or_else(|_| generation.release_id.clone());
+                    let error = checked.err().map(|error| format!("{error:#}"));
+                    rows.push(serde_json::json!({"id":id,"generation":generation.release_id,"version":version,"path":path,"active":plugin.active_generation.as_deref()==Some(generation.release_id.as_str()),"enabled":plugin.enabled && error.is_none(),"blocked":error.is_some(),"error":error}));
                 }
             }
             rows.sort_by(|a, b| {
@@ -262,30 +270,38 @@ pub async fn run(action: Action) -> Result<()> {
             }
         }
         Action::Remove { id, version } => {
-            if let Ok(saved) = state.load()
-                && let Some(plugin) = saved.plugins.get(&id)
-            {
-                if let Some(wanted) = version.as_deref()
-                    && let Some(release_id) = plugin
-                        .generations
-                        .keys()
-                        .find(|key| *key == wanted || key.ends_with(&format!("-{wanted}")))
-                        .cloned()
-                {
-                    state.remove_generation(&id, &release_id)?;
-                    println!("Removed {id} {wanted}");
-                } else if version.is_none() {
-                    state.uninstall(&id)?;
-                    println!("Removed {id}");
+            if let Some(wanted) = version.as_deref() {
+                let saved = state.load()?;
+                let plugin = saved.plugins.get(&id).context("plugin is not installed")?;
+                let release_id = if plugin.generations.contains_key(wanted) {
+                    wanted.to_owned()
                 } else {
-                    let package = select(&id, version.as_deref())?;
-                    std::fs::remove_dir_all(package.root)?;
-                    println!("Removed {id} {}", package.manifest.version);
-                }
+                    let matches: Vec<_> = plugin
+                        .generations
+                        .iter()
+                        .filter_map(|(key, generation)| {
+                            package::Package::read(&state.root().join(&generation.package_path))
+                                .ok()
+                                .filter(|p| p.manifest.id == id && p.manifest.version == wanted)
+                                .map(|_| key.as_str())
+                        })
+                        .collect();
+                    ensure!(
+                        !matches.is_empty(),
+                        "no matching generation; use a full generation ID or `gewu plugin uninstall {id}`"
+                    );
+                    ensure!(
+                        matches.len() == 1,
+                        "multiple generations match {wanted}; specify --version with a generation ID: {}",
+                        matches.join(", ")
+                    );
+                    matches[0].to_owned()
+                };
+                state.remove_generation(&id, &release_id)?;
+                println!("Removed {id} {release_id}");
             } else {
-                let package = select(&id, version.as_deref())?;
-                std::fs::remove_dir_all(package.root)?;
-                println!("Removed {id} {}", package.manifest.version);
+                state.uninstall(&id)?;
+                println!("Removed {id}");
             }
         }
         Action::Rollback { id } => {
@@ -301,19 +317,7 @@ pub async fn run(action: Action) -> Result<()> {
             println!("Disabled {id} (installation default; restart a running GeWu to apply)");
         }
         Action::Uninstall { id } => {
-            // A config `package` install has no generation state; its version
-            // directory is the only copy, so remove that instead of failing.
-            if state
-                .load()
-                .map(|saved| saved.plugins.contains_key(&id))
-                .unwrap_or(false)
-            {
-                state.uninstall(&id)?;
-            } else {
-                let package = select(&id, None)?;
-                std::fs::remove_dir_all(&package.root)?;
-                let _ = std::fs::remove_dir(root.join(&id));
-            }
+            state.uninstall(&id)?;
             let home = dirs::home_dir().context("cannot determine home directory")?;
             clear_enable_override(&home.join(".gewu/plugin-state.json"), &id)?;
             if prune_config_entry(&home.join(".gewu/config.json"), &id)? {
