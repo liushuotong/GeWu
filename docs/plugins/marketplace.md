@@ -9,10 +9,10 @@ https://plugin.regulogen.cn
 It hosts a static Marketplace UI, signed catalogs and immutable release assets.
 Publishing credentials and infrastructure remain outside the application host.
 
-`gewu.release/v3` records carry prebuilt, target/profile-aware runtimes and host
-feature requirements in a `gewu.marketplace/v3` catalog. The host also reads
-`gewu.release/v1` packed runtimes and `gewu.release/v2` runtime plans, including
-their existing catalog URLs. New catalogs do not remove legacy snapshots.
+The catalog uses `gewu.marketplace/v1` and contains only `gewu.release/v1`
+records. Every release has one signed runtime plan for external, managed or
+bundled acquisition. Bundles carry target/profile and system requirements;
+all manifests use `gewu.runtime/v1`. See [release format](release-format.md).
 
 GeWu verifies:
 
@@ -30,8 +30,8 @@ The website is display-only: it renders the signed metadata, deep links, and
 download links. It does not install plugins and does not claim to verify Ed25519
 in the browser; the GeWu host remains the installation authority.
 
-In the GeWu-hosted Marketplace panel, Install selects a compatible prebuilt
-runtime for v3, or follows the signed provider order for a legacy runtime plan.
+In the GeWu-hosted Marketplace panel, Install follows the signed provider order
+and selects compatible bundles by target/profile and system requirements.
 The installer checks the selected runtime before activating it.
 Open is available once the installed release is enabled and its effective
 settings are valid. Runtime overrides are under Advanced.
@@ -63,6 +63,6 @@ explicitly; a newer checkout is not a substitute for the requested version.
 For new releases, pass `--application-source`, `--plugin-source`,
 `--runtime-recipe` and `--installation-guide` to the marketplace publisher. Use
 commit-pinned HTTPS links to the app, adapter, recipe and guide used to build the
-artifacts. The publisher encodes them in the existing signed
-`provenance.buildInputs` list; old clients still accept the index. See
+artifacts. The publisher encodes them in the signed
+`provenance.buildInputs` list. See
 [Install repair](install-repair.md).

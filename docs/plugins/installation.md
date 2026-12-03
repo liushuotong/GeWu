@@ -2,7 +2,7 @@
 
 ## From the signed marketplace (preferred)
 
-Prebuilt (release/v3) plugins need no language runtime or package manager
+Prebuilt plugins need no language runtime or package manager
 installed separately. GeWu selects a bundle for the execution host, verifies
 the signed metadata and artifact digests, prepares the runtime in its final
 private directory, and runs the plugin's functional smoke check before
@@ -54,7 +54,7 @@ the previous generation active.
 
 ## Runtime policies
 
-A release may advertise a signed runtime plan instead of a packed runtime.
+Every release advertises a signed runtime plan with explicitly typed providers.
 Choose a policy with `--runtime`:
 
 ```sh
@@ -66,7 +66,7 @@ gewu plugin marketplace-install manimble --runtime external --executable /path/t
 # Let GeWu create a host-owned environment from the plan
 gewu plugin marketplace-install manimble --runtime managed
 
-# Download the packed runtime (legacy or explicit fallback)
+# Download a declared bundled runtime
 gewu plugin marketplace-install paper --runtime bundled
 
 # Inspect the choice without writing anything
@@ -74,8 +74,8 @@ gewu plugin marketplace-install manimble --dry-run
 gewu plugin runtime plan manimble --provider external --json
 ```
 
-For v3, `auto` (the default) selects a compatible prebuilt runtime. Legacy plans
-follow their signed provider order, such as `external`, `managed`, `bundled`.
+`auto` (the default) follows the signed provider order, such as
+`external`, `managed`, `bundled`. A prebuilt-only plan lists only `bundled`.
 External and managed runtimes are
 materialized as the same `runtime.json` + launcher + probe layout a packed
 runtime uses, so verification and rollback are unchanged. The resolved provider,
@@ -96,7 +96,7 @@ The wrapper keeps the selected interpreter path, including venv symlinks,
 instead of replacing it with the base Python executable. Keep that environment
 in place while using the plugin. Auto falls back to the next declared provider
 if the external environment fails its probe; explicit `--runtime external`
-reports the failure instead. Browser releases with a legacy runtime plan can
+reports the failure instead. Browser releases declaring an external provider can
 reuse Playwright and check actual headless page rendering and PNG capture
 without network access. Prebuilt-only releases do not declare an external
 provider; use their bundled runtime.
