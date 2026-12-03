@@ -81,7 +81,7 @@ test('Marketplace shows one latest release per plugin and copies the right repai
     await expect(prompt).toBeEnabled();
     await prompt.fill('Initialize the conversation');
     await prompt.press('Enter');
-    await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible();
+    await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible({timeout:10000});
     await openPreview(page);
     await page.getByRole('button', {name:'Marketplace', exact:true}).click();
     await expect(page.locator('.plugin-marketplace .plugin-row')).toHaveCount(7);

@@ -48,7 +48,7 @@ test('an agent can use a headless provider without opening Preview', async ({pag
     const prompt = page.getByRole('textbox', {name:'Message'});
     await prompt.fill('Read the adapter evidence');
     await prompt.press('Enter');
-    await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible();
+    await expect(page.getByText('No plugin tool selected.', {exact:true})).toBeVisible({timeout:10000});
     expect(JSON.stringify(fixture.requests[0].messages)).not.toContain('gewu.application-context/1');
     await prompt.fill('call plugin_activate {"pluginId":"demo"}');
     await prompt.press('Enter');

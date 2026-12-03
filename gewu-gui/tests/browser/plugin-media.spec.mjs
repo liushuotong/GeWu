@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 test('media Preview renews an expired resource and mints a fresh ticket when downloading',async({page})=>{
   const temp=await mkdtemp(join(tmpdir(),'gewu-media-'));const path=join(temp,'video.mp4');
   const encoded=spawnSync('ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=blue:s=160x90:r=10:d=1','-c:v','libx264','-pix_fmt','yuv420p',path]);
-  if(encoded.status!==0)throw Error(encoded.stderr.toString());
+  if(encoded.status!==0)throw Error(encoded.error?.message ?? encoded.stderr?.toString() ?? 'ffmpeg failed');
   const bytes=await readFile(path),fixture=await startFixture();
   try {
     await page.route('**/expired.mp4',r=>r.fulfill({status:404,body:'expired'}));
