@@ -1,0 +1,37 @@
+schema_version: 1
+name: accepted-report
+nodes:
+  - id: write
+    uses: "@basic_agent"
+    with:
+      prompt: >-
+        Use write_file to create report.md. Start with '# Report' and include
+        at least one line starting with 'Evidence:'. Write a concise explanation
+        of why accepted file handoff is safer than passing a mutable filename.
+      tools: [write_file]
+    outputs:
+      report: {type: file, path: report.md, min_bytes: 1, max_bytes: 65536}
+    validation:
+      interpreter: python3
+      script: validate_report.py
+    policy:
+      max_attempts: 2
+      attempt_timeout_ms: 120000
+  - id: score
+    uses: "@evaluation"
+    with:
+      interpreter: python3
+      script: score_report.py
+    inputs:
+      report: {from: write.report}
+    outputs:
+      result: {type: json}
+  - id: summarize
+    uses: "@basic_agent"
+    with:
+      prompt: Summarize the supplied score, including any valid negative result.
+      tools: []
+    inputs:
+      score: {from: score.result}
+    outputs:
+      text: {type: text}

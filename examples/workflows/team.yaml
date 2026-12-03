@@ -1,0 +1,38 @@
+schema_version: 1
+name: Parallel analysis team
+nodes:
+  - id: start
+    uses: "@evaluation"
+    with: {interpreter: python3, script: start_team.py}
+    outputs: {task: {type: json}}
+  - id: analyst_a
+    uses: "@basic_agent"
+    with:
+      prompt: Explain the supplied design task from a correctness perspective. Distinguish reasoning from verified evidence; do not invent experiments.
+      tools: []
+    inputs: {task: {from: start.task}}
+    outputs: {text: {type: text}}
+  - id: analyst_b
+    uses: "@basic_agent"
+    with:
+      prompt: Explain the supplied design task from an operational-risk perspective. Distinguish reasoning from verified evidence; do not invent experiments.
+      tools: []
+    inputs: {task: {from: start.task}}
+    outputs: {text: {type: text}}
+  - id: summarize
+    uses: "@basic_agent"
+    with:
+      prompt: Synthesize both analyses, retaining disagreements and uncertainties.
+      tools: []
+    inputs: {first: {from: analyst_a.text}, second: {from: analyst_b.text}}
+    outputs: {text: {type: text}}
+  - id: review
+    uses: "@basic_agent"
+    with:
+      prompt: Review the supplied synthesis. Return a substantive review with sections 'Assessment:' and 'Limitations:'. Do not claim independent empirical verification.
+      tools: []
+    inputs: {summary: {from: summarize.text}}
+    outputs: {text: {type: text}}
+    validation: {interpreter: python3, script: validate_team.py}
+    policy: {max_attempts: 2, attempt_timeout_ms: 120000}
+edges: [[start, analyst_a], [start, analyst_b], [analyst_a, summarize], [analyst_b, summarize], [summarize, review]]

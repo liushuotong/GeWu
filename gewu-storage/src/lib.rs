@@ -43,6 +43,8 @@
 //! SqliteMemory maintains an in-memory cache of messages for fast access
 //! during a session. writes are immediately persisted to the database.
 
+pub mod workflows;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use gewu_core::traits::{Memory, SessionStateStore};

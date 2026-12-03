@@ -15,6 +15,7 @@
 
 mod plugin;
 mod up;
+mod workflow;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -86,6 +87,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check, submit and inspect YAML workflows on a running GeWu server
+    Workflow {
+        #[command(flatten)]
+        args: workflow::Args,
+    },
     /// Install and validate local application plugins
     Plugin {
         #[command(subcommand)]
@@ -119,6 +125,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let no_update_check = cli.no_update_check;
     match cli.command {
+        Some(Command::Workflow { args }) => workflow::run(args).await,
         Some(Command::Plugin { action }) => plugin::run(action).await,
         Some(Command::Serve { args }) => {
             gewu_server::cli::serve_with_host_version(args, env!("CARGO_PKG_VERSION")).await
@@ -153,6 +160,23 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_workflow_commands_without_starting_a_second_host() {
+        assert!(Cli::try_parse_from(["gewu", "workflow", "describe"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "gewu",
+                "workflow",
+                "submit",
+                "flow.yaml",
+                "--run-id",
+                "experiment-1"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["gewu", "workflow", "submit", "flow.yaml"]).is_err());
+    }
 
     #[test]
     fn parses_the_update_subcommand() {

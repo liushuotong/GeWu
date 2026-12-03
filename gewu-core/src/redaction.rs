@@ -31,6 +31,48 @@ pub fn redact_text(text: &str) -> String {
     output
 }
 
+/// Stable public prefix: retain partial credentials and UTF-8 at the boundary.
+pub fn redact_stream_prefix(bytes: &[u8], complete: bool) -> String {
+    let values = secrets().read().unwrap_or_else(|e| e.into_inner());
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    'stream: while !rest.is_empty() {
+        let mut matched = false;
+        for secret in values.iter().map(|value| value.as_bytes()) {
+            if rest.starts_with(secret) {
+                result.extend_from_slice(REDACTED.as_bytes());
+                rest = &rest[secret.len()..];
+                matched = true;
+                break;
+            }
+            if !complete && secret.starts_with(rest) {
+                break 'stream;
+            }
+        }
+        if !matched {
+            result.push(rest[0]);
+            rest = &rest[1..];
+        }
+    }
+    let len = if complete {
+        result.len()
+    } else {
+        result
+            .utf8_chunks()
+            .map(|chunk| {
+                let invalid = chunk.invalid();
+                let incomplete = !invalid.is_empty()
+                    && std::str::from_utf8(invalid)
+                        .unwrap_err()
+                        .error_len()
+                        .is_none();
+                chunk.valid().len() + if incomplete { 0 } else { invalid.len() }
+            })
+            .sum()
+    };
+    String::from_utf8_lossy(&result[..len]).into_owned()
+}
+
 pub fn redact_value(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(redact_text(&text)),

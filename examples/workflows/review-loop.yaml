@@ -1,0 +1,32 @@
+schema_version: 2
+name: review-loop-demo
+entry: research
+timeout_ms: 60000
+max_steps: 64
+nodes:
+  - id: research
+    uses: "@evaluation"
+    with: {interpreter: python3, script: review-loop/research.py}
+    outputs: {notes: {type: json, pointer: /notes}}
+  - id: report
+    uses: "@evaluation"
+    with: {interpreter: python3, script: review-loop/report.py}
+    inputs: {notes: {from: research.notes}}
+    outputs: {candidate: {type: file, path: report.md, min_bytes: 1}}
+  - id: review
+    uses: "@evaluation"
+    with: {interpreter: python3, script: review-loop/review.py}
+    inputs: {candidate: {from: report.candidate}}
+    outputs: {decision: {type: json, pointer: /review}}
+  - id: publish
+    uses: "@evaluation"
+    with: {interpreter: python3, script: review-loop/publish.py}
+    inputs: {report: {from: report.candidate}}
+    outputs: {result: {type: json}}
+edges: [[research, report], [report, review], [review, publish]]
+loops:
+  - id: peer-review
+    body: [report, review]
+    max_rounds: 3
+    candidate: {from: report.candidate}
+    review: {from: review.decision}

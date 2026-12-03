@@ -108,6 +108,17 @@ is rejected while a turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 
+### YAML workflows
+
+Compose parallel agents, evaluators and bounded review loops in YAML. The
+`workflow` agent tool and `gewu workflow` CLI share versioned definitions,
+validated outputs, cancellation and same-build recovery on
+[`gewu-graph`](gewu-graph/README.md), rather than separate schedulers.
+
+Start with `gewu workflow describe` and
+`gewu workflow check examples/workflows/report.yaml` against a running server.
+See the [workflow guide](docs/workflows.md) for authoring and recovery.
+
 ### Application plugins
 
 Open **PREVIEW** in the right sidebar to manage application plugins, view their

@@ -54,6 +54,7 @@ use serde_json::Value;
 
 pub mod plugin;
 pub mod release;
+pub mod workflow;
 
 pub use release::{
     Artifact, ExecutableHint, GeWuCompatibility, MarketplaceIndex, MarketplaceSignature, ProbeSpec,
@@ -69,6 +70,7 @@ pub use gewu_core::types::{
 /// Operations a client can request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
+    Workflow(workflow::WorkflowAction),
     Plugin(plugin::HostAction),
     RevertChat {
         turn: Option<usize>,
@@ -244,6 +246,7 @@ impl Serialize for ClientRequest {
             + matches!(
                 self.op,
                 Op::Ask { .. }
+                    | Op::Workflow(_)
                     | Op::Plugin(_)
                     | Op::Auth { .. }
                     | Op::Steer { .. }
@@ -263,6 +266,10 @@ impl Serialize for ClientRequest {
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("id", &self.id)?;
         match &self.op {
+            Op::Workflow(action) => {
+                map.serialize_entry("op", "workflow")?;
+                map.serialize_entry("workflow", action)?;
+            }
             Op::Plugin(action) => {
                 map.serialize_entry("op", "plugin")?;
                 map.serialize_entry("plugin", action)?;
@@ -373,6 +380,9 @@ impl Serialize for ClientRequest {
 }
 
 impl ClientRequest {
+    pub fn workflow(id: impl Into<Value>, action: workflow::WorkflowAction) -> Self {
+        Self::simple(id, Op::Workflow(action))
+    }
     pub fn revert_chat(id: impl Into<Value>, turn: Option<usize>, undo: bool) -> Self {
         Self::simple(id, Op::RevertChat { turn, undo })
     }
@@ -863,6 +873,11 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 })?
                 .to_string(),
         },
+        "workflow" => Op::Workflow(
+            serde_json::from_value(value.get("workflow").cloned().unwrap_or_default()).map_err(
+                |error| RequestError::Invalid(format!("invalid workflow action: {error}")),
+            )?,
+        ),
         "plugin" => Op::Plugin(
             serde_json::from_value(value.get("plugin").cloned().unwrap_or_default())
                 .map_err(|_| RequestError::Invalid("invalid plugin action".into()))?,
@@ -1103,6 +1118,22 @@ pub struct WorkflowRunState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    Workflow {
+        id: Value,
+        result: Value,
+    },
+    /// A durable completion notice for a workflow owned by the session.
+    WorkflowCompleted {
+        session_id: String,
+        notification_id: String,
+        run_id: String,
+        /// `accepted`, `exhausted`, `failed` or `canceled`.
+        outcome: String,
+        /// Human-readable, safe to show; contains no report body.
+        summary: String,
+        /// Loop status and round counts, for the UI badge.
+        loops: Value,
+    },
     Plugin {
         id: Value,
         result: Value,
@@ -1415,6 +1446,8 @@ impl ServerMessage {
             ServerMessage::Ready { .. } => "ready",
             ServerMessage::Event { .. } => "event",
             ServerMessage::WorkflowProgress { .. } => "workflow_progress",
+            ServerMessage::Workflow { .. } => "workflow",
+            ServerMessage::WorkflowCompleted { .. } => "workflow_completed",
             ServerMessage::Plugin { .. } => "plugin",
             ServerMessage::Result { .. } => "result",
             ServerMessage::Interrupted { .. } => "interrupted",
@@ -1453,6 +1486,7 @@ impl ServerMessage {
             ServerMessage::Ready { id, .. }
             | ServerMessage::Pong { id }
             | ServerMessage::Plugin { id, .. }
+            | ServerMessage::Workflow { id, .. }
             | ServerMessage::Info { id, .. }
             | ServerMessage::Usage { id, .. }
             | ServerMessage::Auth { id, .. }
@@ -1472,7 +1506,8 @@ impl ServerMessage {
             ServerMessage::Event { .. }
             | ServerMessage::Result { .. }
             | ServerMessage::SessionSnapshot { .. }
-            | ServerMessage::WorkflowProgress { .. } => None,
+            | ServerMessage::WorkflowProgress { .. }
+            | ServerMessage::WorkflowCompleted { .. } => None,
         }
     }
 

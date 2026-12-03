@@ -117,6 +117,19 @@ pub struct AttachmentConfig {
     pub image: ImageConfig,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkflowsConfig {
+    /// Maximum number of workflow worker activations admitted across this host.
+    pub max_concurrency: usize,
+}
+
+impl Default for WorkflowsConfig {
+    fn default() -> Self {
+        Self { max_concurrency: 4 }
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -150,6 +163,8 @@ pub struct Config {
     /// Image limits for `read_file` attachments.
     #[serde(default)]
     pub attachment: AttachmentConfig,
+    #[serde(default)]
+    pub workflows: WorkflowsConfig,
 }
 
 #[derive(Debug)]
@@ -192,6 +207,10 @@ impl LoadedConfig {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            (1..=16).contains(&self.workflows.max_concurrency),
+            "workflows.max_concurrency must be between 1 and 16"
+        );
         let image = &self.attachment.image;
         anyhow::ensure!(
             image.max_width > 0 && image.max_height > 0,
@@ -448,6 +467,27 @@ mod tests {
         ] {
             let config: Config = serde_json::from_value(config).unwrap();
             assert!(config.validate().is_err(), "{config:?} should not validate");
+        }
+    }
+
+    #[test]
+    fn workflow_worker_concurrency_defaults_to_four_and_accepts_a_bounded_override() {
+        let defaults: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(defaults.workflows.max_concurrency, 4);
+
+        let configured: Config = serde_json::from_value(serde_json::json!({
+            "workflows": {"max_concurrency": 8}
+        }))
+        .unwrap();
+        configured.validate().unwrap();
+        assert_eq!(configured.workflows.max_concurrency, 8);
+
+        for max_concurrency in [0, 17] {
+            let invalid: Config = serde_json::from_value(serde_json::json!({
+                "workflows": {"max_concurrency": max_concurrency}
+            }))
+            .unwrap();
+            assert!(invalid.validate().is_err());
         }
     }
 

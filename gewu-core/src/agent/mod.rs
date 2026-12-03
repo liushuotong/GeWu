@@ -1119,6 +1119,14 @@ impl AgentBuilder {
         let llm = self.llm.context("LLM provider is required")?;
 
         let tools = Arc::new((*self.tools).clone());
+        // A confined `read_file`/`grep` can only reach spooled output inside
+        // its working directory; a process-cwd path is otherwise unreachable.
+        let truncation = self
+            .working_directory
+            .as_ref()
+            .map_or_else(TruncationService::new, |dir| {
+                TruncationService::new().with_dir(dir.join(".gewu-truncation"))
+            });
 
         let agent = Agent {
             llm,
@@ -1127,7 +1135,7 @@ impl AgentBuilder {
             max_turns: self.max_turns,
             memory: self.memory.unwrap_or_else(|| Box::new(Vec::new())),
             context_limit: self.context_limit,
-            truncation: TruncationService::new(),
+            truncation,
             session_id: self
                 .session_id
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -1381,6 +1389,21 @@ mod tests {
         async fn replace(&mut self, messages: Vec<Message>) {
             self.messages = messages;
         }
+    }
+
+    #[test]
+    fn truncated_output_spools_inside_the_agent_working_directory() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("gewu-truncation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let agent = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("ok")))
+            .working_directory(&dir)
+            .build()?;
+        let result = agent.truncation.truncate(&"x".repeat(60 * 1024));
+        let path = result.output_path.expect("large output must be spooled");
+        assert!(path.starts_with(&dir), "{}", path.display());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[tokio::test]
