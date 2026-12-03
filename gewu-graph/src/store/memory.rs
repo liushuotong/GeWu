@@ -7,7 +7,6 @@ pub struct MemoryStore {
     changes: watch::Sender<u64>,
     retain_history: bool,
     resources: Mutex<ResourceLedger>,
-    exports: Mutex<BTreeMap<String, exports::ExportSubscription>>,
 }
 
 impl Default for MemoryStore {
@@ -17,7 +16,6 @@ impl Default for MemoryStore {
             changes: watch::channel(0).0,
             retain_history: true,
             resources: Mutex::new(ResourceLedger::default()),
-            exports: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -131,65 +129,9 @@ impl GraphStore for MemoryStore {
         Ok(())
     }
 
-    async fn subscribe_export(
-        &self,
-        request: exports::ExportRequest,
-    ) -> Result<exports::ExportSubscription, GraphError> {
-        let mut instances = self.instances.lock().unwrap();
-        let mut subscriptions = self.exports.lock().unwrap();
-        let id = request.id()?;
-        if let Some(existing) = subscriptions.get(&id) {
-            if existing.request != request {
-                return Err(invalid("Conflicting export subscription"));
-            }
-            return Ok(existing.clone());
-        }
-        let source = instances
-            .get(&request.source_instance_id)
-            .ok_or_else(|| invalid("Export source not found"))?;
-        let consumer = instances
-            .get(&request.consumer_instance_id)
-            .ok_or_else(|| invalid("Export consumer not found"))?;
-        let mut subscription = exports::ExportSubscription::new(request.clone(), consumer, source)?;
-        subscription.resolve(source);
-        let mut consumer = consumer.clone();
-        let now = export_now();
-        consumer.transition(StoreCommand::BindExport {
-            activation_id: request.consumer_activation_id.clone(),
-            subscription_id: id.clone(),
-            now_ms: now,
-        })?;
-        subscriptions.insert(id, subscription.clone());
-        exports::update_consumer(&mut consumer, &subscriptions, now);
-        instances.insert(consumer.id.clone(), consumer);
-        self.changes.send_modify(|seq| *seq += 1);
-        Ok(subscription)
-    }
-
-    async fn exports_for(
-        &self,
-        instance: &str,
-        activation: &str,
-    ) -> Result<Vec<exports::ExportSubscription>, GraphError> {
-        Ok(self
-            .exports
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|sub| {
-                sub.request.consumer_instance_id == instance
-                    && sub.request.consumer_activation_id == activation
-            })
-            .cloned()
-            .collect())
-    }
-
     async fn apply(&self, id: &str, command: StoreCommand) -> Result<StoreReply, GraphError> {
-        if matches!(
-            &command,
-            StoreCommand::SuspendChild { .. } | StoreCommand::BindExport { .. }
-        ) {
-            return Err(invalid("Use the atomic child/export store API"));
+        if matches!(&command, StoreCommand::SuspendChild { .. }) {
+            return Err(invalid("Use the atomic child store API"));
         }
         let mut instances = self.instances.lock().unwrap();
         let current = instances
@@ -240,45 +182,17 @@ impl GraphStore for MemoryStore {
             self.changes.send_modify(|seq| *seq += 1);
         }
         *resources = ledger;
-        let mut reply = StoreReply {
+        let reply = StoreReply {
             changed,
             claimed,
             cleanup_claim,
             instance: current.clone(),
         };
         if changed {
-            let source = reply.instance.clone();
-            let mut subscriptions = self.exports.lock().unwrap();
-            let mut consumers = std::collections::BTreeSet::new();
-            for sub in subscriptions
-                .values_mut()
-                .filter(|sub| sub.request.source_instance_id == id && sub.status == "pending")
-            {
-                sub.resolve(&source);
-                consumers.insert(sub.request.consumer_instance_id.clone());
-            }
-            for id in consumers {
-                if let Some(consumer) = instances.get_mut(&id) {
-                    exports::update_consumer(consumer, &subscriptions, export_now());
-                }
-            }
-            reply.instance = instances.get(id).unwrap().clone();
             instances.retain(|id, instance| {
-                !children_to_prune.contains(id)
-                    || instance.status == "running"
-                    || subscriptions
-                        .values()
-                        .any(|sub| &sub.request.source_instance_id == id)
+                !children_to_prune.contains(id) || instance.status == "running"
             });
         }
         Ok(reply)
     }
-}
-
-fn export_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
 }

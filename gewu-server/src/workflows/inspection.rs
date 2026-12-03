@@ -1,11 +1,12 @@
 //! Bounded, owner-scoped projections. Polling never loads the graph event history.
 use super::*;
 use gewu_core::redaction::{redact_output, redact_text, redact_value};
+use gewu_graph::runtime::NodePolicy;
 use gewu_graph::store::{AttemptRecord, RuntimeEvent};
 use gewu_protocol::workflow::{NodeTextField, TraceReference, WorkflowTarget};
 use gewu_tools::workflow::{
     definition::WorkflowNode,
-    evaluation::{read_resource, sha256},
+    script::{read_resource, sha256},
 };
 
 pub(super) fn preview(text: &str, limit: usize) -> String {
@@ -152,7 +153,7 @@ impl WorkflowService {
         owner: &str,
         target: &WorkflowTarget,
         node: &str,
-    ) -> Result<(WorkflowNode, Value)> {
+    ) -> Result<(WorkflowNode, Value, NodePolicy)> {
         match target {
             WorkflowTarget::Definition {
                 workflow_id,
@@ -160,12 +161,19 @@ impl WorkflowService {
             } => {
                 let row = self.definition(owner, workflow_id, Some(*revision)).await?;
                 let def = WorkflowDefinition::parse(&row.source)?;
+                let policy = compile(&def)?
+                    .nodes
+                    .into_iter()
+                    .find(|n| n.id == node)
+                    .context("Node not found in definition")?
+                    .policy;
                 Ok((
                     def.nodes
                         .into_iter()
                         .find(|n| n.id == node)
                         .context("Node not found in definition")?,
                     Value::Null,
+                    policy,
                 ))
             }
             WorkflowTarget::Run { run_id } => {
@@ -180,6 +188,7 @@ impl WorkflowService {
                 Ok((
                     serde_json::from_value(node.config["node"].clone())?,
                     node.config["resolved"].clone(),
+                    node.policy,
                 ))
             }
         }
@@ -215,7 +224,7 @@ impl WorkflowService {
         activation: Option<&str>,
         number: Option<u32>,
     ) -> Result<Value> {
-        let (node, resolved) = self.node_spec(owner, target, node_id).await?;
+        let (node, resolved, policy) = self.node_spec(owner, target, node_id).await?;
         let frozen = matches!(target, WorkflowTarget::Run { .. });
         let p = &node.parameters;
         let mut inputs = serde_json::Map::new();
@@ -411,7 +420,12 @@ impl WorkflowService {
             }
             _ => Value::Null,
         };
-        let view = json!({"node_id":node_id,"component":node.uses,"sources":source_view,"configuration_source":if frozen{"frozen_run"}else{"declared_revision"},"purpose":preview(&redact_text(prompt),1024),"settings":settings,"inputs":inputs,"control_only_predecessors":control_only,"outputs":node.outputs,"policy":node.policy.clone().unwrap_or_default(),"validation":node.validation.map(|s|json!({"script":s.script,"interpreter":s.interpreter,"args":s.args})),"execution":attempts,"selected_round":selected_round,"selected_attempt":actual,"access_scope":scope,"prompt_fields":["role_prompt","system_prompt","submitted_prompt"]});
+        let platforms = gewu_tools::workflow::components::catalog()
+            .into_iter()
+            .find(|component| component.id == node.uses)
+            .map(|component| component.platforms)
+            .unwrap_or_default();
+        let view = json!({"node_id":node_id,"component":node.uses,"platforms":platforms,"sources":source_view,"configuration_source":if frozen{"frozen_run"}else{"declared_revision"},"purpose":preview(&redact_text(prompt),1024),"settings":settings,"inputs":inputs,"control_only_predecessors":control_only,"outputs":node.outputs,"policy":policy,"validation":node.validation.map(|s|json!({"script":s.script,"interpreter":s.interpreter,"args":s.args})),"execution":attempts,"selected_round":selected_round,"selected_attempt":actual,"access_scope":scope,"prompt_fields":["role_prompt","system_prompt","submitted_prompt"]});
         ensure!(
             serde_json::to_vec(&view)?.len() <= 128 * 1024,
             "Node inspection too large; use prompt/output readers"
@@ -456,7 +470,7 @@ impl WorkflowService {
         cursor: u64,
         limit: u32,
     ) -> Result<Value> {
-        let (spec, resolved) = self.node_spec(owner, target, node).await?;
+        let (spec, resolved, _) = self.node_spec(owner, target, node).await?;
         match target {
             WorkflowTarget::Run { run_id } if activation.is_some() || number.is_some() => {
                 self.selected_attempt(run_id, node, activation, number)

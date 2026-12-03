@@ -88,7 +88,27 @@ impl LlmProvider for LocalProvider {
                     reason: Some("tool_calls".into()),
                 },
             ]
-        } else if messages.contains("REVIEW_CANDIDATE") {
+        } else if messages.contains("Read the accepted candidate report")
+            && !messages.contains("\"role\":\"tool\"")
+        {
+            vec![
+                ProviderEvent::ToolCallStart {
+                    id: "candidate".into(),
+                    name: "read_file".into(),
+                },
+                ProviderEvent::ToolCallDelta {
+                    id: "candidate".into(),
+                    delta: json!({"file_path":"inputs/candidate/report.md"}).to_string(),
+                },
+                ProviderEvent::Finish {
+                    reason: Some("tool_calls".into()),
+                },
+            ]
+        } else if messages.contains("Read the accepted candidate report") {
+            assert!(
+                messages.contains("# Report"),
+                "Reviewer must actually read its staged file"
+            );
             let verdict = self
                 .verdicts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -101,11 +121,21 @@ impl LlmProvider for LocalProvider {
             };
             vec![
                 ProviderEvent::ContentDelta {
-                    delta: json!({"review":review}).to_string(),
+                    delta: review.to_string(),
                 },
                 ProviderEvent::Finish { reason: None },
             ]
-        } else if messages.contains("CREATE_REPORT") && !messages.contains("\"role\":\"tool\"") {
+        } else if (messages.contains("CREATE_REPORT")
+            || messages.contains("Synthesize both analyses into report.md"))
+            && !messages.contains("\"role\":\"tool\"")
+        {
+            let content = if messages.contains("CREATE_REPORT") {
+                "accepted evidence"
+            } else if self.verdicts.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                "# Report\nEvidence: supplied analyst inputs\nLimitations: fixture reasoning only\n"
+            } else {
+                "# Report\nDraft awaiting provenance\n"
+            };
             vec![
                 ProviderEvent::ToolCallStart {
                     id: "write".into(),
@@ -113,8 +143,7 @@ impl LlmProvider for LocalProvider {
                 },
                 ProviderEvent::ToolCallDelta {
                     id: "write".into(),
-                    delta: json!({"file_path":"report.md","content":"accepted evidence"})
-                        .to_string(),
+                    delta: json!({"file_path":"report.md","content":content}).to_string(),
                 },
                 ProviderEvent::Finish {
                     reason: Some("tool_calls".into()),
@@ -223,7 +252,7 @@ nodes:
     outputs:
       report: {type: file, path: report.md, min_bytes: 1}
   - id: score
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: score.py}
     inputs:
       report: {from: write.report}
@@ -239,7 +268,7 @@ nodes:
 "#;
 
 #[tokio::test]
-async fn frozen_yaml_runs_real_agent_tools_then_passes_accepted_file_to_evaluator() {
+async fn frozen_yaml_runs_real_agent_tools_then_passes_accepted_file_to_script() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("score.py"), "import sys,json\nx=json.load(sys.stdin)\nassert open(x['inputs']['report']['path']).read()=='accepted evidence'\nprint(json.dumps({'passed':False,'score':0}))").unwrap();
     let (service, requests) = fixture(root.path()).await;
@@ -306,48 +335,53 @@ nodes:
 #[tokio::test]
 async fn reviewer_contract_is_authoritative_and_its_delivery_retries() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("draft.py"),
-        "import json,sys\nfrom pathlib import Path\njson.load(sys.stdin)\nPath('draft.md').write_text('draft')\nprint('{}')\n",
-    )
-    .unwrap();
+    for (name, source) in [
+        (
+            "start_team.py",
+            include_str!("../../examples/workflows/start_team.py"),
+        ),
+        (
+            "score_report.py",
+            include_str!("../../examples/workflows/score_report.py"),
+        ),
+    ] {
+        std::fs::write(root.path().join(name), source).unwrap();
+    }
     let (service, requests) = fixture(root.path()).await;
-    let source = r#"schema_version: 2
-name: verdict-contract
-entry: draft
-timeout_ms: 60000
-max_steps: 64
-nodes:
-  - id: draft
-    uses: "@evaluation"
-    with: {interpreter: python3, script: draft.py}
-    outputs: {candidate: {type: file, path: draft.md}}
-  - id: judge
-    uses: "@basic_agent"
-    with: {model: local/fixture, tools: [], prompt: REVIEW_CANDIDATE}
-    inputs: {candidate: {from: draft.candidate}}
-    outputs: {decision: {type: json, pointer: /review}}
-edges: [[draft, judge]]
-loops:
-  - id: q
-    body: [draft, judge]
-    max_rounds: 2
-    candidate: {from: draft.candidate}
-    review: {from: judge.decision}
-"#;
+    let source = include_str!("../../examples/workflows/team.yaml");
     service
         .submit("owner", root.path(), "verdict-contract", source)
         .await
         .unwrap();
     let view = service.wait("owner", "verdict-contract").await.unwrap();
     assert_eq!(view.status, "succeeded", "{view:?}");
-    assert_eq!(view.progress["loops"]["q"]["status"], "accepted");
+    assert_eq!(view.progress["loops"]["peer-review"]["status"], "accepted");
+    assert_eq!(view.progress["total"], 6);
+    assert_eq!(
+        view.outputs["score"]["result"],
+        json!({"passed":true,"score":1})
+    );
+    for node in ["start", "analyst_a", "analyst_b", "score"] {
+        assert_eq!(
+            view.nodes
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["id"] == node)
+                .unwrap()["activation_count"],
+            1
+        );
+    }
 
     let judge = requests
         .lock()
         .unwrap()
         .iter()
-        .filter(|request| request["messages"].to_string().contains("REVIEW_CANDIDATE"))
+        .filter(|request| {
+            let text = request["messages"].to_string();
+            text.contains("Read the accepted candidate report")
+                && text.contains("\"role\":\"tool\"")
+        })
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     assert_eq!(judge.len(), 3, "{judge:#?}");
@@ -364,6 +398,22 @@ loops:
         "an undeclared reviewer policy must still retry with feedback"
     );
     assert!(judge[2].contains("AUTHORITATIVE WORKFLOW LOOP VERDICT CONTRACT"));
+    assert!(judge[2].contains("Evidence: supplied analyst inputs"));
+    let reporter = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["messages"]
+                .to_string()
+                .contains("Synthesize both analyses into report.md")
+        })
+        .unwrap()
+        .to_string();
+    assert!(
+        reporter.contains("\\\"first\\\":") && reporter.contains("\\\"second\\\":"),
+        "Both bound inputs must reach the joined reporter: {reporter}"
+    );
 }
 
 #[tokio::test]
@@ -392,13 +442,13 @@ name: siblings
 entry: start
 nodes:
  - id: start
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: start.py}
  - id: a
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: a.py}
  - id: b
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: b.py}
 edges: [[start, a], [start, b]]
 "#;
@@ -470,7 +520,7 @@ nodes:
    with: {tools: [], prompt: JSON_FILE_VALUE}
    outputs: {value: {type: json}}
  - id: consumer
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: check.py}
    inputs: {data: {from: data.value}}
 "#;
@@ -524,7 +574,7 @@ nodes:
 }
 
 #[tokio::test]
-async fn node_timeout_drains_the_evaluator_instead_of_accepting_partial_work() {
+async fn node_timeout_drains_the_script_instead_of_accepting_partial_work() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("wait.py"),
@@ -532,7 +582,7 @@ async fn node_timeout_drains_the_evaluator_instead_of_accepting_partial_work() {
     )
     .unwrap();
     let (service, _) = fixture(root.path()).await;
-    let source = "schema_version: 1\nname: timeout\nnodes:\n - id: slow\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: wait.py}\n   policy: {attempt_timeout_ms: 200}\n";
+    let source = "schema_version: 1\nname: timeout\nnodes:\n - id: slow\n   uses: \"@script\"\n   with: {interpreter: python3, script: wait.py}\n   policy: {attempt_timeout_ms: 200}\n";
     service
         .submit("owner", root.path(), "timeout", source)
         .await
@@ -609,7 +659,7 @@ async fn selected_model_and_frozen_skill_companions_reach_actual_requests() {
 }
 
 #[tokio::test]
-async fn evaluator_json_strings_are_data_not_agent_text_to_parse_again() {
+async fn script_json_strings_are_data_not_agent_text_to_parse_again() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("string.py"),
@@ -617,7 +667,7 @@ async fn evaluator_json_strings_are_data_not_agent_text_to_parse_again() {
     )
     .unwrap();
     let (service, _) = fixture(root.path()).await;
-    let source = "schema_version: 1\nname: scalar\nnodes:\n - id: scalar\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: string.py}\n   outputs: {result: {type: json}}\n";
+    let source = "schema_version: 1\nname: scalar\nnodes:\n - id: scalar\n   uses: \"@script\"\n   with: {interpreter: python3, script: string.py}\n   outputs: {result: {type: json}}\n";
     service
         .submit("owner", root.path(), "scalar", source)
         .await
@@ -701,7 +751,7 @@ async fn output_schema_keeps_its_own_reference_root_and_draft() {
         "unevaluatedProperties":false
     });
     let source = format!(
-        "schema_version: 1\nname: schema\nnodes:\n - id: a\n   uses: \"@evaluation\"\n   with: {{interpreter: python3, script: extra.py}}\n   outputs: {{result: {{type: json, schema: {}}}}}\n",
+        "schema_version: 1\nname: schema\nnodes:\n - id: a\n   uses: \"@script\"\n   with: {{interpreter: python3, script: extra.py}}\n   outputs: {{result: {{type: json, schema: {}}}}}\n",
         schema
     );
     let package = service.check(&source, root.path()).unwrap();

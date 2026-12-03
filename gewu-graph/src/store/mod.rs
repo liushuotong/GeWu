@@ -1,6 +1,5 @@
 //! Atomic execution commands shared by memory and optional durable stores.
 
-pub mod exports;
 pub mod memory;
 mod resources;
 #[cfg(feature = "sqlite")]
@@ -59,8 +58,6 @@ pub struct ActivationRecord {
     pub resources: BTreeMap<String, usize>,
     #[serde(default)]
     pub child: Option<ChildInvocation>,
-    #[serde(default)]
-    pub exports: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,11 +263,6 @@ pub enum StoreCommand {
     RequestCancel {
         now_ms: i64,
     },
-    BindExport {
-        activation_id: String,
-        subscription_id: String,
-        now_ms: i64,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -309,19 +301,6 @@ pub trait GraphStore: Send + Sync {
         self.apply(id, StoreCommand::RequestCancel { now_ms })
             .await?;
         Ok(())
-    }
-    async fn subscribe_export(
-        &self,
-        _request: exports::ExportRequest,
-    ) -> Result<exports::ExportSubscription, GraphError> {
-        Err(invalid("This graph store does not support exports"))
-    }
-    async fn exports_for(
-        &self,
-        _instance: &str,
-        _activation: &str,
-    ) -> Result<Vec<exports::ExportSubscription>, GraphError> {
-        Ok(Vec::new())
     }
     async fn apply(&self, id: &str, command: StoreCommand) -> Result<StoreReply, GraphError>;
 }
@@ -683,10 +662,7 @@ impl InstanceRecord {
                     .activations
                     .get_mut(&activation_id)
                     .ok_or_else(|| invalid("Activation not found"))?;
-                if !matches!(
-                    activation.status.as_str(),
-                    "ready" | "retry_wait" | "waiting_export"
-                ) {
+                if !matches!(activation.status.as_str(), "ready" | "retry_wait") {
                     return Ok((false, None, None));
                 }
                 activation.status = "failed".into();
@@ -898,38 +874,6 @@ impl InstanceRecord {
                     at_ms: now_ms,
                     data: Value::Null,
                 });
-            }
-            StoreCommand::BindExport {
-                activation_id,
-                subscription_id,
-                now_ms,
-            } => {
-                let activation = self
-                    .activations
-                    .get_mut(&activation_id)
-                    .ok_or_else(|| invalid("Export consumer not found"))?;
-                if activation.exports.contains(&subscription_id) {
-                    return Ok((false, None, None));
-                }
-                if !matches!(activation.status.as_str(), "ready" | "waiting_export")
-                    || !activation.attempts.is_empty()
-                {
-                    return Err(invalid("Consumer execution has already started"));
-                }
-                activation.exports.push(subscription_id.clone());
-                activation.status = "waiting_export".into();
-                let key = AttemptKey {
-                    instance_id: self.id.clone(),
-                    activation_id,
-                    number: 0,
-                    token: String::new(),
-                };
-                self.event(
-                    &key,
-                    "export_subscribed",
-                    now_ms,
-                    json!({"subscription_id":subscription_id}),
-                );
             }
         }
         self.revision += 1;

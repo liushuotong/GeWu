@@ -1,8 +1,11 @@
 schema_version: 1
-name: Parallel analysis team
+name: Parallel analysis and review team
+entry: start
+timeout_ms: 600000
+max_steps: 64
 nodes:
   - id: start
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: start_team.py}
     outputs: {task: {type: json}}
   - id: analyst_a
@@ -19,20 +22,42 @@ nodes:
       tools: []
     inputs: {task: {from: start.task}}
     outputs: {text: {type: text}}
-  - id: summarize
+  - id: report
     uses: "@basic_agent"
     with:
-      prompt: Synthesize both analyses, retaining disagreements and uncertainties.
-      tools: []
+      prompt: >-
+        Synthesize both analyses into report.md using write_file. Start with
+        '# Report', retain disagreements and limitations, and include an
+        'Evidence:' line identifying the supplied inputs, not invented experiments.
+        On later inputs._loop rounds, use read_file to read previous_candidate.path
+        and address previous_review.feedback and its blocking issues. Produce a
+        complete replacement report; do not claim independent empirical verification.
+      tools: [read_file, write_file]
     inputs: {first: {from: analyst_a.text}, second: {from: analyst_b.text}}
-    outputs: {text: {type: text}}
+    outputs: {candidate: {type: file, path: report.md, min_bytes: 1, max_bytes: 65536}}
+    policy: {max_attempts: 2, attempt_timeout_ms: 120000}
   - id: review
     uses: "@basic_agent"
     with:
-      prompt: Review the supplied synthesis. Return a substantive review with sections 'Assessment:' and 'Limitations:'. Do not claim independent empirical verification.
-      tools: []
-    inputs: {summary: {from: summarize.text}}
-    outputs: {text: {type: text}}
-    validation: {interpreter: python3, script: validate_team.py}
-    policy: {max_attempts: 2, attempt_timeout_ms: 120000}
-edges: [[start, analyst_a], [start, analyst_b], [analyst_a, summarize], [analyst_b, summarize], [summarize, review]]
+      prompt: >-
+        Read the accepted candidate report using read_file. Check that both analyses,
+        their disagreements, evidence provenance and limitations are represented.
+        Return only the host's JSON verdict: decision accept or revise, feedback,
+        and issues with id, blocking and message. Request revisions for blocking
+        omissions; accept a complete report without forcing an extra round.
+        Do not claim independent empirical verification.
+      tools: [read_file]
+    inputs: {candidate: {from: report.candidate}}
+    outputs: {decision: {type: json}}
+  - id: score
+    uses: "@script"
+    with: {interpreter: python3, script: score_report.py}
+    inputs: {report: {from: report.candidate}}
+    outputs: {result: {type: json}}
+edges: [[start, analyst_a], [start, analyst_b], [analyst_a, report], [analyst_b, report], [report, review], [review, score]]
+loops:
+  - id: peer-review
+    body: [report, review]
+    max_rounds: 3
+    candidate: {from: report.candidate}
+    review: {from: review.decision}

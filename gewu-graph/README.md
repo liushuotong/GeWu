@@ -42,7 +42,7 @@ or event payloads. The graph does not invent token counts or prices.
 ## Versioned plans
 
 `graph::plan::GraphPlan` describes node/edge/join/routing definitions, output
-contracts, policies and exported-port metadata. `BindingRegistry` supplies actual
+contracts and policies. `BindingRegistry` supplies actual
 handlers, routers, validators, cleanup and state schemas by name/version.
 `validate_and_bind` rejects missing bindings, invalid references and unsupported
 schema drafts. Initial and merged state are checked against the bound state schema.
@@ -124,7 +124,7 @@ the same database: score is not recalled, trace retries within its frozen budget
 and source waits for both accepted outputs. Interrupted usage remains explicitly
 unknown. These are deterministic engineering fixtures, not scientific validation.
 
-## Children, exports and invocation exclusion
+## Children and invocation exclusion
 
 Subgraph creation and parent suspension commit atomically. The child identity is
 derived from the parent instance/activation/slot; replay must match its binding and
@@ -140,30 +140,10 @@ child termination and confirmed parent cleanup. Leaf nodes use `resources` for
 attempt-scoped grants; leaf reservation declarations are rejected. Persisted
 `cancel_scope` covers descendants and survives restart.
 
-`GraphStore::subscribe_export` freezes a consumer-instance/activation/slot binding
-to an exact source instance and declared port. Register all dependencies **before**
-starting the consumer driver. Port definitions bind actual output validators.
-Consumers wait without an attempt or worker permit and receive immutable dependency
-receipts through `NodeContext::exports`:
-
-- `accepted` requires validated output; failure blocks the consumer.
-- `settled` supplies an explicit accepted/failed/cancelled/blocked envelope.
-- Accepted exports wake consumers before unrelated child work completes; later
-  engineering failure does not erase them.
-- Repeated source-node activations require an explicit activation identity rather
-  than a latest-result lookup. Projection digests and original artifact receipts
-  are checked before a consumer callback runs.
-
-SQLite acceptance and dependent wakeups share one transaction. The normal
-`StoreCommand` API rejects raw child/subscription mutations that would bypass
-their atomic creation helpers. Legacy transient stores prune consumed terminal
-child checkpoints but never remove a source still referenced by an export.
-
-`PlanNode.dependencies` is the declarative sibling-child form: each dependency
-names a unique slot, source subgraph, exported port and `accepted`/`settled` mode.
-Binding happens before the consumer takes an attempt or worker permit. These
-static invocation dependencies require an acyclic topology; repeated/loop source
-activations use the explicit activation-specific subscription API instead.
+The normal `StoreCommand` API rejects raw child suspension that would bypass
+atomic child creation. Legacy transient stores prune consumed terminal child
+checkpoints. Ordinary waiting joins remain local to their graph; cross-instance
+exports and settled-child failure isolation are not part of this release.
 
 ## Artifacts and current boundary
 

@@ -81,7 +81,50 @@ pub struct WorkflowNode {
     pub validation: Option<super::components::ScriptParameters>,
     /// Omitted means the host default; a declared value is used verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy: Option<NodePolicy>,
+    pub policy: Option<AuthorPolicy>,
+}
+
+/// Delivery budgets only; runtime resource keys are assigned by the host.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthorPolicy {
+    pub max_attempts: u32,
+    pub backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub attempt_timeout_ms: Option<u64>,
+    pub total_timeout_ms: Option<u64>,
+    pub queue_timeout_ms: Option<u64>,
+    pub cleanup_timeout_ms: u64,
+}
+
+impl Default for AuthorPolicy {
+    fn default() -> Self {
+        let policy = NodePolicy::default();
+        Self {
+            max_attempts: policy.max_attempts,
+            backoff_ms: policy.backoff_ms,
+            max_backoff_ms: policy.max_backoff_ms,
+            attempt_timeout_ms: policy.attempt_timeout_ms,
+            total_timeout_ms: policy.total_timeout_ms,
+            queue_timeout_ms: policy.queue_timeout_ms,
+            cleanup_timeout_ms: policy.cleanup_timeout_ms,
+        }
+    }
+}
+
+impl From<AuthorPolicy> for NodePolicy {
+    fn from(policy: AuthorPolicy) -> Self {
+        Self {
+            max_attempts: policy.max_attempts,
+            backoff_ms: policy.backoff_ms,
+            max_backoff_ms: policy.max_backoff_ms,
+            attempt_timeout_ms: policy.attempt_timeout_ms,
+            total_timeout_ms: policy.total_timeout_ms,
+            queue_timeout_ms: policy.queue_timeout_ms,
+            cleanup_timeout_ms: policy.cleanup_timeout_ms,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

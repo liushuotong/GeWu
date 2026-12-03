@@ -260,12 +260,10 @@ pub struct NodeHandler<S: State> {
     name: String,
     pub(crate) handler: SharedNodeHandler<S>,
     pub(crate) subgraph: Option<Box<CompiledGraph<S>>>,
-    pub(crate) settle_failure: bool,
     pub(crate) validators: Vec<Arc<dyn OutputValidator>>,
     pub(crate) policy: NodePolicy,
     pub(crate) cleanup: Option<CleanupHandler>,
     pub(crate) config: serde_json::Value,
-    pub(crate) dependencies: Vec<super::plan::PlanDependency>,
 }
 
 impl<S: State + std::fmt::Debug> std::fmt::Debug for NodeHandler<S> {
@@ -302,12 +300,10 @@ impl<S: State + 'static> NodeHandler<S> {
             name: name.to_string(),
             handler: wrapper,
             subgraph: None,
-            settle_failure: false,
             validators: Vec::new(),
             policy: NodePolicy::default(),
             cleanup: None,
             config: serde_json::Value::Null,
-            dependencies: Vec::new(),
         }
     }
 
@@ -325,12 +321,10 @@ impl<S: State + 'static> NodeHandler<S> {
             name: subgraph.entry_point.clone().unwrap_or_default(),
             handler: wrapper,
             subgraph: Some(Box::new(subgraph)),
-            settle_failure: false,
             validators: Vec::new(),
             policy: NodePolicy::default(),
             cleanup: None,
             config: serde_json::Value::Null,
-            dependencies: Vec::new(),
         }
     }
 

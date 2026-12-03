@@ -26,7 +26,7 @@ name: Observable team
 entry: brief
 nodes:
  - id: brief
-   uses: '@evaluation'
+   uses: '@script'
    with: {interpreter: python3, script: start.py}
    outputs: {topic: {type: json, pointer: /topic}}
  - id: analyst_web
@@ -119,7 +119,7 @@ test('activity pages stay bounded, retain history and fence rapid node filters',
     await writeFile(join(fixture.root,'a.py'),"print('{}')\n");
     const workers=['worker_a','worker_b','worker_c','worker_d'];
     const nodes=workers.map(id=>` - id: ${id}\n   uses: '@basic_agent'\n   with: {model: local/fixture, tools: [], prompt: '${id} public activity.'}\n   outputs: {text: {type: text}}\n`).join('');
-    await writeFile(join(fixture.root,'many.yaml'),`schema_version: 1\nname: Many events\nentry: start\nnodes:\n - id: start\n   uses: '@evaluation'\n   with: {interpreter: python3, script: a.py}\n${nodes}edges: [${workers.map(w=>`[start,${w}]`).join(',')}]\n`);
+    await writeFile(join(fixture.root,'many.yaml'),`schema_version: 1\nname: Many events\nentry: start\nnodes:\n - id: start\n   uses: '@script'\n   with: {interpreter: python3, script: a.py}\n${nodes}edges: [${workers.map(w=>`[start,${w}]`).join(',')}]\n`);
     await page.goto(fixture.url);
     await page.getByRole('textbox',{name:'Message',exact:true}).fill('call workflow {"action":"apply","workflow_id":"many","source_path":"many.yaml","expected_revision":0}');
     await page.getByRole('button',{name:/^Send/}).click();

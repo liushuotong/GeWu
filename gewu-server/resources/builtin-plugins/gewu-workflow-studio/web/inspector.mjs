@@ -20,12 +20,12 @@ export function createInspector({workflow,getTarget,getSelected,onTab}){
     if(tab==='Overview'){
       root.append(node('p',detail.configuration_source==='frozen_run'?'Frozen run · actual execution settings':'Declared revision · resources not frozen','eyebrow'));
       if(detail.purpose){const task=block('Task',detail.purpose);task.classList.add('task-summary');const full=node('button','Full instructions','quiet');full.onclick=()=>{tab='Prompt';draw();onTab(tab);readPrompt('role_prompt');};task.append(full);root.append(task);}
-      const facts=node('dl');facts.append(fact('Component',detail.component));
+      const facts=node('dl');facts.append(fact('Component',detail.component),fact('Platforms',(detail.platforms??[]).join(', ')));
       if(detail.component.startsWith('@basic_agent'))facts.append(fact('Model',s.model??'Host default at check'),fact('Base',s.base??'build'),fact('Effort',s.effort??'Model default'));
       else facts.append(fact('Script',s.script),fact('Interpreter',s.interpreter),fact('Arguments',Array.isArray(s.args)?s.args.join(' '):s.args??'None'));
       root.append(facts,block('Tools',chips(s.tools,s.tools===null?'Profile defaults · resolved at check':'None configured')),block('Skills',chips(s.skills,'None configured')));
       const policy=node('dl');policy.append(fact('Maximum attempts',detail.policy.max_attempts),fact('Attempt timeout',duration(detail.policy.attempt_timeout_ms)),fact('Total timeout',duration(detail.policy.total_timeout_ms)));
-      root.append(block('Delivery policy',policy),node('p','Attempts retry delivery failures. Version 2 review loops repeat semantic rounds; attempts and rounds are separate.','muted'));
+      root.append(block('Delivery policy',policy),node('p','Attempts retry delivery failures. Review loops repeat semantic rounds; attempts and rounds are separate.','muted'));
       if(detail.execution?.activations?.length>1){
         const rounds=node('div','','toolbar compact');
         for(const activation of detail.execution.activations){

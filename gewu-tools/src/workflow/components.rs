@@ -23,18 +23,9 @@ pub struct AgentParameters {
     /// Frozen source bundles staged read-only under `inputs/sources`.
     #[serde(default)]
     pub sources: Vec<String>,
-    #[serde(default)]
-    pub environment: LocalEnvironment,
 }
 fn default_base() -> String {
     "build".into()
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum LocalEnvironment {
-    #[default]
-    Local,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -53,20 +44,23 @@ pub struct ScriptParameters {
 pub struct ComponentDescription {
     pub id: &'static str,
     pub description: &'static str,
+    pub platforms: &'static [&'static str],
     pub parameters: Value,
 }
 
 pub fn catalog() -> Vec<ComponentDescription> {
     vec![
         ComponentDescription {
-            id: "@basic_agent@1",
+            id: "@basic_agent",
             description: "A local agent with explicit model, tools and frozen skills; declared outputs must pass delivery validation.",
+            platforms: &["linux", "macos"],
             parameters: serde_json::to_value(schemars::schema_for!(AgentParameters))
                 .expect("schema"),
         },
         ComponentDescription {
-            id: "@evaluation@1",
-            description: "Run a frozen local script with JSON stdin/stdout. Negative scores are valid results, not execution failures.",
+            id: "@script",
+            description: "Run a frozen trusted host script with JSON stdin/stdout (Linux only, not sandboxed). Negative scores are valid results, not execution failures.",
+            platforms: &["linux"],
             parameters: serde_json::to_value(schemars::schema_for!(ScriptParameters))
                 .expect("schema"),
         },

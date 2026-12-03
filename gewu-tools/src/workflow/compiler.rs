@@ -23,18 +23,11 @@ pub fn binding(id: &str) -> BindingRef {
 }
 
 pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> {
-    if !matches!(definition.schema_version, 1 | 2) {
+    if definition.schema_version != 1 {
         return Err(diagnostic(
             "UNSUPPORTED_VERSION",
             "schema_version",
-            "Expected 1 or 2",
-        ));
-    }
-    if definition.schema_version == 1 && !definition.loops.is_empty() {
-        return Err(diagnostic(
-            "INVALID_LOOP",
-            "loops",
-            "Bounded loops require schema_version 2",
+            "Expected schema_version 1",
         ));
     }
     if definition.name.trim().is_empty()
@@ -81,6 +74,15 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
                 &node.id,
             ));
         }
+        for slot in ["_loop", "sources"] {
+            if node.inputs.contains_key(slot) {
+                return Err(diagnostic(
+                    "INVALID_INPUT",
+                    format!("nodes[{index}].inputs.{slot}"),
+                    "This input slot is host-owned; choose another binding name",
+                ));
+            }
+        }
     }
     let entry = definition
         .entry
@@ -112,14 +114,7 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
             incoming.get_mut(to).unwrap().insert(from.clone());
         }
     }
-    let lowered_loops = validate_loops(definition, &names, &edges, &incoming, &entry)?;
-    if definition.schema_version == 1 && !definition.sources.is_empty() {
-        return Err(diagnostic(
-            "INVALID_SOURCE",
-            "sources",
-            "Selected source bundles require schema_version 2",
-        ));
-    }
+    let lowered_loops = validate_loops(definition, &names, &edges, &entry)?;
     validate_source_specs(definition)?;
     let mut ancestors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     while ancestors.len() < names.len() {
@@ -150,7 +145,7 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
             return Err(diagnostic(
                 "UNBOUNDED_CYCLE",
                 "edges",
-                "Version 1 requires acyclic connections; use node retry policy for delivery retries",
+                "Edges must be acyclic; declare bounded review loops instead of back edges",
             ));
         }
     }
@@ -158,7 +153,7 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
     for (index, node) in definition.nodes.iter().enumerate() {
         let path = format!("nodes[{index}]");
         let (component, handler, parameters) = match node.uses.as_str() {
-            "@basic_agent" | "@basic_agent@1" => {
+            "@basic_agent" => {
                 let params: AgentParameters = serde_json::from_value(node.parameters.clone())
                     .map_err(|e| diagnostic("INVALID_PARAMETERS", format!("{path}.with"), e))?;
                 if params.prompt.trim().is_empty() || params.prompt.len() > 64 * 1024 {
@@ -174,13 +169,13 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
                     serde_json::to_value(params).unwrap(),
                 )
             }
-            "@evaluation" | "@evaluation@1" => {
+            "@script" => {
                 let params: ScriptParameters = serde_json::from_value(node.parameters.clone())
                     .map_err(|e| diagnostic("INVALID_PARAMETERS", format!("{path}.with"), e))?;
                 validate_script(&params, &format!("{path}.with"))?;
                 (
-                    "@evaluation@1",
-                    "workflow-evaluation",
+                    "@script@1",
+                    "workflow-script",
                     serde_json::to_value(params).unwrap(),
                 )
             }
@@ -201,7 +196,7 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
         // A reviewer that never declared a budget still gets bounded delivery
         // retries: validation failures are retryable, so defaulting to one
         // attempt would silently make the policy unreachable.
-        let mut policy = node.policy.clone().unwrap_or_default();
+        let mut policy: NodePolicy = node.policy.clone().unwrap_or_default().into();
         if node.policy.is_none() && review_tail {
             policy.max_attempts = 3;
         }
@@ -217,22 +212,20 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
             .iter()
             .flatten()
             .any(|n| *n == 0 || *n > 7_200_000)
-            || !policy.resources.is_empty()
-            || !policy.reservations.is_empty()
         {
             return Err(diagnostic(
                 "INVALID_POLICY",
                 format!("{path}.policy"),
-                "Invalid attempt/timeout policy; host resource keys are not authoring parameters",
+                "Invalid attempt/timeout policy",
             ));
         }
         let source_bundles = match node.uses.as_str() {
-            "@basic_agent" | "@basic_agent@1" => {
+            "@basic_agent" => {
                 serde_json::from_value::<AgentParameters>(node.parameters.clone())
                     .map_err(|e| diagnostic("INVALID_PARAMETERS", format!("{path}.with"), e))?
                     .sources
             }
-            "@evaluation" | "@evaluation@1" => {
+            "@script" => {
                 serde_json::from_value::<ScriptParameters>(node.parameters.clone())
                     .map_err(|e| diagnostic("INVALID_PARAMETERS", format!("{path}.with"), e))?
                     .sources
@@ -309,13 +302,11 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
             id: node.id.clone(),
             handler: Some(binding(handler)),
             subgraph: None,
-            settle_failure: false,
             config: json!({"node":node,"component":component,"parameters":parameters,"input_files":input_files,"source_bundles":source_bundles}),
             output: None,
             validators: vec![binding("workflow-delivery")],
             cleanup: Some(binding("workflow-owned")),
             policy: policy.clone(),
-            dependencies: vec![],
         };
         for loop_spec in &lowered_loops {
             if loop_spec.body[0] == node.id {
@@ -395,17 +386,11 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
             ]),
         })
         .collect();
-    let max_activations = if definition.schema_version == 1 {
-        128
-    } else {
-        definition.nodes.len()
-            + lowered_loops
-                .iter()
-                .map(|loop_spec| {
-                    (loop_spec.body.len() + 2) * (loop_spec.max_rounds as usize - 1) + 3
-                })
-                .sum::<usize>()
-    };
+    let max_activations = definition.nodes.len()
+        + lowered_loops
+            .iter()
+            .map(|loop_spec| (loop_spec.body.len() + 2) * (loop_spec.max_rounds as usize - 1) + 3)
+            .sum::<usize>();
     let plan_entry = lowered_loops
         .iter()
         .find(|loop_spec| loop_spec.body[0] == entry)
@@ -417,14 +402,13 @@ pub fn compile(definition: &WorkflowDefinition) -> Result<GraphPlan, PlanError> 
         revision: 1,
         state_schema: BindingRef {
             id: "workflow-state".into(),
-            version: definition.schema_version,
+            version: 1,
         },
         entry: plan_entry,
         nodes,
         edges,
         joins,
         routes,
-        exports: BTreeMap::new(),
         max_steps: definition.max_steps,
         run_policy: RunPolicy {
             timeout_ms: Some(definition.timeout_ms),
@@ -452,7 +436,6 @@ fn validate_loops(
     definition: &WorkflowDefinition,
     names: &BTreeSet<String>,
     edges: &[(String, String)],
-    incoming: &BTreeMap<String, BTreeSet<String>>,
     entry: &str,
 ) -> Result<Vec<LoweredLoop>, PlanError> {
     let mut ids = BTreeSet::new();
@@ -493,19 +476,6 @@ fn validate_loops(
                 "INVALID_LOOP",
                 format!("{path}.body"),
                 "The workflow entry can only be the first node in a loop body",
-            ));
-        }
-        if incoming[first].contains(first)
-            || definition
-                .nodes
-                .iter()
-                .find(|node| node.id == *first)
-                .is_some_and(|node| node.inputs.contains_key("_loop"))
-        {
-            return Err(diagnostic(
-                "INVALID_LOOP",
-                format!("{path}.body"),
-                "The loop entry's reserved _loop input is host-owned",
             ));
         }
         for pair in spec.body.windows(2) {
@@ -549,12 +519,24 @@ fn validate_loops(
             .nodes
             .iter()
             .find(|node| node.id == candidate_node)
-            .unwrap();
+            .ok_or_else(|| {
+                diagnostic(
+                    "INVALID_LOOP",
+                    format!("{path}.candidate.from"),
+                    "Candidate node not found",
+                )
+            })?;
         let review_def = definition
             .nodes
             .iter()
             .find(|node| node.id == review_node)
-            .unwrap();
+            .ok_or_else(|| {
+                diagnostic(
+                    "INVALID_LOOP",
+                    format!("{path}.review.from"),
+                    "Review node not found",
+                )
+            })?;
         if candidate_node != first || !candidate_def.outputs.contains_key(candidate_port) {
             return Err(diagnostic(
                 "INVALID_LOOP",
@@ -642,13 +624,11 @@ fn control_node(id: &str, kind: &str, parameters: serde_json::Value) -> PlanNode
         id: id.into(),
         handler: Some(binding("workflow-loop-control")),
         subgraph: None,
-        settle_failure: false,
         config: json!({"component":"@workflow_control@1","control":{"kind":kind,"parameters":parameters}}),
         output: None,
         validators: vec![],
         cleanup: None,
         policy: NodePolicy::default(),
-        dependencies: vec![],
     }
 }
 
@@ -686,14 +666,14 @@ fn validate_source_specs(definition: &WorkflowDefinition) -> Result<(), PlanErro
     let mut consumed = BTreeSet::new();
     for (index, node) in definition.nodes.iter().enumerate() {
         let sources = match node.uses.as_str() {
-            "@basic_agent" | "@basic_agent@1" => {
+            "@basic_agent" => {
                 serde_json::from_value::<AgentParameters>(node.parameters.clone())
                     .map_err(|e| {
                         diagnostic("INVALID_PARAMETERS", format!("nodes[{index}].with"), e)
                     })?
                     .sources
             }
-            "@evaluation" | "@evaluation@1" => {
+            "@script" => {
                 serde_json::from_value::<ScriptParameters>(node.parameters.clone())
                     .map_err(|e| {
                         diagnostic("INVALID_PARAMETERS", format!("nodes[{index}].with"), e)
@@ -720,24 +700,16 @@ fn validate_source_specs(definition: &WorkflowDefinition) -> Result<(), PlanErro
             ));
         }
         for (index, path) in spec.files.iter().enumerate() {
-            if !relative_path(path) || derived_source(path) {
+            if !relative_path(path) {
                 return Err(diagnostic(
                     "INVALID_SOURCE",
                     format!("sources.{name}.files[{index}]"),
-                    "Use explicit workspace files; derived plans/reports/truncation/workflow-run records cannot be selected",
+                    "Use normalized relative workspace file paths",
                 ));
             }
         }
     }
     Ok(())
-}
-
-fn derived_source(path: &str) -> bool {
-    let first = path.split('/').next().unwrap_or_default();
-    matches!(
-        first,
-        "plans" | "reports" | "truncation" | "workflow-runs" | "target"
-    ) || path.starts_with("gewu-core/truncation/")
 }
 
 fn validate_script(params: &ScriptParameters, path: &str) -> Result<(), PlanError> {

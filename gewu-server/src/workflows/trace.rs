@@ -5,7 +5,7 @@ use gewu_core::{
     types::AgentEvent,
 };
 use gewu_graph::runtime::NodeContext;
-use gewu_tools::workflow::evaluation::sha256;
+use gewu_tools::workflow::script::sha256;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::PathBuf};
 

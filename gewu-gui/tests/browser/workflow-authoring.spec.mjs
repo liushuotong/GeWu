@@ -58,7 +58,7 @@ test('CLI and agent tool use the same frozen package and structured output reade
       if(code!==0) throw Error(`${error}\n${output}`);
       return JSON.parse(output);
     };
-    const source='schema_version: 1\nname: common-entry\nnodes:\n - id: score\n   uses: "@evaluation"\n   with: {interpreter: python3, script: score.py}\n   outputs: {result: {type: json}}\n';
+    const source='schema_version: 1\nname: common-entry\nnodes:\n - id: score\n   uses: "@script"\n   with: {interpreter: python3, script: score.py}\n   outputs: {result: {type: json}}\n';
     await writeFile(join(fixture.root,'score.py'),"print('{\"passed\":false,\"score\":0}')");
     await writeFile(join(fixture.root,'workflow.yaml'),source);
     const checked=await cli('check',join(fixture.root,'workflow.yaml'));

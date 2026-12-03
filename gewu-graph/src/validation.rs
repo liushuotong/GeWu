@@ -56,10 +56,16 @@ pub struct ValidationReceipt {
 }
 
 impl ValidationReceipt {
-    pub fn verify(&self, candidate: &Value, root: &Path) -> Result<(), GraphError> {
+    /// Verify the accepted value without attesting any artifact bytes.
+    pub fn verify_value(&self, candidate: &Value) -> Result<(), GraphError> {
         if self.output_sha256 != digest_json(candidate)? {
             return Err(invalid("Accepted output digest mismatch"));
         }
+        Ok(())
+    }
+
+    pub fn verify(&self, candidate: &Value, root: &Path) -> Result<(), GraphError> {
+        self.verify_value(candidate)?;
         for artifact in &self.artifacts {
             let mut file =
                 open_confined(root, &artifact.path).map_err(|e| invalid(e.to_string()))?;
@@ -332,7 +338,8 @@ fn validate_path(path: &str) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn open_confined(root: &Path, path: &str) -> std::io::Result<File> {
+/// Open a normalized relative regular artifact without following symlinks.
+pub fn open_confined(root: &Path, path: &str) -> std::io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
     validate_path(path)?;
     let mut dir = File::from(rustix::fs::open(
@@ -355,7 +362,8 @@ fn open_confined(root: &Path, path: &str) -> std::io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_confined(_: &Path, _: &str) -> std::io::Result<File> {
+/// Confined artifact reads are unavailable without Unix descriptor-relative IO.
+pub fn open_confined(_: &Path, _: &str) -> std::io::Result<File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Confined artifact reads require Unix openat support",

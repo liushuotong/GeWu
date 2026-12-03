@@ -5,7 +5,6 @@ use super::*;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
-mod export_storage;
 
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_graph_runtime.sql"),
@@ -206,27 +205,9 @@ impl GraphStore for SqliteStore {
         Ok(())
     }
 
-    async fn subscribe_export(
-        &self,
-        request: exports::ExportRequest,
-    ) -> Result<exports::ExportSubscription, GraphError> {
-        export_storage::subscribe(self, request).await
-    }
-
-    async fn exports_for(
-        &self,
-        instance: &str,
-        activation: &str,
-    ) -> Result<Vec<exports::ExportSubscription>, GraphError> {
-        export_storage::for_consumer(&self.pool, instance, activation).await
-    }
-
     async fn apply(&self, id: &str, command: StoreCommand) -> Result<StoreReply, GraphError> {
-        if matches!(
-            &command,
-            StoreCommand::SuspendChild { .. } | StoreCommand::BindExport { .. }
-        ) {
-            return Err(invalid("Use the atomic child/export store API"));
+        if matches!(&command, StoreCommand::SuspendChild { .. }) {
+            return Err(invalid("Use the atomic child store API"));
         }
         let mut tx = self
             .pool
@@ -237,8 +218,7 @@ impl GraphStore for SqliteStore {
         let target = match &command {
             StoreCommand::Claim { activation_id, .. }
             | StoreCommand::StopWaiting { activation_id, .. }
-            | StoreCommand::ReattachChild { activation_id, .. }
-            | StoreCommand::BindExport { activation_id, .. } => Some(activation_id.as_str()),
+            | StoreCommand::ReattachChild { activation_id, .. } => Some(activation_id.as_str()),
             StoreCommand::Renew { key, .. }
             | StoreCommand::Settle { key, .. }
             | StoreCommand::Observe { key, .. }
@@ -317,7 +297,6 @@ impl GraphStore for SqliteStore {
         if changed {
             instance.events.retain(|event| event.seq > old_event_seq);
             save_record(&mut tx, &instance, revision, advancing).await?;
-            export_storage::refresh(&mut tx, id).await?;
             if let Some(resources) = &mut resources {
                 resources.after(&instance, claimed.as_ref());
                 persist_resources(&mut tx, resources).await?;

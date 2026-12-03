@@ -19,7 +19,7 @@ use gewu_tools::workflow::{
     compiler::node_contracts,
     components::AgentParameters,
     definition::{OutputSpec, WorkflowNode},
-    evaluation::{ResolvedScript, read_bounded, recover_scripts, run_script, sha256},
+    script::{ResolvedScript, read_bounded, recover_scripts, run_script, sha256},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,11 +69,10 @@ pub(crate) fn registry(
     store: Arc<dyn GraphStore>,
 ) -> anyhow::Result<BindingRegistry<WorkflowState>> {
     let mut registry = BindingRegistry::new(&package.build)?;
-    registry.register_state_schema("workflow-state",1,json!({"type":"object","required":["results"],"properties":{"results":{"type":"object"}},"additionalProperties":false}))?;
-    registry.register_state_schema("workflow-state",2,json!({"type":"object","required":["results"],"properties":{"results":{"type":"object"},"loops":{"type":"object","additionalProperties":{"type":"object"}}},"additionalProperties":false}))?;
+    registry.register_state_schema("workflow-state",1,json!({"type":"object","required":["results"],"properties":{"results":{"type":"object"},"loops":{"type":"object","additionalProperties":{"type":"object"}}},"additionalProperties":false}))?;
     let calls: ActiveCalls = Default::default();
     let sources = Arc::new(package.sources.clone());
-    for handler in ["workflow-agent", "workflow-evaluation"] {
+    for handler in ["workflow-agent", "workflow-script"] {
         let (host, store, calls, sources) =
             (host.clone(), store.clone(), calls.clone(), sources.clone());
         registry.register_handler(handler, 1, move |state, ctx| {
@@ -187,7 +186,7 @@ async fn execute(
             write_receipt(&root.join(".workflow-agent.json"), &drained)?;
             Value::String(output?)
         }
-        Some("@evaluation@1") => {
+        Some("@script@1") => {
             let script: ResolvedScript = serde_json::from_value(ctx.config["resolved"].clone())
                 .map_err(|e| error("INVALID_PACKAGE", e, false))?;
             run_script(&script, &json!({"schema_version":1,"inputs":inputs}), &ctx).await?
@@ -682,14 +681,14 @@ impl OutputValidator for DeliveryValidator {
                 )
                 .await?;
                 let verdict: Verdict = serde_json::from_value(result.clone())
-                    .map_err(|e| error("EVALUATOR_PROTOCOL", e, false))?;
+                    .map_err(|e| error("VALIDATION_PROTOCOL", e, false))?;
                 if verdict.valid == verdict.violations.is_empty() {
                     if !verdict.valid {
                         return Ok(Err(verdict.violations));
                     }
                 } else {
                     return Err(error(
-                        "EVALUATOR_PROTOCOL",
+                        "VALIDATION_PROTOCOL",
                         "valid and violations disagree",
                         false,
                     ));

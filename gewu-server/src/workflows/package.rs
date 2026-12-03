@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use gewu_graph::graph::plan::GraphPlan;
 use gewu_tools::workflow::definition::WorkflowDefinition;
-use gewu_tools::workflow::evaluation::sha256;
+use gewu_tools::workflow::script::sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;

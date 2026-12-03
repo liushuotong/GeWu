@@ -46,7 +46,7 @@ pub fn studio_root() -> std::io::Result<PathBuf> {
             include_str!("../../resources/builtin-plugins/gewu-workflow-studio/web/trace.mjs"),
         ),
     ];
-    let digest = gewu_tools::workflow::evaluation::sha256(
+    let digest = gewu_tools::workflow::script::sha256(
         files
             .iter()
             .map(|(_, content)| *content)

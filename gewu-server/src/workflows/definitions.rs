@@ -1,5 +1,5 @@
 use super::*;
-use gewu_tools::workflow::evaluation::{read_resource, sha256};
+use gewu_tools::workflow::script::{read_resource, sha256};
 
 impl WorkflowService {
     pub(super) async fn definition(

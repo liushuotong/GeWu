@@ -1,7 +1,7 @@
 use gewu_graph::runtime::NodeContext;
 use gewu_tools::workflow::{
     components::ScriptParameters,
-    evaluation::{ResolvedScript, read_range, run_script},
+    script::{ResolvedScript, run_script},
 };
 use serde_json::json;
 
@@ -56,7 +56,7 @@ async fn malformed_oversized_and_nonzero_script_output_are_execution_errors() {
         let error = run_script(&script, &json!({}), &context(root.path()))
             .await
             .unwrap_err();
-        assert_eq!(error.code, "EVALUATOR_EXECUTION");
+        assert_eq!(error.code, "SCRIPT_EXECUTION");
         assert!(!error.retryable);
     }
 }
@@ -97,19 +97,6 @@ async fn cancellation_drains_the_script_process_before_returning() {
     cancel.cancel();
     assert!(handle.await.unwrap().is_err());
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
-}
-
-#[test]
-fn range_reads_are_bounded_and_reject_non_files() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("blob");
-    std::fs::write(&path, (0u8..=255).collect::<Vec<_>>()).unwrap();
-    assert_eq!(
-        read_range(&path, 250, 100).unwrap(),
-        vec![250, 251, 252, 253, 254, 255]
-    );
-    assert!(read_range(&path, 300, 10).unwrap().is_empty());
-    assert!(read_range(root.path(), 0, 10).is_err());
 }
 
 #[cfg(unix)]

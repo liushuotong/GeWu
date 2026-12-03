@@ -55,7 +55,6 @@ pub struct NodeContext {
     pub attempt_token: String,
     pub recovering: bool,
     pub owned_resources: Vec<Value>,
-    pub exports: BTreeMap<String, crate::store::exports::ExportSubscription>,
     pub invocation: InvocationContext,
     pub progress: Option<ProgressSink>,
     pub work_dir: Option<PathBuf>,
@@ -76,7 +75,6 @@ impl Default for NodeContext {
             attempt_token: String::new(),
             recovering: false,
             owned_resources: Vec::new(),
-            exports: BTreeMap::new(),
             invocation: InvocationContext::default(),
             progress: None,
             work_dir: None,
@@ -627,7 +625,6 @@ impl<S: State + 'static> GraphRuntime<S> {
                             .collect()
                     },
                     child: None,
-                    exports: Vec::new(),
                 })
             })
             .collect()
@@ -891,79 +888,6 @@ impl<S: State + 'static> GraphRuntime<S> {
                     self.reconcile_cleanup(activation).await?;
                     continue;
                 }
-                if activation.attempts.is_empty()
-                    && activation.exports.len() < handler.dependencies.len()
-                    && !self
-                        .bind_dependencies(&instance, activation, &handler.dependencies)
-                        .await?
-                {
-                    let deadline = min_deadline(
-                        instance.deadline_ms,
-                        activation
-                            .policy
-                            .total_timeout_ms
-                            .map(|ms| add_ms(activation.created_ms, ms)),
-                    );
-                    if self.cancel.is_cancelled()
-                        || deadline.is_some_and(|end| self.clock.now() >= end)
-                    {
-                        self.store
-                            .apply(
-                                id,
-                                StoreCommand::StopWaiting {
-                                    activation_id: task.id.clone(),
-                                    error: NodeError::new(
-                                        if self.cancel.is_cancelled() {
-                                            "CANCELLED"
-                                        } else {
-                                            "TIMEOUT"
-                                        },
-                                        "Child export binding wait stopped",
-                                        false,
-                                    ),
-                                    now_ms: self.clock.now(),
-                                },
-                            )
-                            .await?;
-                    } else {
-                        tokio::select! {_=changes.changed()=>{},_=self.cancel.cancelled()=>{},_=self.sleep_until(deadline)=>{}}
-                    }
-                    continue;
-                }
-                if activation.status == "waiting_export" {
-                    let deadline = min_deadline(
-                        instance.deadline_ms,
-                        activation
-                            .policy
-                            .total_timeout_ms
-                            .map(|ms| add_ms(activation.created_ms, ms)),
-                    );
-                    if self.cancel.is_cancelled()
-                        || deadline.is_some_and(|end| self.clock.now() >= end)
-                    {
-                        self.store
-                            .apply(
-                                id,
-                                StoreCommand::StopWaiting {
-                                    activation_id: task.id.clone(),
-                                    error: NodeError::new(
-                                        if self.cancel.is_cancelled() {
-                                            "CANCELLED"
-                                        } else {
-                                            "TIMEOUT"
-                                        },
-                                        "Export wait stopped",
-                                        false,
-                                    ),
-                                    now_ms: self.clock.now(),
-                                },
-                            )
-                            .await?;
-                    } else {
-                        tokio::select! {_=changes.changed()=>{},_=self.cancel.cancelled()=>{},_=self.sleep_until(min_deadline(deadline,Some(add_ms(self.clock.now(),self.options.lease_ms/3))))=>{}}
-                    }
-                    continue;
-                }
                 if activation.status == "running" {
                     tokio::select! { _=changes.changed()=>{}, _=tokio::time::sleep(Duration::from_millis(self.options.lease_ms/3))=>{
                         self.store.apply(id,StoreCommand::RecoverExpired {now_ms:self.clock.now()}).await?;
@@ -1114,13 +1038,6 @@ impl<S: State + 'static> GraphRuntime<S> {
                     attempt_token: key.token.clone(),
                     recovering: false,
                     owned_resources: Vec::new(),
-                    exports: self
-                        .store
-                        .exports_for(id, &task.id)
-                        .await?
-                        .into_iter()
-                        .map(|sub| (sub.request.slot.clone(), sub))
-                        .collect(),
                     invocation: self.invocation.clone(),
                     progress: self.progress.clone(),
                     work_dir,
@@ -1153,19 +1070,6 @@ impl<S: State + 'static> GraphRuntime<S> {
                         let value = Box::pin(child.resume(&child_id)).await?;
                         Ok::<_, GraphError>(TaskResult::Subgraph(value))
                     } else {
-                        let exports = context.exports.clone();
-                        if let Err(error) = tokio::task::spawn_blocking(move || {
-                            exports.values().try_for_each(|sub| sub.verify())
-                        })
-                        .await
-                        .map_err(|e| invalid(e.to_string()))?
-                        {
-                            return Ok(TaskResult::Node(NodeResult::Fail(NodeError::new(
-                                "DEPENDENCY_CORRUPTION",
-                                error.to_string(),
-                                false,
-                            ))));
-                        }
                         Ok(TaskResult::Node(
                             (handler.handler)(task.input.clone(), context.clone()).await,
                         ))
@@ -1221,20 +1125,9 @@ impl<S: State + 'static> GraphRuntime<S> {
                 let raw = match completed {
                     Ok(Ok(value)) => Ok(value),
                     Ok(Err(error)) => {
-                        if handler.settle_failure
-                            && matches!(&error, GraphError::NodeFailed { .. })
-                            && !context.cancel.is_cancelled()
-                            && self.child_scope_settled(id, &task.id).await?
-                        {
-                            context.observe("settled-child".into(), serde_json::json!({"kind":"child_failed_settled","error":error.to_string()})).await?;
-                            // The invocation settled, not the score. Consumers read
-                            // the child's real failed export, never a fabricated output.
-                            Ok(TaskResult::Node(NodeResult::Partial(Default::default())))
-                        } else {
-                            let message = error.to_string();
-                            fatal = Some(error);
-                            Err(NodeError::new("SUBGRAPH_FAILED", message, false))
-                        }
+                        let message = error.to_string();
+                        fatal = Some(error);
+                        Err(NodeError::new("SUBGRAPH_FAILED", message, false))
                     }
                     Err(error) => Err(error),
                 };
@@ -1425,7 +1318,6 @@ impl<S: State + 'static> GraphRuntime<S> {
             attempt_token: attempt.key.token.clone(),
             recovering: true,
             owned_resources,
-            exports: BTreeMap::new(),
             invocation: self.invocation.clone(),
             progress: self.progress.clone(),
             work_dir,
@@ -1472,78 +1364,6 @@ impl<S: State + 'static> GraphRuntime<S> {
         }
         self.admission.release_quarantine(&attempt.key.token);
         Ok(())
-    }
-
-    async fn child_scope_settled(
-        &self,
-        instance: &str,
-        activation: &str,
-    ) -> Result<bool, GraphError> {
-        let parent = self.store.snapshot(instance).await?;
-        let Some(child) = parent.activations[activation].child.as_ref() else {
-            return Ok(false);
-        };
-        let mut pending = vec![child.child_instance_id.clone()];
-        while let Some(id) = pending.pop() {
-            let record = self.store.snapshot(&id).await?;
-            if !matches!(record.status.as_str(), "failed" | "succeeded") || record.cancel_requested
-            {
-                return Ok(false);
-            }
-            for activation in record.activations.values() {
-                if matches!(activation.status.as_str(), "running" | "cleanup_required") {
-                    return Ok(false);
-                }
-                if let Some(child) = &activation.child {
-                    pending.push(child.child_instance_id.clone());
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    async fn bind_dependencies(
-        &self,
-        instance: &InstanceRecord,
-        consumer: &ActivationRecord,
-        dependencies: &[crate::graph::plan::PlanDependency],
-    ) -> Result<bool, GraphError> {
-        for dependency in dependencies {
-            let sources = instance
-                .activations
-                .values()
-                .filter(|source| source.node == dependency.source)
-                .collect::<Vec<_>>();
-            if sources.is_empty() {
-                return Ok(false);
-            }
-            if sources.len() != 1 {
-                return Err(invalid(
-                    "Ambiguous child export source; use explicit activation subscriptions for repeated nodes",
-                ));
-            }
-            let source = sources[0];
-            let Some(child) = &source.child else {
-                if source.status == "failed" {
-                    return Err(invalid(
-                        "Dependency source failed before creating its child",
-                    ));
-                }
-                return Ok(false);
-            };
-            self.store
-                .subscribe_export(crate::store::exports::ExportRequest {
-                    consumer_instance_id: instance.id.clone(),
-                    consumer_activation_id: consumer.id.clone(),
-                    slot: dependency.slot.clone(),
-                    source_instance_id: child.child_instance_id.clone(),
-                    port: dependency.port.clone(),
-                    source_activation_id: None,
-                    mode: dependency.mode,
-                })
-                .await?;
-        }
-        Ok(true)
     }
 
     async fn await_cleanup(

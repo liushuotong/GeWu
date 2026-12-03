@@ -5,6 +5,7 @@ mod execution;
 mod host;
 mod inspection;
 mod loops;
+mod output;
 mod tool;
 mod trace;
 pub use tool::WorkflowTool;
@@ -23,7 +24,7 @@ use gewu_tools::workflow::{
     compiler::compile,
     components::{AgentParameters, ScriptParameters},
     definition::{WorkflowDefinition, diagnostic, identifier},
-    evaluation::ResolvedScript,
+    script::ResolvedScript,
 };
 use package::ExecutionPackage;
 use serde::Serialize;
@@ -77,6 +78,7 @@ pub struct WorkflowService {
     admission: Arc<AdmissionController>,
     runs: Mutex<BTreeMap<String, ActiveRun>>,
     submissions: Mutex<()>,
+    output_snapshots: Arc<std::sync::Mutex<output::Snapshots>>,
 }
 
 impl WorkflowService {
@@ -117,6 +119,7 @@ impl WorkflowService {
             )]))),
             runs: Mutex::new(BTreeMap::new()),
             submissions: Mutex::new(()),
+            output_snapshots: Default::default(),
         }))
     }
 
@@ -252,7 +255,7 @@ impl WorkflowService {
                             diagnostic("RESOURCE_UNAVAILABLE", format!("nodes[{index}].with"), e)
                         })?,
                 )?,
-                Some("@evaluation@1") => serde_json::to_value(
+                Some("@script@1") => serde_json::to_value(
                     ResolvedScript::capture(
                         &serde_json::from_value::<ScriptParameters>(parameters)?,
                         base,
@@ -664,11 +667,11 @@ impl WorkflowService {
                         "capabilities": [
                             "workspace-owned, revisioned YAML workflows",
                             "DAG execution through the shared GraphRuntime",
-                            "version 2 supports explicit sequential accept/revise loops",
+                            "YAML v1 supports DAGs, bounded accept/revise loops and selected source bundles",
                             "attempt retries handle delivery failures; max_rounds handles semantic review",
-                            "host scripts run locally and are not a sandbox",
+                            "@script runs trusted host code on Linux only; scripts are not sandboxed",
                         ],
-                        "schema_versions": [1, 2],
+                        "schema_versions": [1],
                         "limits": {"max_nodes": 128, "max_source_bytes": 262144, "default_max_steps": 1000, "default_timeout_ms": 1800000, "loop_body_nodes": [2, 8], "max_loop_rounds": 8, "host_worker_slots": self.worker_capacity, "reviewer_default_attempts": 3},
                         "rules": authoring_rules(),
                         "details": ["actions", "definition", "components", "example", "models"],
@@ -1054,6 +1057,10 @@ impl WorkflowService {
             .bind(id).bind(node).bind(activation_id).bind(activation_id).bind(attempt_number).bind(attempt_number).fetch_optional(&self.pool).await?;
         let (activation, number) = row.context("Output is not accepted yet")?;
         let attempt = inspection::attempt_record(&self.pool, id, &activation, number).await?;
+        ensure!(
+            attempt.status == "accepted",
+            "Output attempt is not accepted"
+        );
         let candidate = attempt
             .candidate
             .as_ref()
@@ -1068,7 +1075,7 @@ impl WorkflowService {
             .join(format!("{}-{}", attempt.key.number, attempt.key.token))
             .join("artifacts");
         for receipt in &attempt.receipts {
-            receipt.verify(candidate, &output_root)?;
+            receipt.verify_value(candidate)?;
         }
         let value = &candidate["results"][node]["outputs"][port];
         let window = |bytes: &[u8]| {
@@ -1083,17 +1090,19 @@ impl WorkflowService {
                     .find(|r| r.path == *path)
                     .context("Artifact receipt absent")?;
                 ensure!(cursor <= receipt.bytes, "Cursor exceeds output size");
-                // The receipt already hashed the whole file; read only the window.
-                (
-                    "file",
-                    receipt.bytes,
-                    receipt.sha256.clone(),
-                    gewu_tools::workflow::evaluation::read_range(
-                        &output_root.join(path),
-                        cursor,
-                        limit as u64,
-                    )?,
-                )
+                let (cache, port, artifact) = (
+                    self.output_snapshots.clone(),
+                    port.to_owned(),
+                    receipt.clone(),
+                );
+                let bytes = tokio::task::spawn_blocking(move || {
+                    cache
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Output snapshot cache unavailable"))?
+                        .read(&output_root, &port, &artifact, cursor, limit)
+                })
+                .await??;
+                ("file", receipt.bytes, receipt.sha256.clone(), bytes)
             }
             gewu_tools::workflow::definition::OutputSpec::Text => {
                 let bytes = value
@@ -1104,7 +1113,7 @@ impl WorkflowService {
                 (
                     "text",
                     bytes.len() as u64,
-                    gewu_tools::workflow::evaluation::sha256(bytes),
+                    gewu_tools::workflow::script::sha256(bytes),
                     window(bytes),
                 )
             }
@@ -1114,7 +1123,7 @@ impl WorkflowService {
                 (
                     "json",
                     bytes.len() as u64,
-                    gewu_tools::workflow::evaluation::sha256(&bytes),
+                    gewu_tools::workflow::script::sha256(&bytes),
                     window(&bytes),
                 )
             }
@@ -1150,7 +1159,7 @@ fn error_view(error: &anyhow::Error) -> Value {
             "Bind an input only to an earlier producer. For review rounds use the reserved inputs._loop value; do not bind reviewer output back into reporter."
         }
         "INVALID_SOURCE" => {
-            "Declare explicit files under sources, relative to the YAML base directory, consume each bundle with with.sources, and do not select plans/reports/truncation/workflow-runs records."
+            "Declare normalized relative files under sources, relative to the YAML base directory, and consume each bundle with with.sources. Symlinks and non-UTF-8 files are rejected."
         }
         "RESOURCE_UNAVAILABLE" => {
             "Resources resolve relative to the YAML base directory shown in the message. Create the named file there or correct the relative path."
@@ -1170,7 +1179,7 @@ fn error_view(error: &anyhow::Error) -> Value {
 
 fn authoring_rules() -> Value {
     json!([
-        "schema_version 1 is DAG-only; loops and sources require schema_version 2.",
+        "Use schema_version 1 with @basic_agent and @script; DAGs, loops and sources share this format.",
         "loop.body lists 2..8 node IDs in execution order; every consecutive pair needs an edge (reporter -> reviewer).",
         "The reviewer must be the loop tail, bind the candidate output, and publish JSON decision accept|revise with blocking issues for revise.",
         "The host contract is exactly {decision, feedback, issues:[{id, blocking, message}]}; any other field is rejected and retried.",
@@ -1202,7 +1211,7 @@ fn freeze_sources(
     for (name, spec) in &definition.sources {
         let mut files = Vec::new();
         for (index, path) in spec.files.iter().enumerate() {
-            let bytes = gewu_tools::workflow::evaluation::read_resource(base, path, 1024 * 1024)
+            let bytes = gewu_tools::workflow::script::read_resource(base, path, 1024 * 1024)
                 .map_err(|error| {
                     diagnostic(
                         "RESOURCE_UNAVAILABLE",
@@ -1223,7 +1232,7 @@ fn freeze_sources(
             files.push(package::FrozenSourceFile {
                 path: path.clone(),
                 bytes: bytes.len() as u64,
-                sha256: gewu_tools::workflow::evaluation::sha256(&bytes),
+                sha256: gewu_tools::workflow::script::sha256(&bytes),
                 data: BASE64.encode(bytes),
             });
         }
@@ -1246,15 +1255,14 @@ fn source_root(workspace: &Path, base: Option<String>) -> Result<PathBuf> {
 }
 
 fn graph_view(definition: &WorkflowDefinition, plan: &gewu_graph::graph::plan::GraphPlan) -> Value {
-    if definition.schema_version == 2 {
-        let edges = definition.edges.clone().unwrap_or_else(|| {
-            definition
-                .nodes
-                .windows(2)
-                .map(|nodes| (nodes[0].id.clone(), nodes[1].id.clone()))
-                .collect()
-        });
-        let nodes = definition
+    let edges = definition.edges.clone().unwrap_or_else(|| {
+        definition
+            .nodes
+            .windows(2)
+            .map(|nodes| (nodes[0].id.clone(), nodes[1].id.clone()))
+            .collect()
+    });
+    let nodes = definition
             .nodes
             .iter()
             .map(|definition_node| {
@@ -1268,37 +1276,29 @@ fn graph_view(definition: &WorkflowDefinition, plan: &gewu_graph::graph::plan::G
                 })
             })
             .collect::<Vec<_>>();
-        let loops = definition
-            .loops
-            .iter()
-            .map(|loop_spec| {
-                json!({
-                    "id":loop_spec.id,
-                    "body":loop_spec.body,
-                    "entry":loop_spec.body.first(),
-                    "tail":loop_spec.body.last(),
-                    "max_rounds":loop_spec.max_rounds,
-                    "candidate":loop_spec.candidate,
-                    "review":loop_spec.review,
-                    "revise_to":loop_spec.body.first(),
-                })
+    let loops = definition
+        .loops
+        .iter()
+        .map(|loop_spec| {
+            json!({
+                "id":loop_spec.id,
+                "body":loop_spec.body,
+                "entry":loop_spec.body.first(),
+                "tail":loop_spec.body.last(),
+                "max_rounds":loop_spec.max_rounds,
+                "candidate":loop_spec.candidate,
+                "review":loop_spec.review,
+                "revise_to":loop_spec.body.first(),
             })
-            .collect::<Vec<_>>();
-        return json!({
-            "name":definition.name,
-            "entry":definition.entry.as_deref().unwrap_or(&definition.nodes[0].id),
-            "edges":edges,
-            "nodes":nodes,
-            "loops":loops,
-        });
-    }
-    let mut edges = plan.edges.clone();
-    for join in &plan.joins {
-        for source in &join.sources {
-            edges.push((source.clone(), join.target.clone()));
-        }
-    }
-    json!({"name":definition.name,"entry":plan.entry,"edges":edges,"nodes":plan.nodes.iter().map(|n| json!({"id":n.id,"agent":n.config["component"],"model":n.config["parameters"]["model"].as_str().map(|s|s.chars().take(120).collect::<String>()),"base":n.config["parameters"]["base"],"outputs":definition.nodes.iter().find(|d|d.id==n.id).map(|d|d.outputs.keys().collect::<Vec<_>>())})).collect::<Vec<_>>()})
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "name":definition.name,
+        "entry":definition.entry.as_deref().unwrap_or(&definition.nodes[0].id),
+        "edges":edges,
+        "nodes":nodes,
+        "loops":loops,
+    })
 }
 
 fn public_package(mut package: ExecutionPackage) -> Value {
@@ -1312,7 +1312,7 @@ fn public_package(mut package: ExecutionPackage) -> Value {
                             .and_then(|text| BASE64.decode(text).ok())
                         {
                             let mode = file["mode"].clone();
-                            *file = json!({"bytes":data.len(),"sha256":gewu_tools::workflow::evaluation::sha256(&data),"mode":mode});
+                            *file = json!({"bytes":data.len(),"sha256":gewu_tools::workflow::script::sha256(&data),"mode":mode});
                         }
                     }
                 }
@@ -1324,7 +1324,7 @@ fn public_package(mut package: ExecutionPackage) -> Value {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
             {
-                node.config[field]["source"] = json!({"bytes":source.len(),"sha256":gewu_tools::workflow::evaluation::sha256(source.as_bytes())});
+                node.config[field]["source"] = json!({"bytes":source.len(),"sha256":gewu_tools::workflow::script::sha256(source.as_bytes())});
             }
         }
     }
@@ -1342,7 +1342,7 @@ fn bounded_strings(value: Value, budget: &mut usize) -> Value {
     match value {
         Value::String(text) => {
             if text.len() > 4096 || text.len() > *budget {
-                json!({"omitted":true,"bytes":text.len(),"sha256":gewu_tools::workflow::evaluation::sha256(text.as_bytes())})
+                json!({"omitted":true,"bytes":text.len(),"sha256":gewu_tools::workflow::script::sha256(text.as_bytes())})
             } else {
                 *budget -= text.len();
                 Value::String(text)

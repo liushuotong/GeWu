@@ -1,10 +1,9 @@
 use gewu_protocol::workflow::WorkflowAction;
-use gewu_server::{
-    registry::ModelCatalog,
-    workflows::{WorkflowHost, WorkflowService},
-};
+#[path = "support/workflow.rs"]
+mod support;
+use gewu_server::workflows::WorkflowService;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 async fn service(root: &Path) -> (Arc<WorkflowService>, sqlx::SqlitePool) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -12,20 +11,8 @@ async fn service(root: &Path) -> (Arc<WorkflowService>, sqlx::SqlitePool) {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
     (
-        WorkflowService::new(pool.clone(), root.join("runs"), Arc::new(host))
-            .await
-            .unwrap(),
+        support::service(pool.clone(), root.join("runs")).await,
         pool,
     )
 }
@@ -75,29 +62,29 @@ print(json.dumps({{'published':True}}))
     )
     .unwrap();
 
-    r#"schema_version: 2
+    r#"schema_version: 1
 name: bounded-review
 entry: research
 timeout_ms: 60000
 max_steps: 64
 nodes:
   - id: research
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: research.py}
     outputs: {notes: {type: json, pointer: /notes}}
   - id: report
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: report.py}
     inputs: {notes: {from: research.notes}}
     outputs: {candidate: {type: file, path: report.md, min_bytes: 1}}
   - id: review
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: review.py}
     inputs: {candidate: {from: report.candidate}}
     outputs: {decision: {type: json, pointer: /review}}
     policy: {max_attempts: 2}
   - id: publish
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: publish.py}
     inputs: {report: {from: report.candidate}}
     outputs: {result: {type: json}}

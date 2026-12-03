@@ -1,17 +1,8 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gewu_protocol::workflow::WorkflowAction;
-use gewu_server::{
-    registry::ModelCatalog,
-    workflows::{WorkflowHost, WorkflowService},
-};
-use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
-
-async fn call(service: &Arc<WorkflowService>, root: &std::path::Path, args: Value) -> Value {
-    let action = serde_json::from_value::<WorkflowAction>(args);
-    assert!(action.is_ok(), "inspection action missing: {action:?}");
-    service.handle("owner", root, action.unwrap()).await
-}
+#[path = "support/workflow.rs"]
+mod support;
+use serde_json::json;
+use support::call;
 
 // Catches whole-package truncation replacing readable prompts and cross-attempt/session leaks.
 #[tokio::test]
@@ -22,19 +13,7 @@ async fn inspection_reads_long_prompts_and_run_owned_history_without_private_rea
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool.clone(), root.path().join("runs"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool.clone(), root.path().join("runs")).await;
     let prompt = "调查输入来源。".repeat(1500);
     let source = format!(
         "schema_version: 1\nname: inspection\nnodes:\n - id: analyst\n   uses: '@basic_agent'\n   with:\n     base: explore\n     prompt: '{prompt}'\n     tools: [read_file]\n   outputs: {{answer: {{type: text}}}}\n"
@@ -74,7 +53,7 @@ async fn inspection_reads_long_prompts_and_run_owned_history_without_private_rea
     }
     assert_eq!(String::from_utf8(bytes).unwrap(), prompt);
     std::fs::write(root.path().join("quiet.py"), "print('{}')").unwrap();
-    let source = "schema_version: 1\nname: old-run\nnodes:\n - id: prepare\n   uses: '@evaluation'\n   with: {interpreter: python3, script: quiet.py}\n   outputs: {answer: {type: json}}\n";
+    let source = "schema_version: 1\nname: old-run\nnodes:\n - id: prepare\n   uses: '@script'\n   with: {interpreter: python3, script: quiet.py}\n   outputs: {answer: {type: json}}\n";
     service
         .submit("owner", root.path(), "old", source)
         .await
@@ -91,6 +70,7 @@ async fn inspection_reads_long_prompts_and_run_owned_history_without_private_rea
         json!([]),
         "Script nodes do not inherit agent profile tools"
     );
+    assert_eq!(script["data"]["platforms"], json!(["linux"]));
     let (activation,): (String,) =
         sqlx::query_as("SELECT id FROM gg_activations WHERE instance_id='old'")
             .fetch_one(&pool)
@@ -155,4 +135,69 @@ async fn inspection_reads_long_prompts_and_run_owned_history_without_private_rea
         service.get("owner", "old").await.unwrap().status,
         "succeeded"
     );
+}
+
+#[tokio::test]
+async fn inspection_reports_effective_default_and_explicit_reviewer_policies() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let service = support::service(pool, root.path().join("runs")).await;
+    std::fs::create_dir(root.path().join("review-loop")).unwrap();
+    for (name, source) in [
+        (
+            "research.py",
+            include_str!("../../examples/workflows/review-loop/research.py"),
+        ),
+        (
+            "report.py",
+            include_str!("../../examples/workflows/review-loop/report.py"),
+        ),
+        (
+            "review.py",
+            include_str!("../../examples/workflows/review-loop/review.py"),
+        ),
+        (
+            "publish.py",
+            include_str!("../../examples/workflows/review-loop/publish.py"),
+        ),
+    ] {
+        std::fs::write(root.path().join("review-loop").join(name), source).unwrap();
+    }
+    for (id, policy, expected) in [
+        ("default", "", 3),
+        ("explicit", "    policy: {max_attempts: 2}\n", 2),
+    ] {
+        let source = include_str!("../../examples/workflows/review-loop.yaml").replace(
+            "    outputs: {decision:",
+            &format!("{policy}    outputs: {{decision:"),
+        );
+        std::fs::write(root.path().join("flow.yaml"), &source).unwrap();
+        let applied = call(&service, root.path(), json!({"action":"apply","workflow_id":id,"source_path":"flow.yaml","expected_revision":0})).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        service
+            .submit("owner", root.path(), id, &source)
+            .await
+            .unwrap();
+        assert_eq!(service.wait("owner", id).await.unwrap().status, "succeeded");
+        for target in [
+            json!({"kind":"definition","workflow_id":id,"revision":1}),
+            json!({"kind":"run","run_id":id}),
+        ] {
+            let detail = call(
+                &service,
+                root.path(),
+                json!({"action":"inspect_node","target":target,"node_id":"review"}),
+            )
+            .await;
+            assert_eq!(detail["ok"], true, "{detail}");
+            assert_eq!(
+                detail["data"]["policy"]["max_attempts"], expected,
+                "{detail}"
+            );
+        }
+    }
 }

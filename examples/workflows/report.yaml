@@ -18,7 +18,7 @@ nodes:
       max_attempts: 2
       attempt_timeout_ms: 120000
   - id: score
-    uses: "@evaluation"
+    uses: "@script"
     with:
       interpreter: python3
       script: score_report.py

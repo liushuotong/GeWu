@@ -1,9 +1,6 @@
 use gewu_protocol::workflow::WorkflowAction;
-use gewu_server::{
-    registry::ModelCatalog,
-    workflows::{WorkflowHost, WorkflowService},
-};
-use std::{collections::BTreeMap, sync::Arc};
+#[path = "support/workflow.rs"]
+mod support;
 
 #[tokio::test]
 async fn common_operations_keep_checks_read_only_and_page_workspace_owned_runs() {
@@ -13,21 +10,9 @@ async fn common_operations_keep_checks_read_only_and_page_workspace_owned_runs()
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool.clone(), root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool.clone(), root.path().join("work")).await;
     std::fs::write(root.path().join("score.py"), "print('{\"passed\":false}')").unwrap();
-    let source = "schema_version: 1\nname: api-run\nnodes:\n - id: score\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: score.py}\n   outputs: {result: {type: json}}\n";
+    let source = "schema_version: 1\nname: api-run\nnodes:\n - id: score\n   uses: \"@script\"\n   with: {interpreter: python3, script: score.py}\n   outputs: {result: {type: json}}\n";
     let checked = service
         .handle(
             "workspace",
@@ -44,6 +29,25 @@ async fn common_operations_keep_checks_read_only_and_page_workspace_owned_runs()
         "score"
     );
     assert!(!root.path().join("work").exists());
+    let malformed_loop = include_str!("../../examples/workflows/review-loop.yaml").replace(
+        "candidate: {from: report.candidate}",
+        "candidate: {from: absent.candidate}",
+    );
+    let invalid_loop = service
+        .handle(
+            "workspace",
+            root.path(),
+            WorkflowAction::Check {
+                source: malformed_loop,
+                base_dir: None,
+            },
+        )
+        .await;
+    assert_eq!(
+        invalid_loop["error"]["code"], "INVALID_LOOP",
+        "{invalid_loop}"
+    );
+    assert_eq!(invalid_loop["error"]["path"], "loops[0].candidate.from");
     let counts: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM workflow_runs),(SELECT COUNT(*) FROM workflow_packages)",
     )
@@ -56,7 +60,7 @@ async fn common_operations_keep_checks_read_only_and_page_workspace_owned_runs()
             "workspace",
             root.path(),
             WorkflowAction::Check {
-                source: source.replace("@evaluation", "@unknown"),
+                source: source.replace("@script", "@unknown"),
                 base_dir: None,
             },
         )
@@ -152,19 +156,7 @@ async fn legal_large_workflows_stay_inspectable() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool, root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool, root.path().join("work")).await;
     std::fs::write(
         root.path().join("quiet.sh"),
         "cat >/dev/null\nprintf '{}\\n'\n",
@@ -172,11 +164,11 @@ async fn legal_large_workflows_stay_inspectable() {
     .unwrap();
     let blob = "x".repeat(20 * 1024);
     let mut nodes = vec![format!(
-        " - id: n0\n   uses: \"@evaluation\"\n   with:\n     interpreter: /bin/sh\n     script: quiet.sh\n     args: [&blob \"{blob}\"]\n"
+        " - id: n0\n   uses: \"@script\"\n   with:\n     interpreter: /bin/sh\n     script: quiet.sh\n     args: [&blob \"{blob}\"]\n"
     )];
     for index in 1..110 {
         nodes.push(format!(
-            " - id: n{index}\n   uses: \"@evaluation\"\n   with: {{interpreter: /bin/sh, script: quiet.sh, args: [*blob]}}\n"
+            " - id: n{index}\n   uses: \"@script\"\n   with: {{interpreter: /bin/sh, script: quiet.sh, args: [*blob]}}\n"
         ));
     }
     let source = format!("schema_version: 1\nname: large\nnodes:\n{}", nodes.join(""));
@@ -234,21 +226,9 @@ async fn accepted_outputs_are_readable_in_bounded_identity_checked_chunks() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool, root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
-    std::fs::write(root.path().join("file.py"),"from pathlib import Path\nimport json\nPath('result.bin').write_bytes(bytes(range(256))*2)\nprint(json.dumps({'text':'x'*20000}))").unwrap();
-    let source = "schema_version: 1\nname: output\nnodes:\n - id: produce\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: file.py}\n   outputs: {file: {type: file, path: result.bin}, result: {type: json}}\n";
+    let service = support::service(pool, root.path().join("work")).await;
+    std::fs::write(root.path().join("file.py"),"from pathlib import Path\nimport json\nPath('result.bin').write_bytes(bytes(range(256))*2)\nPath('other.bin').write_bytes(b'sibling')\nprint(json.dumps({'text':'x'*20000}))").unwrap();
+    let source = "schema_version: 1\nname: output\nnodes:\n - id: produce\n   uses: \"@script\"\n   with: {interpreter: python3, script: file.py}\n   outputs: {file: {type: file, path: result.bin}, other: {type: file, path: other.bin}, result: {type: json}}\n";
     service
         .submit("owner", root.path(), "output", source)
         .await
@@ -259,6 +239,7 @@ async fn accepted_outputs_are_readable_in_bounded_identity_checked_chunks() {
     );
     let mut bytes = vec![];
     let mut cursor = 0;
+    let origin;
     loop {
         let reply = service
             .handle(
@@ -284,11 +265,66 @@ async fn accepted_outputs_are_readable_in_bounded_identity_checked_chunks() {
                 .unwrap(),
         );
         let Some(next) = reply["data"]["next_cursor"].as_u64() else {
+            origin = reply["data"]["origin"].clone();
             break;
         };
         cursor = next;
     }
     assert_eq!(bytes, (0..=255).chain(0..=255).collect::<Vec<u8>>());
+    let artifact_root = root
+        .path()
+        .join("work/attempts/output")
+        .join(origin["activation_id"].as_str().unwrap())
+        .join(format!(
+            "{}-{}",
+            origin["attempt"],
+            origin["token"].as_str().unwrap()
+        ))
+        .join("artifacts");
+    let overwrite = |name: &str, bytes: &[u8]| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = artifact_root.join(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+    };
+    overwrite("other.bin", b"corrupt sibling");
+    let request = serde_json::json!({"action":"read_output","run_id":"output","node":"produce","port":"file","cursor":0,"limit":100});
+    let selected = service
+        .handle(
+            "owner",
+            root.path(),
+            serde_json::from_value(request.clone()).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        selected["ok"], true,
+        "A port read verifies that port, not unrelated artifacts: {selected}"
+    );
+    let foreign = service
+        .handle(
+            "foreign",
+            root.path(),
+            serde_json::from_value(request.clone()).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        foreign["ok"], false,
+        "A warm cache must not grant ownership"
+    );
+    overwrite("result.bin", &[7; 512]);
+    let corrupt = service
+        .handle(
+            "owner",
+            root.path(),
+            serde_json::from_value(request).unwrap(),
+        )
+        .await;
+    assert_eq!(corrupt["ok"], false, "{corrupt}");
+    assert!(corrupt.get("data").is_none());
     let summary = service
         .handle(
             "owner",
@@ -318,25 +354,13 @@ async fn workflow_agent_tool_records_frozen_initiating_session_provenance() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool.clone(), root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool.clone(), root.path().join("work")).await;
     std::fs::write(root.path().join("score.py"), "print('{}')").unwrap();
     let tool = gewu_server::workflows::WorkflowTool {
         service: service.clone(),
         workspace: root.path().into(),
     };
-    let source = "schema_version: 1\nname: provenance\nnodes:\n - id: score\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: score.py}\n";
+    let source = "schema_version: 1\nname: provenance\nnodes:\n - id: score\n   uses: \"@script\"\n   with: {interpreter: python3, script: score.py}\n";
     tool.execute(
         serde_json::json!({"action":"submit","run_id":"provenance","source":source}),
         &ToolContext::new("initiating-chat", "invocation-1"),
@@ -376,26 +400,14 @@ async fn workflow_tool_preserves_captured_run_and_show_state() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool, root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool, root.path().join("work")).await;
     std::fs::write(root.path().join("score.py"), "print('{}')").unwrap();
     let tool = gewu_server::workflows::WorkflowTool {
         service: service.clone(),
         workspace: root.path().into(),
     };
     let context = ToolContext::new("initiating-chat", "invocation-1");
-    let source = "schema_version: 1\nname: state\nnodes:\n - id: score\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: score.py}\n";
+    let source = "schema_version: 1\nname: state\nnodes:\n - id: score\n   uses: \"@script\"\n   with: {interpreter: python3, script: score.py}\n";
     tool.execute(
         serde_json::json!({"action":"submit","run_id":"captured-state","source":source}),
         &context,
@@ -434,19 +446,7 @@ async fn workflow_describe_is_compact_and_detailed_sections_are_scoped() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool, root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool, root.path().join("work")).await;
 
     let compact = service
         .handle(
@@ -521,26 +521,14 @@ async fn structural_errors_name_the_concrete_fix_instead_of_one_generic_hint() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool, root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool, root.path().join("work")).await;
     let cases = [
         (
-            "schema_version: 2\nname: bad-loop\nnodes:\n - id: write\n   uses: '@evaluation'\n   with: {interpreter: python3, script: s.py}\n   outputs: {report: {type: text}}\nloops:\n - id: q\n   body: [write]\n   max_rounds: 3\n   candidate: {from: write.report}\n   review: {from: write.report}\n",
+            "schema_version: 1\nname: bad-loop\nnodes:\n - id: write\n   uses: '@script'\n   with: {interpreter: python3, script: s.py}\n   outputs: {report: {type: text}}\nloops:\n - id: q\n   body: [write]\n   max_rounds: 3\n   candidate: {from: write.report}\n   review: {from: write.report}\n",
             "2..8",
         ),
         (
-            "schema_version: 1\nname: unreachable\nentry: a\nnodes:\n - id: a\n   uses: '@evaluation'\n   with: {interpreter: python3, script: s.py}\n - id: b\n   uses: '@evaluation'\n   with: {interpreter: python3, script: s.py}\nedges: []\n",
+            "schema_version: 1\nname: unreachable\nentry: a\nnodes:\n - id: a\n   uses: '@script'\n   with: {interpreter: python3, script: s.py}\n - id: b\n   uses: '@script'\n   with: {interpreter: python3, script: s.py}\nedges: []\n",
             "reachable",
         ),
     ];
@@ -580,19 +568,7 @@ async fn check_reports_when_source_path_is_passed_instead_of_yaml_text() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    let service = WorkflowService::new(pool, root.path().join("work"), Arc::new(host))
-        .await
-        .unwrap();
+    let service = support::service(pool, root.path().join("work")).await;
 
     let result = service
         .handle(

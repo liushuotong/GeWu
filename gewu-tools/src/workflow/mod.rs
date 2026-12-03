@@ -14,11 +14,11 @@ pub mod compiler;
 pub mod components;
 pub mod definition;
 pub mod engine;
-pub mod evaluation;
 pub mod graph_state;
 pub mod manager;
 mod planning;
 mod runtime_adapter;
+pub mod script;
 pub mod spec;
 pub mod template;
 #[cfg(test)]

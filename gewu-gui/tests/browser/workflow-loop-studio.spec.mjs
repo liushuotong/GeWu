@@ -9,23 +9,23 @@ test('a bounded review loop shows rounds, the revise edge and results without mo
     await writeFile(join(fixture.root,'research.py'),"import json,sys\njson.load(sys.stdin)\nprint(json.dumps({'notes':'fixed'}))\n");
     await writeFile(join(fixture.root,'report.py'),"import json,sys\nfrom pathlib import Path\nx=json.load(sys.stdin)\nloop=x['inputs']['_loop']\nif loop['round']>1:\n assert loop['previous_review']['feedback']=='Add evidence'\n assert Path(loop['previous_candidate']['path']).read_text()=='draft 1'\nPath('report.md').write_text('draft '+str(loop['round']))\nprint('{}')\n");
     await writeFile(join(fixture.root,'review.py'),"import json,sys\nfrom pathlib import Path\nx=json.load(sys.stdin)\nc=Path(x['inputs']['candidate']['path']).read_text()\nif c=='draft 1':\n r={'decision':'revise','feedback':'Add evidence','issues':[{'id':'e','blocking':True,'message':'Cite evidence'}]}\nelse:\n r={'decision':'accept','feedback':'Complete','issues':[]}\nprint(json.dumps({'review':r}))\n");
-    await writeFile(join(fixture.root,'loop.yaml'),`schema_version: 2
+    await writeFile(join(fixture.root,'loop.yaml'),`schema_version: 1
 name: loop-demo
 entry: research
 timeout_ms: 60000
 max_steps: 64
 nodes:
  - id: research
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: research.py}
    outputs: {notes: {type: json, pointer: /notes}}
  - id: report
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: report.py}
    inputs: {notes: {from: research.notes}}
    outputs: {candidate: {type: file, path: report.md}}
  - id: review
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: review.py}
    inputs: {candidate: {from: report.candidate}}
    outputs: {decision: {type: json, pointer: /review}}

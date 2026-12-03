@@ -68,26 +68,6 @@ pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, std::io::Error> 
     Ok(bytes)
 }
 
-/// Read a bounded window from a file whose whole-file receipt was just verified.
-pub fn read_range(path: &Path, offset: u64, limit: u64) -> Result<Vec<u8>, std::io::Error> {
-    use std::io::{Seek, SeekFrom};
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("Resource is not a regular file"));
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 impl ResolvedScript {
     pub fn capture(parameters: &ScriptParameters, root: &Path) -> Result<Self, NodeError> {
         let capture = || -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
@@ -150,7 +130,7 @@ impl ResolvedScript {
         if sha256(&bytes) != self.interpreter_sha256 {
             return Err(NodeError::new(
                 "RESOURCE_MISMATCH",
-                "Evaluator interpreter changed",
+                "Script interpreter changed",
                 false,
             ));
         }
@@ -159,7 +139,7 @@ impl ResolvedScript {
 }
 
 fn failure(message: impl Into<String>) -> NodeError {
-    NodeError::new("EVALUATOR_EXECUTION", message, false)
+    NodeError::new("SCRIPT_EXECUTION", message, false)
 }
 
 async fn bounded(mut stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, NodeError> {
@@ -170,7 +150,7 @@ async fn bounded(mut stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, NodeErro
         .await
         .map_err(|e| failure(e.to_string()))?;
     if bytes.len() > 1_048_576 {
-        return Err(failure("Evaluator output exceeds 1 MiB"));
+        return Err(failure("Script output exceeds 1 MiB"));
     }
     Ok(bytes)
 }
@@ -239,7 +219,7 @@ pub async fn run_script(
     let mut request = b"run\n".to_vec();
     request.extend(serde_json::to_vec(input).map_err(|e| failure(e.to_string()))?);
     if request.len() > 2 * 1024 * 1024 {
-        return Err(failure("Evaluator input exceeds 2 MiB"));
+        return Err(failure("Script input exceeds 2 MiB"));
     }
     let result = {
         let operation = async {
@@ -263,23 +243,23 @@ pub async fn run_script(
                 tokio::try_join!(write, bounded(stdout), bounded(stderr), wait)?;
             if !status.success() {
                 return Err(failure(format!(
-                    "Evaluator exited with {status}: {}",
+                    "Script exited with {status}: {}",
                     gewu_core::redaction::redact_output(&String::from_utf8_lossy(&err))
                 )));
             }
             serde_json::from_slice(&out)
-                .map_err(|e| failure(format!("Evaluator must return one JSON value: {e}")))
+                .map_err(|e| failure(format!("Script must return one JSON value: {e}")))
         };
         tokio::pin!(operation);
         tokio::select! {biased;
-            _=context.cancel.cancelled()=>Err(NodeError::new("CANCELED","Evaluator canceled",false)),
+            _=context.cancel.cancelled()=>Err(NodeError::new("CANCELED","Script canceled",false)),
             result=&mut operation=>result,
         }
     };
     scope
         .stop(Duration::from_secs(5))
         .await
-        .map_err(|e| failure(format!("Evaluator cleanup failed: {e}")))?;
+        .map_err(|e| failure(format!("Script cleanup failed: {e}")))?;
     result
 }
 

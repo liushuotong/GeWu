@@ -1,8 +1,7 @@
-use gewu_server::{
-    registry::ModelCatalog,
-    workflows::{WorkflowHost, WorkflowService},
-};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+#[path = "support/workflow.rs"]
+mod support;
+use gewu_server::workflows::WorkflowService;
+use std::{path::Path, sync::Arc};
 
 async fn service(root: &Path) -> Arc<WorkflowService> {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -10,28 +9,16 @@ async fn service(root: &Path) -> Arc<WorkflowService> {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    WorkflowService::new(pool, root.join("runs"), Arc::new(host))
-        .await
-        .unwrap()
+    support::service(pool, root.join("runs")).await
 }
 
 fn source() -> &'static str {
-    r#"schema_version: 2
+    r#"schema_version: 1
 name: source-bundle
 entry: inspect
 nodes:
   - id: inspect
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: inspect.py, sources: [code]}
     outputs: {seen: {type: json}}
 sources:
@@ -113,13 +100,14 @@ async fn selected_source_files_are_frozen_staged_and_hash_locked() {
 }
 
 #[tokio::test]
-async fn source_bundles_reject_derived_records_escapes_binaries_and_unknown_names() {
+async fn source_bundles_allow_selected_text_but_reject_escapes_binaries_and_unknown_names() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("plans")).unwrap();
     std::fs::create_dir_all(root.path().join("src")).unwrap();
     std::fs::write(root.path().join("plans/old.md"), "self audit").unwrap();
     std::fs::write(root.path().join("src/raw.bin"), [0u8, 159, 146, 150]).unwrap();
     std::fs::write(root.path().join("src/lib.rs"), "ok").unwrap();
+    std::fs::write(root.path().join("inspect.py"), "print('{}')").unwrap();
     let service = service(root.path()).await;
     let check = |source: String| {
         let service = service.clone();
@@ -141,7 +129,7 @@ async fn source_bundles_reject_derived_records_escapes_binaries_and_unknown_name
     };
     let plans =
         check(source().replace("[src/lib.rs, docs/method.md]", "[src/lib.rs, plans/old.md]")).await;
-    assert_eq!(plans["error"]["code"], "INVALID_SOURCE", "{plans}");
+    assert_eq!(plans["ok"], true, "{plans}");
     let escape = check(source().replace(
         "[src/lib.rs, docs/method.md]",
         "[src/lib.rs, ../outside.md]",
@@ -178,16 +166,16 @@ async fn copied_sources_reach_a_confined_reader_and_delivery_ties_evidence_to_by
         "import json,sys\nfrom pathlib import Path\nrequest=json.load(sys.stdin)\nreport=Path(request['work_dir'])/'report.md'\nreport.write_text('published')\nprint(json.dumps({'valid':True,'violations':[]}))",
     )
     .unwrap();
-    let source = r#"schema_version: 2
+    let source = r#"schema_version: 1
 name: source-consume
 entry: inspect
 nodes:
   - id: inspect
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: inspect.py, sources: [code]}
     outputs: {seen: {type: json}}
   - id: publish
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: publish.py, sources: [code]}
     outputs: {report: {type: file, path: report.md}}
     validation: {interpreter: python3, script: validate.py}
@@ -231,11 +219,11 @@ async fn source_bundle_manifest_is_readable_from_inspection_without_host_paths()
     std::fs::create_dir_all(root.path().join("src")).unwrap();
     std::fs::write(root.path().join("src/lib.rs"), "fn a() {}\n").unwrap();
     std::fs::write(root.path().join("inspect.py"), "print('{}')\n").unwrap();
-    let source = r#"schema_version: 2
+    let source = r#"schema_version: 1
 name: source-manifest
 nodes:
  - id: inspect
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: inspect.py, sources: [code]}
 sources:
   code:
@@ -274,4 +262,22 @@ sources:
             .unwrap()
             .contains(root.path().to_str().unwrap())
     );
+}
+
+#[tokio::test]
+async fn source_metadata_cannot_overwrite_a_declared_input() {
+    let root = tempfile::tempdir().unwrap();
+    let service = service(root.path()).await;
+    let source = "schema_version: 1\nname: collision\nnodes:\n - id: produce\n   uses: '@script'\n   with: {interpreter: python3, script: s.py}\n   outputs: {value: {type: json}}\n - id: consume\n   uses: '@script'\n   with: {interpreter: python3, script: s.py}\n   inputs: {sources: {from: produce.value}}\n";
+    std::fs::write(root.path().join("s.py"), "print('{}')").unwrap();
+    let reply = service
+        .handle(
+            "owner",
+            root.path(),
+            serde_json::from_value(serde_json::json!({"action":"check","source":source})).unwrap(),
+        )
+        .await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], "INVALID_INPUT");
+    assert_eq!(reply["error"]["path"], "nodes[1].inputs.sources");
 }

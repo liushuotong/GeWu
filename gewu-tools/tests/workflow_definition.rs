@@ -16,7 +16,7 @@ nodes:
       report: {type: file, path: report.md, min_bytes: 1}
     policy: {max_attempts: 2, attempt_timeout_ms: 1000}
   - id: score
-    uses: "@evaluation@1"
+    uses: "@script"
     with: {interpreter: python3, script: score.py}
     inputs:
       report: {from: write.report}
@@ -25,21 +25,21 @@ nodes:
 "#;
 
 const LOOP_YAML: &str = r#"
-schema_version: 2
+schema_version: 1
 name: review-loop
 entry: research
 nodes:
   - id: research
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: research.py}
     outputs: {notes: {type: text}}
   - id: report
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: report.py}
     inputs: {notes: {from: research.notes}}
     outputs: {candidate: {type: file, path: report.md}}
   - id: review
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: review.py}
     inputs: {candidate: {from: report.candidate}}
     outputs: {decision: {type: json}}
@@ -74,11 +74,17 @@ fn yaml_and_json_compile_to_the_same_version_pinned_plan() {
 fn rejects_ambiguous_or_unsupported_authoring_before_execution() {
     for (source, code) in [
         (
-            YAML.replace("schema_version: 1", "schema_version: 3"),
+            YAML.replace("schema_version: 1", "schema_version: 2"),
             "UNSUPPORTED_VERSION",
         ),
         (
             YAML.replace("@basic_agent\"", "@basic_agent@2\""),
+            "UNKNOWN_COMPONENT",
+        ),
+        (YAML.replace("@script", "@evaluation"), "UNKNOWN_COMPONENT"),
+        (YAML.replace("@script", "@script@1"), "UNKNOWN_COMPONENT"),
+        (
+            YAML.replace("@basic_agent\"", "@basic_agent@1\""),
             "UNKNOWN_COMPONENT",
         ),
         (YAML.replace("id: score", "id: write"), "DUPLICATE_NODE"),
@@ -97,7 +103,7 @@ fn rejects_ambiguous_or_unsupported_authoring_before_execution() {
         (
             YAML.replace(
                 "prompt: Write report.md",
-                "prompt: Write report.md\n      environment: docker",
+                "prompt: Write report.md\n      environment: local",
             ),
             "INVALID_PARAMETERS",
         ),
@@ -115,6 +121,8 @@ fn rejects_ambiguous_or_unsupported_authoring_before_execution() {
         YAML.replace("name: report", "name: report\n<<: {name: merged}"),
         format!("{YAML}\n---\nname: another"),
         YAML.replace("name: report", "name: report\nsurprise: yes"),
+        YAML.replace("max_attempts: 2", "resources: [], max_attempts: 2"),
+        YAML.replace("max_attempts: 2", "reservations: [], max_attempts: 2"),
     ] {
         assert!(
             WorkflowDefinition::parse(&source).is_err(),
@@ -149,9 +157,20 @@ fn explicit_edges_validate_input_availability_and_join_parallel_producers() {
 fn component_help_uses_the_executable_parameter_schema() {
     let entries = catalog();
     assert_eq!(entries.len(), 2);
-    let agent = entries.iter().find(|c| c.id == "@basic_agent@1").unwrap();
+    let agent = entries.iter().find(|c| c.id == "@basic_agent").unwrap();
     assert!(agent.parameters["properties"]["prompt"].is_object());
     assert_eq!(agent.parameters["additionalProperties"], false);
+    assert!(agent.parameters["properties"].get("environment").is_none());
+    let script = entries.iter().find(|c| c.id == "@script").unwrap();
+    let description = serde_json::to_value(script).unwrap();
+    assert_eq!(description["platforms"], json!(["linux"]));
+    let schema = serde_json::to_value(schemars::schema_for!(WorkflowDefinition)).unwrap();
+    assert!(
+        schema["definitions"]["AuthorPolicy"]["properties"]
+            .get("resources")
+            .is_none()
+    );
+    assert!(schema["definitions"]["AuthorPolicy"]["properties"]["max_attempts"].is_object());
     let mut invalid = WorkflowDefinition::parse(YAML).unwrap();
     invalid.nodes[0].parameters["tools"] = json!("not-a-list");
     assert_eq!(compile(&invalid).unwrap_err().code, "INVALID_PARAMETERS");
@@ -161,7 +180,7 @@ fn component_help_uses_the_executable_parameter_schema() {
 fn alias_expansion_is_bounded_independently_of_source_size() {
     let blob = "x".repeat(64 * 1024);
     let mut source = format!(
-        "schema_version: 1\nname: aliases\nnodes:\n  - id: a\n    uses: \"@evaluation\"\n    with:\n      interpreter: python3\n      script: s.py\n      args:\n        - &blob \"{blob}\"\n"
+        "schema_version: 1\nname: aliases\nnodes:\n  - id: a\n    uses: \"@script\"\n    with:\n      interpreter: python3\n      script: s.py\n      args:\n        - &blob \"{blob}\"\n"
     );
     for _ in 0..200 {
         source.push_str("        - *blob\n");
@@ -172,7 +191,7 @@ fn alias_expansion_is_bounded_independently_of_source_size() {
 }
 
 #[test]
-fn shipped_report_example_uses_the_checked_authoring_contract() {
+fn shipped_examples_use_the_checked_authoring_contract() {
     let definition =
         WorkflowDefinition::parse(include_str!("../../examples/workflows/report.yaml")).unwrap();
     let plan = compile(&definition).unwrap();
@@ -182,17 +201,33 @@ fn shipped_report_example_uses_the_checked_authoring_contract() {
     );
     assert_eq!(plan.nodes[0].policy.max_attempts, 2);
     assert!(definition.nodes[0].validation.is_some());
+    let team =
+        WorkflowDefinition::parse(include_str!("../../examples/workflows/team.yaml")).unwrap();
+    let plan = compile(&team).unwrap();
+    assert_eq!(
+        team.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        [
+            "start",
+            "analyst_a",
+            "analyst_b",
+            "report",
+            "review",
+            "score"
+        ]
+    );
+    assert_eq!(team.loops[0].body, ["report", "review"]);
+    assert_eq!(plan.joins[0].sources, ["analyst_a", "analyst_b"]);
 }
 
 #[test]
-fn source_bundles_attach_to_nodes_in_a_version_two_review_workflow() {
+fn source_bundles_attach_to_review_nodes_without_folder_name_blacklists() {
     let source = LOOP_YAML.replace(
         "script: research.py",
         "script: research.py, sources: [code]",
-    ) + "sources:\n  code:\n    files: [method.md]\n";
+    ) + "sources:\n  code:\n    files: [plans/method.md]\n";
     let definition = WorkflowDefinition::parse(&source).unwrap();
     let plan = compile(&definition).unwrap();
-    assert_eq!(definition.sources["code"].files, ["method.md"]);
+    assert_eq!(definition.sources["code"].files, ["plans/method.md"]);
     assert_eq!(definition.loops[0].body, ["report", "review"]);
     assert!(
         plan.nodes
@@ -206,7 +241,7 @@ fn source_bundles_attach_to_nodes_in_a_version_two_review_workflow() {
 }
 
 #[test]
-fn version_two_loop_lowers_to_bounded_native_routes_and_v1_wire_shape_stays_unchanged() {
+fn loops_lower_to_bounded_routes_with_an_exact_activation_budget() {
     let definition = WorkflowDefinition::parse(LOOP_YAML).unwrap();
     let plan = compile(&definition).unwrap();
     let enter = "__gewu_loop_peer-review_enter";
@@ -214,7 +249,7 @@ fn version_two_loop_lowers_to_bounded_native_routes_and_v1_wire_shape_stays_unch
     let exit = "__gewu_loop_peer-review_exit";
 
     assert_eq!(plan.entry, "research");
-    assert_eq!(plan.state_schema.version, 2);
+    assert_eq!(plan.state_schema.version, 1);
     assert_eq!(plan.run_policy.max_activations, 14);
     assert!(plan.edges.contains(&("research".into(), enter.into())));
     assert!(plan.edges.contains(&(enter.into(), "report".into())));
@@ -230,20 +265,18 @@ fn version_two_loop_lowers_to_bounded_native_routes_and_v1_wire_shape_stays_unch
     assert_eq!(route.path_map["exhausted"], exit);
     assert_eq!(plan.routes.len(), 1);
 
-    let v1 = WorkflowDefinition::parse(YAML).unwrap();
-    assert!(serde_json::to_value(v1).unwrap().get("loops").is_none());
     assert_eq!(
         compile(&WorkflowDefinition::parse(YAML).unwrap())
             .unwrap()
-            .state_schema
-            .version,
-        1
+            .run_policy
+            .max_activations,
+        2
     );
 }
 
 #[test]
-fn version_two_loops_reject_unbounded_or_ambiguous_boundaries() {
-    let mut invalid = vec![
+fn loops_reject_unbounded_or_ambiguous_boundaries() {
+    let invalid = [
         (
             LOOP_YAML.replace("max_rounds: 3", "max_rounds: 0"),
             "INVALID_LOOP",
@@ -279,10 +312,6 @@ fn version_two_loops_reject_unbounded_or_ambiguous_boundaries() {
             "INVALID_LOOP",
         ),
     ];
-    invalid.push((
-        LOOP_YAML.replace("schema_version: 2", "schema_version: 1"),
-        "INVALID_LOOP",
-    ));
 
     for (source, expected) in invalid {
         let error = WorkflowDefinition::parse(&source)
@@ -290,5 +319,39 @@ fn version_two_loops_reject_unbounded_or_ambiguous_boundaries() {
             .unwrap_err();
         assert_eq!(error.code, expected, "{error}\n{source}");
         assert!(error.path.starts_with("loops"), "{error}");
+    }
+}
+
+#[test]
+fn unknown_loop_output_nodes_return_diagnostics_instead_of_panicking() {
+    for (from, replacement, path) in [
+        (
+            "candidate: {from: report.candidate}",
+            "candidate: {from: absent.candidate}",
+            "loops[0].candidate.from",
+        ),
+        (
+            "review: {from: review.decision}",
+            "review: {from: absent.decision}",
+            "loops[0].review.from",
+        ),
+    ] {
+        let definition = WorkflowDefinition::parse(&LOOP_YAML.replace(from, replacement)).unwrap();
+        let error = compile(&definition).unwrap_err();
+        assert_eq!(error.code, "INVALID_LOOP");
+        assert_eq!(error.path, path);
+    }
+}
+
+#[test]
+fn host_owned_input_slots_cannot_hide_declared_bindings() {
+    for slot in ["sources", "_loop"] {
+        let source = YAML.replace(
+            "report: {from: write.report}",
+            &format!("{slot}: {{from: write.report}}"),
+        );
+        let error = compile(&WorkflowDefinition::parse(&source).unwrap()).unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT", "{slot}: {error}");
+        assert_eq!(error.path, format!("nodes[1].inputs.{slot}"));
     }
 }

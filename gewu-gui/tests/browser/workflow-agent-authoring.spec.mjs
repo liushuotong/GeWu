@@ -8,7 +8,7 @@ function team(prompt='Research the topic independently') {
 name: Research team
 nodes:
   - id: start
-    uses: "@evaluation"
+    uses: "@script"
     with: {interpreter: python3, script: start.py}
   - id: left
     uses: "@basic_agent"

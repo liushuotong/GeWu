@@ -441,31 +441,3 @@ async fn invalid_initial_identity_or_manifest_never_leaves_partial_rows() {
         0
     );
 }
-
-#[tokio::test]
-async fn raw_dependency_mutation_cannot_bypass_atomic_subscription_creation() {
-    let store = MemoryStore::default();
-    let record = GraphRuntime::new(graph())
-        .prepare("raw_dependency", Data(json!({})))
-        .unwrap();
-    let activation = record.frontier[0].clone();
-    let now = record.created_ms;
-    store.create(record).await.unwrap();
-    assert!(
-        store
-            .apply(
-                "raw_dependency",
-                StoreCommand::BindExport {
-                    activation_id: activation.clone(),
-                    subscription_id: "not-created".into(),
-                    now_ms: now
-                }
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        store.get("raw_dependency").await.unwrap().activations[&activation].status,
-        "ready"
-    );
-}

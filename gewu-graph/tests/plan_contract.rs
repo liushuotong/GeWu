@@ -23,7 +23,7 @@ fn plan() -> GraphPlan {
     serde_json::from_value(json!({
         "schema_version":1,"id":"counter","revision":1,"state_schema":{"id":"data","version":1},"entry":"work",
         "nodes":[{"id":"work","handler":{"id":"counter","version":1},"config":{"increment":2},"output":{"pointer":"/value","schema":{"type":"integer"}}}],
-        "edges":[["work","__end__"]],"exports":{"result":{"node":"work","pointer":"/value","schema":{"type":"integer"}}}
+        "edges":[["work","__end__"]]
     })).unwrap()
 }
 
@@ -36,16 +36,6 @@ fn registry(build: &str) -> BindingRegistry<Data> {
         NodeResult::Partial(json!({"value":state.0["value"].as_i64().unwrap_or(0)+ctx.config["increment"].as_i64().unwrap()}))
     }).unwrap();
     registry
-}
-
-#[test]
-fn circular_child_export_dependencies_are_rejected_before_any_execution() {
-    let child = plan();
-    let root: GraphPlan=serde_json::from_value(json!({"schema_version":1,"id":"cycle","revision":1,"state_schema":{"id":"data","version":1},"entry":"a","nodes":[{"id":"a","subgraph":child,"dependencies":[{"slot":"result","source":"b","port":"result","mode":"accepted"}]},{"id":"b","subgraph":child,"dependencies":[{"slot":"result","source":"a","port":"result","mode":"accepted"}]}]})).unwrap();
-    assert!(
-        root.validate_and_bind(&registry("cycle@1")).is_err(),
-        "a dependency cycle would wait forever before either child exists"
-    );
 }
 
 #[tokio::test]

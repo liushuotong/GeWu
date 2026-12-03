@@ -166,7 +166,7 @@ function renderResults(){
 function renderTeam(){
   $('team').replaceChildren();
   for(const node of data?.graph.nodes??[]){if(!node.agent.startsWith('@basic_agent'))continue;const item=text('article','');const button=text('button',node.id);button.onclick=()=>selectNode(node.id,{center:true});item.append(button,text('p',`${node.model??'Host default model'} · ${node.base??'build'}`));$('team').append(item);}
-  if(!$('team').childNodes.length)$('team').append(text('p','No agent nodes. Evaluation nodes run scripts; they are not team members.'));
+  if(!$('team').childNodes.length)$('team').append(text('p','No agent nodes. @script nodes run trusted host scripts (Linux only); they are not team members.'));
 }
 async function openTarget(next){
   clearError();if(target)remember();

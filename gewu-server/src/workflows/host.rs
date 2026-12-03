@@ -8,7 +8,7 @@ use gewu_core::{Agent, traits::Tool, types::PathEnforcement};
 use gewu_graph::runtime::NodeContext;
 use gewu_tools::{
     ImageLimits, SkillInfo,
-    workflow::{components::AgentParameters, evaluation::read_resource},
+    workflow::{components::AgentParameters, script::read_resource},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

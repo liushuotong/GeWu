@@ -175,8 +175,6 @@ fn binding(id: &str) -> BindingRef {
 
 fn node(id: &str, handler: &str, config: &Value) -> PlanNode {
     PlanNode {
-        settle_failure: false,
-        dependencies: Vec::new(),
         id: id.into(),
         handler: Some(binding(handler)),
         subgraph: None,
@@ -199,7 +197,6 @@ fn plan(id: &str, entry: &str, nodes: Vec<PlanNode>) -> GraphPlan {
         edges: vec![],
         joins: vec![],
         routes: vec![],
-        exports: BTreeMap::new(),
         max_steps: 2 * MAX_TASKS_PER_RUN + 3,
         run_policy: RunPolicy::default(),
     }

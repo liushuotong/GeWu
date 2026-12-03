@@ -44,7 +44,7 @@ async fn a_finished_workflow_publishes_once_to_its_initiating_session_and_persis
     let (sender, _) = tokio::sync::broadcast::channel(8);
     service.set_notification_sender(sender.clone());
     let mut completions = sender.subscribe();
-    let source = "schema_version: 1\nname: notify\nnodes:\n - id: score\n   uses: '@evaluation'\n   with: {interpreter: python3, script: quiet.py}\n";
+    let source = "schema_version: 1\nname: notify\nnodes:\n - id: score\n   uses: '@script'\n   with: {interpreter: python3, script: quiet.py}\n";
     tool.execute(
         serde_json::json!({"action":"submit","run_id":"notify-run","source":source}),
         &ToolContext::new("origin-session", "origin-message"),
@@ -87,7 +87,7 @@ async fn a_workflow_without_an_initiating_session_does_not_invent_a_recipient() 
     let (sender, _) = tokio::sync::broadcast::channel(8);
     service.set_notification_sender(sender.clone());
     let mut completions = sender.subscribe();
-    let source = "schema_version: 1\nname: headless\nnodes:\n - id: score\n   uses: '@evaluation'\n   with: {interpreter: python3, script: quiet.py}\n";
+    let source = "schema_version: 1\nname: headless\nnodes:\n - id: score\n   uses: '@script'\n   with: {interpreter: python3, script: quiet.py}\n";
     tool.execute(
         serde_json::json!({"action":"submit","run_id":"headless-run","source":source}),
         &ToolContext::new("", ""),

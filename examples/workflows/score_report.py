@@ -1,4 +1,4 @@
-"""Scoring is domain data: a negative score is still a successful evaluation."""
+"""Scoring is domain data: a negative score is still a successful script result."""
 
 import json
 import sys

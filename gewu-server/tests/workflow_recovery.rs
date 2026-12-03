@@ -1,10 +1,9 @@
 #![cfg(target_os = "linux")]
 
-use gewu_server::{
-    registry::ModelCatalog,
-    workflows::{WorkflowHost, WorkflowService},
-};
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+#[path = "support/workflow.rs"]
+mod support;
+use gewu_server::workflows::WorkflowService;
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::process::Command;
 
 async fn service(root: &Path) -> Arc<WorkflowService> {
@@ -16,19 +15,7 @@ async fn service(root: &Path) -> Arc<WorkflowService> {
         ))
         .await
         .unwrap();
-    let host = WorkflowHost::new(
-        pool.clone(),
-        ModelCatalog {
-            entries: Arc::new(BTreeMap::new()),
-            default: "unused".into(),
-        },
-        vec![],
-        Arc::new(BTreeMap::new()),
-        Default::default(),
-    );
-    WorkflowService::new(pool, root.join("work"), Arc::new(host))
-        .await
-        .unwrap()
+    support::service(pool, root.join("work")).await
 }
 
 fn spawn(root: &Path, resume: bool) -> tokio::process::Child {
@@ -81,11 +68,11 @@ async fn sigkill_resume_reuses_accepted_producer_and_cleans_the_interrupted_scri
 name: recovery
 nodes:
  - id: producer
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: produce.py}
    outputs: {report: {type: file, path: report.md, min_bytes: 1}}
  - id: waiting
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: wait.py}
    policy: {max_attempts: 2}
    inputs: {report: {from: producer.report}}
@@ -175,23 +162,23 @@ async fn sigkill_resume_inside_round_two_reuses_research_and_prior_review_state(
         "import json,os,sys,time\nfrom pathlib import Path\nx=json.load(sys.stdin)\ncandidate=Path(x['inputs']['candidate']['path']).read_text()\nr=Path(os.environ['GEWU_WORKFLOW_RECOVERY_ROOT'])\np=r/'review-count'\ncount=int(p.read_text().splitlines()[-1])+1 if p.exists() else 1\nwith p.open('a') as f: f.write(str(count)+'\\n')\nif candidate=='draft 1':\n review={'decision':'revise','feedback':'Add one source','issues':[{'id':'source','blocking':True,'message':'Cite a source'}]}\nelse:\n (r/'round-two-started').write_text(str(os.getpid()))\n while not (r/'release').exists(): time.sleep(0.02)\n review={'decision':'accept','feedback':'Complete','issues':[]}\nprint(json.dumps({'review':review}))",
     )
     .unwrap();
-    let source = r#"schema_version: 2
+    let source = r#"schema_version: 1
 name: recovery-loop
 entry: research
 timeout_ms: 60000
 max_steps: 64
 nodes:
  - id: research
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: research.py}
    outputs: {notes: {type: json, pointer: /notes}}
  - id: report
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: report.py}
    inputs: {notes: {from: research.notes}}
    outputs: {candidate: {type: file, path: report.md}}
  - id: review
-   uses: "@evaluation"
+   uses: "@script"
    with: {interpreter: python3, script: review.py}
    inputs: {candidate: {from: report.candidate}}
    outputs: {decision: {type: json, pointer: /review}}
@@ -315,7 +302,7 @@ async fn loop_recovery_worker() {
 async fn cancel_after_host_crash_still_drains_owned_script_resources() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("wait.py"),"import os,time\nfrom pathlib import Path\nr=Path(os.environ['GEWU_WORKFLOW_RECOVERY_ROOT'])\n(r/'wait-count').write_text(str(os.getpid()))\ntime.sleep(60)\nprint('{}')").unwrap();
-    std::fs::write(root.path().join("workflow.yaml"),"schema_version: 1\nname: cancel\nnodes:\n - id: wait\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: wait.py}\n   policy: {max_attempts: 2}\n").unwrap();
+    std::fs::write(root.path().join("workflow.yaml"),"schema_version: 1\nname: cancel\nnodes:\n - id: wait\n   uses: \"@script\"\n   with: {interpreter: python3, script: wait.py}\n   policy: {max_attempts: 2}\n").unwrap();
     let mut child = spawn(root.path(), false);
     until(|| {
         std::fs::read_to_string(root.path().join("wait-count"))
@@ -353,7 +340,7 @@ async fn resume_integrity_errors_are_visible_in_the_durable_run_view() {
     )
     .unwrap();
     std::fs::write(root.path().join("wait.py"),"import os,time\nfrom pathlib import Path\nr=Path(os.environ['GEWU_WORKFLOW_RECOVERY_ROOT'])\n(r/'wait-count').write_text(str(os.getpid()))\nwhile not (r/'release').exists(): time.sleep(0.02)\nprint('{}')").unwrap();
-    std::fs::write(root.path().join("workflow.yaml"),"schema_version: 1\nname: integrity\nnodes:\n - id: producer\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: produce.py}\n   outputs: {report: {type: file, path: report.md}}\n - id: wait\n   uses: \"@evaluation\"\n   with: {interpreter: python3, script: wait.py}\n   policy: {max_attempts: 2}\n").unwrap();
+    std::fs::write(root.path().join("workflow.yaml"),"schema_version: 1\nname: integrity\nnodes:\n - id: producer\n   uses: \"@script\"\n   with: {interpreter: python3, script: produce.py}\n   outputs: {report: {type: file, path: report.md}}\n - id: wait\n   uses: \"@script\"\n   with: {interpreter: python3, script: wait.py}\n   policy: {max_attempts: 2}\n").unwrap();
     let mut child = spawn(root.path(), false);
     until(|| root.path().join("wait-count").exists()).await;
     child.kill().await.unwrap();
@@ -405,7 +392,7 @@ async fn cold_cancellation_does_not_require_the_missing_execution_interpreter() 
     std::fs::copy("/bin/sh", &interpreter).unwrap();
     std::fs::write(root.path().join("wait.sh"),"printf '%s' \"$$\" >\"$GEWU_WORKFLOW_RECOVERY_ROOT/wait-count\"\nwhile [ ! -f \"$GEWU_WORKFLOW_RECOVERY_ROOT/release\" ]; do sleep 0.02; done\nprintf '{}\\n'\n").unwrap();
     let source = format!(
-        "schema_version: 1\nname: missing-interpreter\nnodes:\n - id: wait\n   uses: \"@evaluation\"\n   with: {{interpreter: {}, script: wait.sh}}\n   policy: {{max_attempts: 2}}\n",
+        "schema_version: 1\nname: missing-interpreter\nnodes:\n - id: wait\n   uses: \"@script\"\n   with: {{interpreter: {}, script: wait.sh}}\n   policy: {{max_attempts: 2}}\n",
         serde_json::to_string(&interpreter).unwrap()
     );
     std::fs::write(root.path().join("workflow.yaml"), source).unwrap();
