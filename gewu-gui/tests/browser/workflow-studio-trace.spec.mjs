@@ -47,7 +47,7 @@ edges: [[brief,analyst_web],[brief,analyst_repo],[analyst_web,reporter],[analyst
 `);
     await page.goto(fixture.url);
     const message=page.getByRole('textbox',{name:'Message',exact:true});
-    await message.fill('call workflow {"action":"apply","workflow_id":"observable","source_path":"team.yaml","expected_revision":0}');await message.press('Enter');
+    await message.fill('call workflow {"action":"apply","workflow_id":"observable","source_path":"team.yaml","expected_revision":0}');await page.getByRole('button',{name:/^Send/}).click();
     await page.getByRole('button',{name:'Open workflow',exact:true}).click();
     const studio=page.frameLocator('iframe[title="Workflow Studio"]');
     await studio.locator('[data-node-id="analyst_web"]').click();
