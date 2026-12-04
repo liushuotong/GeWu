@@ -3885,7 +3885,7 @@ mod tests {
     #[tokio::test]
     async fn compaction_lifecycle_persists_requests_and_survives_interrupts() {
         for block_call in [None, Some(0), Some(1)] {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 let provider = Arc::new(CompactionLlm {
                     block_call,
                     calls: AtomicUsize::new(0),

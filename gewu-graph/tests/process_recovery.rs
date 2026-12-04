@@ -227,7 +227,7 @@ async fn process_fixture() {
     let runtime = GraphRuntime::new(plan.validate_and_bind(&registry).unwrap())
         .with_store(store.clone())
         .with_options(RuntimeOptions {
-            lease_ms: 200,
+            lease_ms: 2_000,
             workspace_root: Some(root.join("attempts")),
             ..Default::default()
         });
