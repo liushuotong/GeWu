@@ -108,6 +108,22 @@ is rejected while a turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 
+### YAML workflows
+
+Write, review and share agent workflows as readable YAML—or ask the Build agent
+to author one. A single `schema_version: 1` composes `@basic_agent` and `@script`
+nodes into parallel branches and bounded review/revise loops. Workflow Studio
+shows the graph, inputs, rounds and public activity before and during execution.
+
+Start with `gewu workflow describe` and
+`gewu workflow check examples/workflows/review-loop.yaml` against a running server.
+Ask the Build agent to create/show a workflow, or open the bundled **Workflow
+Studio** in Preview to inspect, check and explicitly run an exact revision.
+Scripts/validators require Linux and run trusted host code, not a sandbox.
+The CLI, chat and Studio share checked execution, accepted-output handoff,
+cancellation and same-build recovery. See the [workflow guide](docs/workflows.md)
+for the zero-model quickstart, six-node team example and complete authoring contract.
+
 ### Application plugins
 
 Open **PREVIEW** in the right sidebar to manage application plugins, view their

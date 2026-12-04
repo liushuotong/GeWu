@@ -102,6 +102,18 @@ pub enum HostAction {
         view_id: String,
         summary: String,
     },
+    Workflow {
+        view_id: String,
+        view_epoch: u64,
+        workflow: crate::workflow::WorkflowAction,
+    },
+    SelectWorkflow {
+        view_id: String,
+        view_epoch: u64,
+        target: crate::workflow::WorkflowTarget,
+        #[serde(default)]
+        node_id: Option<String>,
+    },
     Resource {
         instance_id: String,
         resource: ResourceRef,

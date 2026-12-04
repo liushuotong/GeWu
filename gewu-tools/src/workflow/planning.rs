@@ -148,7 +148,7 @@ fn template_nodes(state: &WorkflowState) -> BTreeMap<String, NodeTemplateData> {
         .collect()
 }
 
-fn render_item(item: &serde_json::Value) -> String {
+pub(super) fn render_item(item: &serde_json::Value) -> String {
     match item {
         serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),

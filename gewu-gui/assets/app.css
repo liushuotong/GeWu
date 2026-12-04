@@ -2122,6 +2122,11 @@ body {
   caret-color: var(--accent);
 }
 
+.wf-target-card { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin: 8px 0; }
+.wf-target-card [data-workflow-state] { color: var(--text-dim); font-size: 12px; }
+.wf-target-card [data-workflow-thumbnail] { overflow: auto; max-height: 240px; }
+.wf-target-card .wf-svg { width: 100%; height: auto; min-width: 0; }
+
 .prompt::placeholder {
   color: var(--text-faint);
   font-family: var(--mono);
@@ -2297,6 +2302,9 @@ body {
   animation: toast-in 0.18s var(--ease);
   overflow-wrap: anywhere;
 }
+
+.toast.completion { border-color: var(--accent); cursor: pointer; text-align: left; }
+.toast.completion.failed { border-color: var(--warn); }
 
 .toast.leaving {
   opacity: 0;

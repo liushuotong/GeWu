@@ -435,6 +435,7 @@ impl OpenAIProvider {
                 tool_name: _,
                 content,
                 media: _,
+                ..
             } => {
                 // Media is NOT appended here: a user message between tool
                 // messages breaks the `assistant(tool_calls) → tool` contiguity
@@ -1178,6 +1179,7 @@ impl AnthropicProvider {
                 tool_name: _,
                 content,
                 media,
+                ..
             } => {
                 let mut blocks: Vec<ContentBlock> = Vec::new();
                 blocks.push(ContentBlock::ToolResult {
@@ -1702,6 +1704,7 @@ mod tests {
                 &[
                     restored.clone(),
                     Message::Tool {
+                        invocation_id: None,
                         tool_call_id: "call-1".into(),
                         tool_name: Some("read".into()),
                         content: "result".into(),
@@ -1796,6 +1799,7 @@ mod tests {
                 &[
                     restored.clone(),
                     Message::Tool {
+                        invocation_id: None,
                         tool_call_id: "call-1".into(),
                         tool_name: Some("read".into()),
                         content: "result".into(),
@@ -1927,6 +1931,7 @@ mod tests {
         // flushes deferred media after the run of tool messages ends.
         let provider = OpenAIProvider::new("test-key", "gpt-4");
         let msg = Message::Tool {
+            invocation_id: None,
             tool_call_id: "call_1".to_string(),
             tool_name: Some("read_file".to_string()),
             content: "{\"type\":\"media\"}".to_string(),
@@ -1953,6 +1958,7 @@ mod tests {
         // Through build_typed, two adjacent tool messages with media must
         // keep their tool messages contiguous, with media flushed after.
         let tool2 = Message::Tool {
+            invocation_id: None,
             tool_call_id: "call_2".to_string(),
             tool_name: Some("read_file".to_string()),
             content: "second".to_string(),
@@ -2177,6 +2183,7 @@ mod tests {
     fn convert_message_tool_simple() {
         let provider = OpenAIProvider::new("test-key", "gpt-4");
         let msg = Message::Tool {
+            invocation_id: None,
             tool_call_id: "call_1".to_string(),
             tool_name: Some("get_weather".to_string()),
             content: "{\"temp\":72}".to_string(),
@@ -2263,6 +2270,7 @@ mod tests {
     fn anthropic_convert_message_tool_result() {
         let provider = AnthropicProvider::new("test-key", "claude-3-5-sonnet");
         let msg = Message::Tool {
+            invocation_id: None,
             tool_call_id: "toolu_1".to_string(),
             tool_name: Some("websearch".to_string()),
             content: "Search results".to_string(),

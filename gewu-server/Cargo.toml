@@ -9,6 +9,7 @@ gewu-core = { path = "../gewu-core" }
 gewu-providers = { path = "../gewu-providers" }
 gewu-protocol = { path = "../gewu-protocol" }
 gewu-tools = { path = "../gewu-tools" }
+gewu-graph = { path = "../gewu-graph", features = ["sqlite"] }
 gewu-storage = { path = "../gewu-storage" }
 anyhow = "1.0"
 axum = { version = "0.8", features = ["ws"] }

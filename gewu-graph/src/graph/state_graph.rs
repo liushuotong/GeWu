@@ -1,8 +1,12 @@
 use crate::graph::constants::{END, START};
+use crate::graph::execution::TaskResult;
+use crate::runtime::{GraphRuntime, NodeContext, NodePolicy, RunPolicy};
 use crate::state::State;
+use crate::validation::{OutputContract, OutputValidator, ValidationReceipt};
 use futures::Stream;
 use futures::StreamExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::marker::Send as StdSend;
 use std::pin::Pin;
@@ -11,11 +15,29 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 /// The boxed async node handler shared behind the graph's nodes.
-type SharedNodeHandler<S> =
-    Arc<dyn Fn(S) -> Pin<Box<dyn Future<Output = NodeResult<S>> + StdSend>> + Send + Sync>;
+type SharedNodeHandler<S> = Arc<
+    dyn Fn(S, NodeContext) -> Pin<Box<dyn Future<Output = NodeResult<S>> + StdSend>> + Send + Sync,
+>;
 
-const MAX_SUBGRAPH_DEPTH: usize = 10;
 const DEFAULT_MAX_STEPS: usize = 1000;
+
+pub(crate) type CleanupHandler = Arc<
+    dyn Fn(NodeContext) -> Pin<Box<dyn Future<Output = Result<(), NodeError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub(crate) fn candidate_value<S: State>(
+    result: &TaskResult<S>,
+) -> Result<serde_json::Value, GraphError> {
+    match result {
+        TaskResult::Node(NodeResult::Partial(update)) => serde_json::to_value(update),
+        TaskResult::Node(NodeResult::Send(sends)) => serde_json::to_value(sends),
+        TaskResult::Subgraph(state) => serde_json::to_value(state),
+        _ => serde_json::to_value(serde_json::Value::Null),
+    }
+    .map_err(|e| GraphError::ExecutionError(e.to_string()))
+}
 
 /// Errors that can occur during graph execution.
 #[derive(Error, Debug)]
@@ -57,14 +79,15 @@ pub enum GraphError {
 /// to send to that node. When a node returns `NodeResult::Send`, the graph
 /// will execute the target node with the provided state in parallel with
 /// other operations.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(bound = "S: State")]
 pub struct GraphSend<S: State>(pub String, pub S);
 
 /// A structured node failure.
 ///
 /// Carries a machine-readable code so a caller can decide whether to retry,
 /// and never conflates a failed step with a successful empty result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeError {
     /// Stable error code, for example `BACKEND_UNAVAILABLE`.
     pub code: String,
@@ -87,7 +110,8 @@ impl NodeError {
 /// The result returned by a node's handler function.
 ///
 /// NodeResult determines how the graph execution proceeds:
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound = "S: State")]
 pub enum NodeResult<S: State> {
     /// Update the current state with partial values.
     /// The graph will merge this partial state into the running state
@@ -177,33 +201,13 @@ pub enum StreamOutput<S: State> {
 }
 
 #[derive(Clone, Debug)]
-struct WaitingEdge {
-    sources: HashSet<String>,
-    target: String,
-}
-
-#[derive(Clone, Debug)]
-struct ScheduledTask<S: State> {
-    id: String,
-    node: String,
-    input: S,
-    path: Vec<usize>,
+pub(super) struct WaitingEdge {
+    pub sources: HashSet<String>,
+    pub target: String,
 }
 
 #[derive(Debug)]
-enum TaskResult<S: State> {
-    Node(NodeResult<S>),
-    Subgraph(S),
-}
-
-#[derive(Debug)]
-struct TaskOutcome<S: State> {
-    task: ScheduledTask<S>,
-    result: TaskResult<S>,
-}
-
-#[derive(Debug)]
-enum ExecutionEvent<S: State> {
+pub(crate) enum ExecutionEvent<S: State> {
     Value(S),
     Update {
         node: String,
@@ -254,8 +258,12 @@ impl StreamWriter {
 #[derive(Clone)]
 pub struct NodeHandler<S: State> {
     name: String,
-    handler: SharedNodeHandler<S>,
-    subgraph: Option<Box<CompiledGraph<S>>>,
+    pub(crate) handler: SharedNodeHandler<S>,
+    pub(crate) subgraph: Option<Box<CompiledGraph<S>>>,
+    pub(crate) validators: Vec<Arc<dyn OutputValidator>>,
+    pub(crate) policy: NodePolicy,
+    pub(crate) cleanup: Option<CleanupHandler>,
+    pub(crate) config: serde_json::Value,
 }
 
 impl<S: State + std::fmt::Debug> std::fmt::Debug for NodeHandler<S> {
@@ -274,16 +282,28 @@ impl<S: State + 'static> NodeHandler<S> {
         F: Fn(S) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = NodeResult<S>> + Send + 'static,
     {
+        Self::with_context(name, move |state, _| handler(state))
+    }
+
+    pub fn with_context<F, Fut>(name: &str, handler: F) -> Self
+    where
+        F: Fn(S, NodeContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = NodeResult<S>> + Send + 'static,
+    {
         let handler = Arc::new(handler);
-        let wrapper: SharedNodeHandler<S> = Arc::new(move |state: S| {
+        let wrapper: SharedNodeHandler<S> = Arc::new(move |state: S, context| {
             let h = handler.clone();
-            Box::pin(async move { h(state).await })
+            Box::pin(async move { h(state, context).await })
                 as Pin<Box<dyn Future<Output = NodeResult<S>> + StdSend>>
         });
         Self {
             name: name.to_string(),
             handler: wrapper,
             subgraph: None,
+            validators: Vec::new(),
+            policy: NodePolicy::default(),
+            cleanup: None,
+            config: serde_json::Value::Null,
         }
     }
 
@@ -293,7 +313,7 @@ impl<S: State + 'static> NodeHandler<S> {
     /// with the provided state and return the subgraph's final state
     /// as a partial update.
     pub fn with_subgraph(subgraph: CompiledGraph<S>) -> Self {
-        let wrapper: SharedNodeHandler<S> = Arc::new(move |_: S| {
+        let wrapper: SharedNodeHandler<S> = Arc::new(move |_: S, _| {
             Box::pin(async move { NodeResult::map_partial(S::Partial::default()) })
                 as Pin<Box<dyn Future<Output = NodeResult<S>> + StdSend>>
         });
@@ -301,7 +321,63 @@ impl<S: State + 'static> NodeHandler<S> {
             name: subgraph.entry_point.clone().unwrap_or_default(),
             handler: wrapper,
             subgraph: Some(Box::new(subgraph)),
+            validators: Vec::new(),
+            policy: NodePolicy::default(),
+            cleanup: None,
+            config: serde_json::Value::Null,
         }
+    }
+
+    pub(crate) async fn validate(
+        &self,
+        result: &TaskResult<S>,
+        context: &NodeContext,
+    ) -> Result<Vec<ValidationReceipt>, NodeError> {
+        if self.validators.is_empty() || matches!(result, TaskResult::Node(NodeResult::Fail(_))) {
+            return Ok(Vec::new());
+        }
+        let candidate = match result {
+            TaskResult::Node(NodeResult::Partial(update)) => serde_json::to_value(update),
+            TaskResult::Node(NodeResult::Send(sends)) => serde_json::to_value(sends),
+            TaskResult::Subgraph(state) => serde_json::to_value(state),
+            _ => {
+                return Err(NodeError::new(
+                    "OUTPUT_VALIDATION",
+                    "Custom events do not satisfy an output contract",
+                    true,
+                ));
+            }
+        }
+        .map_err(|e| NodeError::new("OUTPUT_VALIDATION", e.to_string(), false))?;
+        let mut receipts = Vec::new();
+        for validator in &self.validators {
+            let receipt = validator
+                .validate(&candidate, context)
+                .await
+                .map_err(|violations| {
+                    NodeError::new(
+                        "OUTPUT_VALIDATION",
+                        serde_json::to_string(&violations).unwrap_or_default(),
+                        violations.iter().all(|v| v.retryable),
+                    )
+                })?;
+            let value = candidate.clone();
+            let root = context.output_dir.clone().unwrap_or_default();
+            let receipt = tokio::task::spawn_blocking(move || {
+                if receipt.validator.is_empty() {
+                    return Err(GraphError::ExecutionError(
+                        "Validator identity is empty".into(),
+                    ));
+                }
+                receipt.verify(&value, &root)?;
+                Ok(receipt)
+            })
+            .await
+            .map_err(|e| NodeError::new("OUTPUT_VALIDATION", e.to_string(), false))?
+            .map_err(|e| NodeError::new("OUTPUT_VALIDATION", e.to_string(), false))?;
+            receipts.push(receipt);
+        }
+        Ok(receipts)
     }
 }
 
@@ -325,7 +401,7 @@ impl<S: State + std::fmt::Debug> std::fmt::Debug for ConditionalEdge<S> {
 /// StateGraph provides a fluent API for defining graph structure:
 #[derive(Debug)]
 pub struct StateGraph<S: State> {
-    nodes: HashMap<String, NodeHandler<S>>,
+    pub(super) nodes: HashMap<String, NodeHandler<S>>,
     edges: HashSet<(String, String)>,
     conditional_edges: HashMap<String, Vec<ConditionalEdge<S>>>,
     entry_point: Option<String>,
@@ -387,12 +463,73 @@ impl<S: State + 'static> StateGraph<S> {
         self
     }
 
+    /// Adds an attempt-aware handler without changing the legacy handler API.
+    pub fn add_node_with_context<F, Fut>(&mut self, name: &str, handler: F) -> &mut Self
+    where
+        F: Fn(S, NodeContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = NodeResult<S>> + Send + 'static,
+    {
+        self.nodes
+            .insert(name.into(), NodeHandler::with_context(name, handler));
+        self
+    }
+
+    pub fn set_output_contract(
+        &mut self,
+        name: &str,
+        contract: OutputContract,
+    ) -> Result<&mut Self, GraphError> {
+        self.add_output_validator(name, Arc::new(contract.bind()?))
+    }
+
+    pub fn add_output_validator(
+        &mut self,
+        name: &str,
+        validator: Arc<dyn OutputValidator>,
+    ) -> Result<&mut Self, GraphError> {
+        self.nodes
+            .get_mut(name)
+            .ok_or_else(|| GraphError::NodeNotFound(name.into()))?
+            .validators
+            .push(validator);
+        Ok(self)
+    }
+
+    pub fn set_node_policy(
+        &mut self,
+        name: &str,
+        policy: NodePolicy,
+    ) -> Result<&mut Self, GraphError> {
+        policy.validate()?;
+        self.nodes
+            .get_mut(name)
+            .ok_or_else(|| GraphError::NodeNotFound(name.into()))?
+            .policy = policy;
+        Ok(self)
+    }
+
+    pub fn set_node_cleanup<F, Fut>(
+        &mut self,
+        name: &str,
+        cleanup: F,
+    ) -> Result<&mut Self, GraphError>
+    where
+        F: Fn(NodeContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), NodeError>> + Send + 'static,
+    {
+        self.nodes
+            .get_mut(name)
+            .ok_or_else(|| GraphError::NodeNotFound(name.into()))?
+            .cleanup = Some(Arc::new(move |context| Box::pin(cleanup(context))));
+        Ok(self)
+    }
+
     /// Adds a node that executes a compiled subgraph.
     ///
     /// When this node is executed, it will invoke the subgraph with the
     /// current state and use the subgraph's result as its output.
     ///
-    /// Note: Subgraphs are NOT supported in `invoke_parallel()` and will panic.
+    /// Nested graphs share admission without holding a parent worker slot.
     pub fn add_subgraph_node(&mut self, name: &str, subgraph: CompiledGraph<S>) -> &mut Self {
         let mut handler = NodeHandler::with_subgraph(subgraph);
         handler.name = name.to_string();
@@ -527,6 +664,10 @@ impl<S: State + 'static> StateGraph<S> {
             entry_point: self.entry_point.clone(),
             waiting_edges: self.waiting_edges.clone(),
             max_steps: self.max_steps,
+            binding: None,
+            manifest: None,
+            input_schema: None,
+            run_policy: None,
         }
     }
 }
@@ -538,15 +679,27 @@ impl<S: State + 'static> StateGraph<S> {
 /// and share across async tasks.
 #[derive(Debug, Clone)]
 pub struct CompiledGraph<S: State> {
-    nodes: HashMap<String, NodeHandler<S>>,
+    pub(crate) nodes: HashMap<String, NodeHandler<S>>,
     edges: HashSet<(String, String)>,
     conditional_edges: HashMap<String, Vec<ConditionalEdge<S>>>,
-    entry_point: Option<String>,
-    waiting_edges: Vec<WaitingEdge>,
-    max_steps: usize,
+    pub(super) entry_point: Option<String>,
+    pub(super) waiting_edges: Vec<WaitingEdge>,
+    pub(crate) max_steps: usize,
+    pub(crate) binding: Option<String>,
+    pub(crate) manifest: Option<serde_json::Value>,
+    pub(crate) input_schema: Option<Arc<jsonschema::Validator>>,
+    pub(crate) run_policy: Option<RunPolicy>,
 }
 
 impl<S: State + 'static> CompiledGraph<S> {
+    pub fn binding_fingerprint(&self) -> Option<&str> {
+        self.binding.as_deref()
+    }
+
+    pub fn binding_manifest(&self) -> Option<&serde_json::Value> {
+        self.manifest.as_ref()
+    }
+
     /// Synchronously invokes the graph with the given input state.
     ///
     /// This is a convenience method that wraps `ainvoke` with `block_on`.
@@ -575,230 +728,14 @@ impl<S: State + 'static> CompiledGraph<S> {
         self.execute_with_sink(input, depth, |_| {}).await
     }
 
-    async fn execute_with_sink<F>(
-        &self,
-        input: S,
-        depth: usize,
-        mut emit: F,
-    ) -> Result<S, GraphError>
+    async fn execute_with_sink<F>(&self, input: S, depth: usize, emit: F) -> Result<S, GraphError>
     where
         F: FnMut(ExecutionEvent<S>) + Send,
     {
-        if depth > MAX_SUBGRAPH_DEPTH {
-            return Err(GraphError::SubgraphDepthLimitExceeded(MAX_SUBGRAPH_DEPTH));
-        }
-
-        let entry = self.entry_point.clone().ok_or(GraphError::NoEntryPoint)?;
-        let mut current_state = input;
-        let mut tasks = vec![ScheduledTask {
-            id: uuid::Uuid::new_v4().to_string(),
-            node: entry,
-            input: current_state.clone(),
-            path: vec![0],
-        }];
-        let mut barrier_arrivals = vec![HashSet::<String>::new(); self.waiting_edges.len()];
-        let mut step = 0;
-
-        emit(ExecutionEvent::Value(current_state.clone()));
-
-        while !tasks.is_empty() {
-            if step >= self.max_steps {
-                return Err(GraphError::StepLimitExceeded(self.max_steps));
-            }
-            step += 1;
-            tasks.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.node.cmp(&b.node)));
-
-            let mut futures = Vec::with_capacity(tasks.len());
-            let current_tasks = std::mem::take(&mut tasks);
-            for task in current_tasks {
-                let handler = self
-                    .nodes
-                    .get(&task.node)
-                    .cloned()
-                    .ok_or_else(|| GraphError::NodeNotFound(task.node.clone()))?;
-                emit(ExecutionEvent::TaskStart {
-                    id: task.id.clone(),
-                    name: task.node.clone(),
-                });
-
-                futures.push(async move {
-                    let result = if let Some(subgraph) = handler.subgraph {
-                        let state =
-                            Box::pin(subgraph.ainvoke_internal(task.input.clone(), depth + 1))
-                                .await?;
-                        TaskResult::Subgraph(state)
-                    } else {
-                        TaskResult::Node((handler.handler)(task.input.clone()).await)
-                    };
-                    Ok::<_, GraphError>(TaskOutcome { task, result })
-                });
-            }
-
-            let outcomes = futures::future::join_all(futures)
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
-
-            struct CompletedTask<S: State> {
-                task: ScheduledTask<S>,
-                local_state: S,
-                sends: Option<Vec<GraphSend<S>>>,
-            }
-
-            let mut updates = Vec::new();
-            let mut branches = Vec::new();
-            let mut completed = Vec::new();
-            let mut failures: Vec<(String, NodeError)> = Vec::new();
-
-            for outcome in outcomes {
-                let task = outcome.task;
-                match outcome.result {
-                    TaskResult::Node(NodeResult::Partial(update)) => {
-                        let local_state = task.input.merge(update.clone());
-                        emit(ExecutionEvent::Update {
-                            node: task.node.clone(),
-                            update: update.clone(),
-                        });
-                        emit(ExecutionEvent::TaskEnd {
-                            id: task.id.clone(),
-                            name: task.node.clone(),
-                            result: update.clone(),
-                        });
-                        updates.push(update);
-                        completed.push(CompletedTask {
-                            task,
-                            local_state,
-                            sends: None,
-                        });
-                    }
-                    TaskResult::Node(NodeResult::Send(sends)) => {
-                        emit(ExecutionEvent::TaskEnd {
-                            id: task.id.clone(),
-                            name: task.node.clone(),
-                            result: S::Partial::default(),
-                        });
-                        completed.push(CompletedTask {
-                            local_state: task.input.clone(),
-                            task,
-                            sends: Some(sends),
-                        });
-                    }
-                    TaskResult::Node(NodeResult::Custom(data)) => {
-                        emit(ExecutionEvent::Custom {
-                            node: task.node.clone(),
-                            data,
-                        });
-                        emit(ExecutionEvent::TaskEnd {
-                            id: task.id.clone(),
-                            name: task.node.clone(),
-                            result: S::Partial::default(),
-                        });
-                        completed.push(CompletedTask {
-                            local_state: task.input.clone(),
-                            task,
-                            sends: None,
-                        });
-                    }
-                    TaskResult::Subgraph(branch) => {
-                        emit(ExecutionEvent::TaskEnd {
-                            id: task.id.clone(),
-                            name: task.node.clone(),
-                            result: S::Partial::default(),
-                        });
-                        branches.push(branch.clone());
-                        completed.push(CompletedTask {
-                            task,
-                            local_state: branch,
-                            sends: None,
-                        });
-                    }
-                    TaskResult::Node(NodeResult::Fail(error)) => {
-                        emit(ExecutionEvent::TaskFailed {
-                            id: task.id.clone(),
-                            name: task.node.clone(),
-                            error: error.clone(),
-                        });
-                        failures.push((task.node, error));
-                    }
-                }
-            }
-
-            // Peers that already finished in this superstep keep their events,
-            // but a failed node never schedules its downstream.
-            if let Some((node, error)) = failures.into_iter().next() {
-                return Err(GraphError::NodeFailed {
-                    node,
-                    code: error.code,
-                    message: error.message,
-                    retryable: error.retryable,
-                });
-            }
-
-            current_state = current_state.merge_many(updates);
-            for branch in branches {
-                current_state = current_state.merge_branch(branch);
-            }
-            emit(ExecutionEvent::Value(current_state.clone()));
-
-            let mut push_tasks = Vec::new();
-            let mut pull_targets = BTreeMap::<String, Vec<usize>>::new();
-
-            for completed_task in completed {
-                if let Some(sends) = completed_task.sends {
-                    for (index, GraphSend(target, input)) in sends.into_iter().enumerate() {
-                        if !self.nodes.contains_key(&target) {
-                            return Err(GraphError::NodeNotFound(target));
-                        }
-                        let mut path = completed_task.task.path.clone();
-                        path.push(index);
-                        push_tasks.push(ScheduledTask {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            node: target,
-                            input,
-                            path,
-                        });
-                    }
-                    continue;
-                }
-
-                for (index, target) in self
-                    .get_outgoing_edges(&completed_task.task.node, &completed_task.local_state)
-                    .into_iter()
-                    .enumerate()
-                {
-                    if target == END || target.is_empty() {
-                        continue;
-                    }
-                    let mut path = completed_task.task.path.clone();
-                    path.push(index);
-                    pull_targets.entry(target).or_insert(path);
-                }
-
-                for (index, waiting_edge) in self.waiting_edges.iter().enumerate() {
-                    if waiting_edge.sources.contains(&completed_task.task.node) {
-                        barrier_arrivals[index].insert(completed_task.task.node.clone());
-                        if barrier_arrivals[index] == waiting_edge.sources {
-                            pull_targets
-                                .entry(waiting_edge.target.clone())
-                                .or_insert_with(|| completed_task.task.path.clone());
-                            barrier_arrivals[index].clear();
-                        }
-                    }
-                }
-            }
-
-            for (node, path) in pull_targets {
-                tasks.push(ScheduledTask {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    node,
-                    input: current_state.clone(),
-                    path,
-                });
-            }
-            tasks.extend(push_tasks);
-        }
-
-        Ok(current_state)
+        GraphRuntime::new(self.clone())
+            .with_store(Arc::new(crate::store::memory::MemoryStore::transient()))
+            .invoke_with_sink(input, depth, emit)
+            .await
     }
 
     /// Returns a stream of state values as the graph executes.
@@ -923,7 +860,7 @@ impl<S: State + 'static> CompiledGraph<S> {
     ///
     /// Combines regular edges with conditional edges, evaluating all
     /// conditions to build the list of nodes to execute next.
-    fn get_outgoing_edges(&self, node_name: &str, state: &S) -> Vec<String> {
+    pub(super) fn get_outgoing_edges(&self, node_name: &str, state: &S) -> Vec<String> {
         let mut outgoing = Vec::new();
 
         for (start, end) in &self.edges {

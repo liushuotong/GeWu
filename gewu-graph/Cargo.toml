@@ -3,6 +3,9 @@ name = "gewu-graph"
 version = "0.1.1"
 edition = "2024"
 
+[features]
+sqlite = ["dep:sqlx"]
+
 [dependencies]
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
@@ -16,8 +19,16 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 gewu-core = { path = "../gewu-core" }
 schemars = "0.8"
 uuid = { version = "1.0", features = ["v4"] }
+jsonschema = { version = "0.46", default-features = false }
+sha2 = "0.10"
+tokio-util = "0.7"
+sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tokio-test = "0.4"
 tokio-stream = "0.1"
 anyhow = "1.0"
+tempfile = "3"

@@ -31,6 +31,33 @@ pub(crate) async fn lock_file_async(path: PathBuf) -> Result<File> {
     tokio::task::spawn_blocking(move || lock_file(&path)).await?
 }
 
+/// `flock` belongs to the open file description, and a forked child inherits
+/// that description until it execs. A lock taken immediately after ours was
+/// released can therefore look busy even with no real contender. Retry briefly
+/// before reporting contention.
+fn try_lock_soon(file: &File, shared: bool) -> Result<(), std::fs::TryLockError> {
+    let mut last = None;
+    for attempt in 0..50 {
+        let result = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let would_block = matches!(error, std::fs::TryLockError::WouldBlock);
+                last = Some(error);
+                if !would_block || attempt == 49 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+    Err(last.expect("try_lock runs at least once"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeIdentity {
@@ -236,7 +263,7 @@ impl StateStore {
     pub(crate) fn lock_plugin_mutation(&self, plugin: &str) -> Result<File> {
         ensure_component(plugin)?;
         let lock = open_lock(&self.root.join("locks/plugins").join(plugin))?;
-        lock.try_lock().with_context(|| {
+        try_lock_soon(&lock, false).with_context(|| {
             format!("another installation operation is already running for {plugin}")
         })?;
         Ok(lock)
@@ -258,8 +285,7 @@ impl StateStore {
             .and_then(Path::to_str)
             .context("invalid generation package path")?;
         let lock = self.generation_lock(plugin, generation)?;
-        lock.try_lock_shared()
-            .context("plugin generation is being removed")?;
+        try_lock_soon(&lock, true).context("plugin generation is being removed")?;
         ensure!(
             package.is_dir(),
             "plugin generation was removed; reload installed plugins"
@@ -269,7 +295,7 @@ impl StateStore {
 
     fn lock_retired_generation(&self, plugin: &str, generation: &str) -> Result<File> {
         let lock = self.generation_lock(plugin, generation)?;
-        lock.try_lock()
+        try_lock_soon(&lock, false)
             .context("plugin generation is in use; close it before removing")?;
         Ok(lock)
     }
@@ -571,4 +597,24 @@ pub(crate) fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transiently_inherited_plugin_lock_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let held = open_lock(&dir.path().join("locks/plugins/demo")).unwrap();
+        held.try_lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(held);
+        });
+        let lock = store.lock_plugin_mutation("demo").unwrap();
+        drop(lock);
+        release.join().unwrap();
+    }
 }

@@ -60,7 +60,80 @@ pub struct ProcessScope {
     cleaned: bool,
 }
 
+/// Persist before releasing work to the child; never recover by PID alone.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessReceipt {
+    pub session: u32,
+    pub start: u64,
+    pub boot_id: String,
+}
+
 impl ProcessScope {
+    pub fn receipt(&self) -> io::Result<ProcessReceipt> {
+        #[cfg(target_os = "linux")]
+        return Ok(ProcessReceipt {
+            session: self.session,
+            start: linux::stat(self.session)?.start,
+            boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?,
+        });
+        #[cfg(not(target_os = "linux"))]
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Durable process ownership requires Linux",
+        ))
+    }
+
+    pub async fn recover(receipt: &ProcessReceipt, timeout: Duration) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if receipt.boot_id != std::fs::read_to_string("/proc/sys/kernel/random/boot_id")? {
+                return Ok(());
+            }
+            match linux::stat(receipt.session) {
+                Ok(info)
+                    if info.start == receipt.start
+                        && info.session == receipt.session
+                        && receipt.start > 0 => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Process identity changed; refusing recovery signal",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if !linux::remaining(receipt.session, false)? {
+                        return Ok(());
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Session leader is absent; remaining resource ownership cannot be proved",
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+            let until = tokio::time::Instant::now() + timeout;
+            while linux::remaining(receipt.session, true)? {
+                if tokio::time::Instant::now() >= until {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Recovered session did not exit",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (receipt, timeout);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Durable process ownership requires Linux",
+            ))
+        }
+    }
+
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         command.kill_on_drop(true);
         #[cfg(target_os = "linux")]
@@ -183,7 +256,7 @@ mod linux {
         pub group: u32,
         pub session: u32,
         pub dead: bool,
-        start: u64,
+        pub(super) start: u64,
     }
 
     pub(super) fn stat(pid: u32) -> io::Result<Stat> {

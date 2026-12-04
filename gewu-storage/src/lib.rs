@@ -43,6 +43,8 @@
 //! SqliteMemory maintains an in-memory cache of messages for fast access
 //! during a session. writes are immediately persisted to the database.
 
+pub mod workflows;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use gewu_core::traits::{Memory, SessionStateStore};
@@ -1111,6 +1113,7 @@ mod tests {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         let mut memory = SqliteMemory::new(pool.clone(), "compact".into()).await?;
         let original = Message::Tool {
+            invocation_id: None,
             tool_call_id: "call".into(),
             tool_name: None,
             content: "original".repeat(10_000),

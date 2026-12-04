@@ -1,0 +1,10 @@
+{
+  "apiVersion":"gewu.plugin/v1",
+  "id":"gewu-workflow-studio",
+  "version":"0.1.0",
+  "title":"Workflow Studio",
+  "scope":"workspace",
+  "backend":{"connector":"gewu-stdio","config":{"entry":"bin/studio"}},
+  "settingsSchema":{"type":"object","additionalProperties":false},
+  "views":[{"id":"studio","title":"Workflow Studio","kind":"webview","placement":"main","resourceTypes":["gewu.workflow"],"entry":"web/index.html","stateSchema":{"type":"object","properties":{"target":{"type":"object"},"focusNode":{"type":["string","null"]},"views":{"type":"object"},"libraryClosed":{"type":"boolean"},"follow":{"type":"boolean"},"inspectorTab":{"type":"string","enum":["Overview","Prompt","Inputs","Attempts"]}},"additionalProperties":false}}]
+}

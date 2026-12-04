@@ -951,6 +951,39 @@ impl GuiSession {
         tab_tx: &mpsc::UnboundedSender<TabEvent>,
     ) -> Result<()> {
         match msg {
+            ClientMsg::Workflow {
+                tab,
+                request,
+                workflow,
+            } => {
+                let workspace = self
+                    .workspace
+                    .tab(tab)
+                    .map(|t| t.workspace.clone())
+                    .unwrap_or_else(|| "cwd".into());
+                let response = match self.admin_client().await {
+                    Ok(client) => client.workflow(workspace, workflow).await,
+                    Err(error) => Err(error),
+                };
+                let (mut result, error) = match response {
+                    Ok(result) => (Some(result), None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                if let Some(result) = &mut result {
+                    crate::workflow::enrich_canvas(result);
+                }
+                let graph = result.as_ref().and_then(crate::workflow::authoring_graph);
+                send_msg(
+                    sender,
+                    &ServerMsg::Workflow {
+                        request,
+                        result,
+                        graph,
+                        error,
+                    },
+                )
+                .await?;
+            }
             ClientMsg::Plugin {
                 tab,
                 request,
@@ -1016,6 +1049,7 @@ impl GuiSession {
                         .plugin(ws.clone(), plugin)
                         .await
                         .map_err(anyhow::Error::from)?;
+                    crate::workflow::enrich_canvas(&mut result);
                     if marketplace {
                         result["appOriginReady"] = self.apps.frame_source().is_some().into();
                     }
@@ -1980,6 +2014,7 @@ impl GuiSession {
         let mut collapsed = None;
         // Run id to refresh in the zoom panel after this event.
         let mut zoom_run = None;
+        let mut workflow_completions: Vec<ServerMsg> = Vec::new();
         // Decide the throttle before borrowing the tab below.
         let stream_due = self.stream_update_due(event.tab_id);
 
@@ -2019,6 +2054,21 @@ impl GuiSession {
                                 );
                                 workflows_changed = true;
                             }
+                            ServerMessage::WorkflowCompleted {
+                                notification_id,
+                                run_id,
+                                outcome,
+                                summary,
+                                loops,
+                                ..
+                            } => workflow_completions.push(ServerMsg::WorkflowCompleted {
+                                tab: Some(event.tab_id),
+                                notification_id,
+                                run_id,
+                                outcome,
+                                summary,
+                                loops,
+                            }),
                             _ => {}
                         }
                     }
@@ -2171,6 +2221,21 @@ impl GuiSession {
                         }
                     }
                 }
+                Some(Ok(ServerMessage::WorkflowCompleted {
+                    notification_id,
+                    run_id,
+                    outcome,
+                    summary,
+                    loops,
+                    ..
+                })) => workflow_completions.push(ServerMsg::WorkflowCompleted {
+                    tab: Some(event.tab_id),
+                    notification_id,
+                    run_id,
+                    outcome,
+                    summary,
+                    loops,
+                }),
                 Some(Ok(ServerMessage::WorkflowProgress { run, .. })) => {
                     // Live workflow state: re-render the start card's whole
                     // group with the new node colors. If the start card's
@@ -2243,6 +2308,9 @@ impl GuiSession {
             }
         }
 
+        for message in workflow_completions {
+            let _ = send_msg(sender, &message).await;
+        }
         if let Some(run_id) = zoom_run {
             let html = self
                 .workspace
@@ -2587,6 +2655,7 @@ mod tests {
 
     fn tool(tool: &str, output: Option<&str>) -> Block {
         Block::Tool {
+            invocation_id: None,
             question: None,
             tool: tool.into(),
             input: String::new(),

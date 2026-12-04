@@ -235,12 +235,16 @@ impl PluginHost {
                 tracing::warn!(plugin = %id, %error, "installed plugin is blocked");
             }
         }
-        let marketplace_root = builtin::marketplace_root();
-        if marketplace_root.is_dir() {
-            let package = package::Package::read(&marketplace_root)
-                .context("bundled Marketplace plugin is invalid")?;
+        for (id, root) in [
+            (builtin::MARKETPLACE_ID, builtin::marketplace_root()),
+            (builtin::STUDIO_ID, builtin::studio_root()?),
+        ] {
+            if id == builtin::MARKETPLACE_ID && !root.is_dir() {
+                continue;
+            }
+            let package = package::Package::read(&root).context("bundled plugin is invalid")?;
             let entry = PluginEntry {
-                package: marketplace_root,
+                package: root,
                 enabled: true,
                 settings: Default::default(),
                 workspace_settings: Default::default(),
@@ -250,8 +254,8 @@ impl PluginHost {
             host.entries
                 .get_mut()
                 .unwrap()
-                .insert(builtin::MARKETPLACE_ID.into(), (entry, Some(package)));
-            host.protected.insert(builtin::MARKETPLACE_ID.into());
+                .insert(id.into(), (entry, Some(package)));
+            host.protected.insert(id.into());
         }
         Ok(host)
     }

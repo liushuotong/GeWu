@@ -135,6 +135,24 @@ pub struct AskBuilder<'a> {
 }
 
 impl Client {
+    pub async fn workflow(
+        &self,
+        workspace: impl Into<String>,
+        action: gewu_protocol::workflow::WorkflowAction,
+    ) -> Result<serde_json::Value> {
+        match self
+            .request(
+                ClientRequest::workflow(self.next_correlation_id(), action)
+                    .with_workspace(workspace),
+            )
+            .await?
+        {
+            ServerMessage::Workflow { result, .. } => Ok(result),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workflow")),
+        }
+    }
+
     /// Observe this session across turn boundaries until the connection closes.
     pub async fn watch_session(&self, session_id: impl Into<String>) -> Result<AskStream> {
         let request = ClientRequest::subscribe_session(self.next_correlation_id(), session_id);

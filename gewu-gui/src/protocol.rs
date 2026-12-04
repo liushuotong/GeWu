@@ -23,6 +23,11 @@ pub struct TabInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
+    Workflow {
+        tab: u64,
+        request: u64,
+        workflow: gewu_protocol::workflow::WorkflowAction,
+    },
     Plugin {
         tab: u64,
         request: u64,
@@ -191,6 +196,21 @@ pub struct UploadedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// A durable workflow completion, independent of the current turn.
+    WorkflowCompleted {
+        tab: Option<u64>,
+        notification_id: String,
+        run_id: String,
+        outcome: String,
+        summary: String,
+        loops: serde_json::Value,
+    },
+    Workflow {
+        request: u64,
+        result: Option<serde_json::Value>,
+        graph: Option<String>,
+        error: Option<String>,
+    },
     Plugin {
         request: u64,
         result: Option<serde_json::Value>,

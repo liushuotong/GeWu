@@ -175,7 +175,8 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   throw Error(`GeWu fixture could not start:\n${output}`);
   };
   try { await ready(); } catch (error) { await close(); throw error; }
-  const restart=async()=>{
+  const restart=async({crash=false}={})=>{
+    if(crash && server.exitCode===null && server.signalCode===null) {const exited=once(server,'exit');server.kill('SIGKILL');await exited;}
     await stop();
     guiChild=undefined;
     server=serve();
