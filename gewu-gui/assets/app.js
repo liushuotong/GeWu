@@ -677,6 +677,11 @@ import {panelHost} from './panels.mjs';
       case "session_sidebar":
         setSessionSidebarHtml(message.html);
         break;
+      case "session_history":
+        document.getElementById("session-history")?.remove();
+        if (message.html) el.app.insertAdjacentHTML("beforeend", message.html);
+        document.querySelector('#session-history button')?.focus();
+        break;
       case "transcript":
         state.loadingEarlier = false;
         setTranscript(message.html, false);
@@ -1188,7 +1193,9 @@ import {panelHost} from './panels.mjs';
     // Escape inside a question form must not interrupt the ask that is
     // waiting for it.
     if (event.key === "Escape" && event.target.closest(".question-form")) return;
-    if (event.key === "Escape" && !el.workflowZoom.classList.contains("hidden")) {
+    if (event.key === "Escape" && document.getElementById("session-history")) {
+      document.getElementById("session-history").remove();
+    } else if (event.key === "Escape" && !el.workflowZoom.classList.contains("hidden")) {
       send({ op: "close_workflow_zoom" });
     } else if (event.key === "Escape" && !el.filePreview.classList.contains("hidden")) {
       send({ op: "close_preview" });
@@ -1648,6 +1655,10 @@ import {panelHost} from './panels.mjs';
       setSessionsOpen(false, true);
       return;
     }
+    if (event.target.closest("[data-session-history]")) {
+      send({ op: "open_session_history" });
+      return;
+    }
     if (event.target.closest("[data-session-new]")) {
       send({ op: "open_tab" });
       return;
@@ -1705,6 +1716,16 @@ import {panelHost} from './panels.mjs';
   });
 
   el.app.addEventListener("click", (event) => {
+    if (event.target.closest("[data-session-history-close]")) {
+      document.getElementById("session-history")?.remove();
+      return;
+    }
+    const reopen = event.target.closest("[data-session-reopen]");
+    if (reopen) {
+      document.getElementById("session-history")?.remove();
+      send({ op: "reopen_session", session_id: reopen.dataset.sessionReopen });
+      return;
+    }
     const closeNewSession = event.target.closest("[data-new-session-close]");
     if (closeNewSession) {
       send({ op: "close_workspace_browser" });

@@ -80,8 +80,8 @@ credential when one is configured.
 Running turns belong to the upstream server, not the browser connection.
 Closing or refreshing the browser detaches without interrupting work; opening
 the GUI again restores the saved transcript and subscribes to active turns.
-Stop explicitly cancels a turn; closing a session cancels and deletes
-that session. Turns do not survive an agent-server restart.
+Stop explicitly cancels a turn; closing a session cancels its current turn and
+closes the view, keeping its transcript. Turns do not survive a server restart.
 
 Active-turn reconnect history is limited to 16 MiB; exceeding it cancels the
 turn. Turns also have a one-hour execution limit. These are currently fixed
@@ -93,8 +93,8 @@ falling back to the short session id or `new`. Each session has its own
 upstream connection, so an ask can keep streaming while you work in another.
 **Open workspace** at the top of the left sidebar opens the workspace picker;
 choosing a directory starts a fresh session there. `×` next to a session closes
-it **and permanently deletes that session from the server's store**, with no
-confirmation. Subagent sessions spawned by the `task` tool are not listed:
+its view without deleting saved history. **Session history** in the sidebar
+header reopens the same conversation and workspace. Subagent sessions spawned by the `task` tool are not listed:
 they belong to the conversation that launched them and are deleted together
 with it. Subagents cannot spawn further subagents.
 

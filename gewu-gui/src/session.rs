@@ -1434,6 +1434,60 @@ impl GuiSession {
                 self.close_tab(tab).await;
                 self.send_active_full(sender).await?;
             }
+            ClientMsg::OpenSessionHistory => {
+                let sessions = self.admin_client().await?.list_sessions().await?;
+                let open = self
+                    .workspace
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.model.session_id.clone())
+                    .collect::<Vec<_>>();
+                send_msg(
+                    sender,
+                    &ServerMsg::SessionHistory {
+                        html: view::session_history_html(&sessions, &open),
+                    },
+                )
+                .await?;
+            }
+            ClientMsg::ReopenSession { session_id } => {
+                if let Some(id) = self
+                    .workspace
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.model.session_id.as_deref() == Some(&session_id))
+                    .map(|tab| tab.id)
+                {
+                    self.workspace.switch_to_id(id);
+                } else {
+                    let admin = self.admin_client().await?;
+                    let messages = admin.get_session(&session_id).await?;
+                    let agent = admin
+                        .list_sessions()
+                        .await?
+                        .into_iter()
+                        .find(|summary| summary.session_id == session_id)
+                        .map(|summary| summary.agent);
+                    let info = admin.info_for_session(&session_id).await?;
+                    let id = self.workspace.open_session(&session_id, &messages);
+                    let tab = self.workspace.tab_mut(id).expect("opened");
+                    if let Some(agent) = agent {
+                        tab.agent = agent;
+                    }
+                    tab.workspace = info.active_workspace;
+                    tab.model_label = self.model_label.clone();
+                    self.closed_workspaces.remove(&tab.workspace);
+                    for workspace in info.workspaces {
+                        if !self.workspaces.iter().any(|root| root.id == workspace.id) {
+                            self.workspaces.push(workspace);
+                        }
+                    }
+                    self.ensure_client(id).await?;
+                    self.observe(id, session_id, true).await?;
+                }
+                self.refresh_tree_cache().await?;
+                self.send_active_full(sender).await?;
+            }
             ClientMsg::CloseWorkspace { workspace } => {
                 let active = self.workspace.active_id();
                 let tabs = self.workspace.close_workspace(&workspace);
@@ -1924,29 +1978,9 @@ impl GuiSession {
         }
     }
 
-    /// Close a tab: stop any running ask, release its connection, delete the
-    /// session from the store, then remove the tab. If deletion fails the tab
-    /// stays open with an error note.
+    /// Stop the current turn and close its view, not its saved history.
     async fn close_tab(&mut self, tab_id: u64) {
         self.stop_tab(tab_id).await;
-
-        let session_id = self
-            .workspace
-            .tab(tab_id)
-            .and_then(|tab| tab.model.session_id.clone());
-        if let Some(session_id) = session_id {
-            let deleted = match self.admin_client().await {
-                Ok(admin) => admin.delete_session(&session_id).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = deleted {
-                if let Some(tab) = self.workspace.tab_mut(tab_id) {
-                    tab.model.note(format!("could not delete session: {e}"));
-                }
-                return;
-            }
-        }
-
         self.workspace.close(tab_id);
         self.ensure_blank_tab();
     }

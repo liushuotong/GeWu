@@ -1426,6 +1426,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_a_session_keeps_it_reopenable() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (upstream, mut ops) = spawn_recorded_fake_upstream().await;
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            })
+            .await;
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+                .await
+                .unwrap();
+            let initial = next_json(&mut ws).await["active"].as_u64().unwrap();
+            ws.send(WsMessage::text(
+                json!({"op":"ask","tab":initial,"prompt":"hello"}).to_string(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                let value = next_json(&mut ws).await;
+                if value["type"] == "tabs"
+                    && value["tabs"][0]["session_id"] == "sess-1"
+                    && value["tabs"][0]["busy"] == false
+                {
+                    break;
+                }
+            }
+            ws.send(WsMessage::text(
+                json!({"op":"close_tab","tab":initial}).to_string(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                let value = next_json(&mut ws).await;
+                if value["type"] == "tabs" {
+                    assert!(value["tabs"][0]["session_id"].is_null(), "{value}");
+                    break;
+                }
+            }
+            while let Ok(op) = ops.try_recv() {
+                assert_ne!(op, "delete_session");
+            }
+            ws.send(WsMessage::text(
+                r#"{"op":"reopen_session","session_id":"sess-1"}"#,
+            ))
+            .await
+            .unwrap();
+            loop {
+                let value = next_json(&mut ws).await;
+                assert_ne!(value["type"], "error", "{value}");
+                if value["type"] == "tabs" {
+                    assert!(
+                        value["tabs"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tab| tab["session_id"] == "sess-1")
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("closing a session must not delete its history");
+    }
+
+    #[tokio::test]
     async fn upload_files_refreshes_tree_and_notifies() {
         let upstream = spawn_fake_upstream().await;
         let addr = spawn_gui(AppState {

@@ -109,9 +109,13 @@ pub enum ClientMsg {
     },
     /// Open a fresh session in a new tab.
     OpenTab,
-    /// Close a tab and delete its stored session.
+    /// Close a view, keeping its saved session.
     CloseTab {
         tab: u64,
+    },
+    OpenSessionHistory,
+    ReopenSession {
+        session_id: String,
     },
     CloseWorkspace {
         workspace: String,
@@ -218,7 +222,9 @@ pub enum ServerMsg {
         session_id: Option<String>,
     },
     /// Replace only the tool panel; leave transcript and sidebar tabs intact.
-    Tools { html: String },
+    Tools {
+        html: String,
+    },
     /// Full initial state: tabs, active tab, transcript, status and sidebar HTML.
     Snapshot {
         tabs: Vec<TabInfo>,
@@ -229,16 +235,31 @@ pub enum ServerMsg {
         session_sidebar: String,
     },
     /// Tab bar state changed (open/close/switch/busy marker).
-    Tabs { tabs: Vec<TabInfo>, active: u64 },
+    Tabs {
+        tabs: Vec<TabInfo>,
+        active: u64,
+    },
     /// Replace the workspace-grouped session sidebar.
-    SessionSidebar { html: String },
+    SessionSidebar {
+        html: String,
+    },
+    SessionHistory {
+        html: String,
+    },
     /// Replace the active transcript with freshly rendered HTML.
-    Transcript { html: String },
+    Transcript {
+        html: String,
+    },
     /// Prepend older rendered blocks to the active transcript.
-    TranscriptPrepend { html: String },
+    TranscriptPrepend {
+        html: String,
+    },
     /// Replace one tool card in the active transcript (`first` is its run's
     /// starting block index).
-    ToolCard { first: usize, html: String },
+    ToolCard {
+        first: usize,
+        html: String,
+    },
     /// Append a fresh tool card at the end of the transcript (start of a new
     /// tool run). `assistant` optionally carries the preceding assistant
     /// block's index and final Markdown body, converting it out of its
@@ -249,14 +270,25 @@ pub enum ServerMsg {
         assistant: Option<(usize, String)>,
     },
     /// Append one rendered block at the end of the transcript.
-    BlockAppend { index: usize, html: String },
+    BlockAppend {
+        index: usize,
+        html: String,
+    },
     /// Replace one rendered block in place (whole `.block` node).
-    BlockReplace { index: usize, html: String },
+    BlockReplace {
+        index: usize,
+        html: String,
+    },
     /// Replace one streaming block's rendered Markdown body in place
     /// (throttled to roughly ten updates per second).
-    StreamingBody { index: usize, html: String },
+    StreamingBody {
+        index: usize,
+        html: String,
+    },
     /// Replace the status line.
-    Status { html: String },
+    Status {
+        html: String,
+    },
     /// An error to surface in the floating alert box. `key` makes repeats
     /// of the same failure update one entry in place instead of stacking;
     /// connection-level rejections before a session exists are unkeyed.
@@ -279,25 +311,42 @@ pub enum ServerMsg {
         delay_secs: u64,
     },
     /// A non-error notification to surface as a toast.
-    Notice { message: String },
+    Notice {
+        message: String,
+    },
     /// Replace the rendered file tree.
-    FileTree { html: String },
+    FileTree {
+        html: String,
+    },
     /// Show or replace the server-side workspace browser.
-    WorkspaceBrowser { html: String },
+    WorkspaceBrowser {
+        html: String,
+    },
     /// Show the workspace picker used before creating a new session tab.
-    WorkspacePicker { html: String },
+    WorkspacePicker {
+        html: String,
+    },
     /// Close the server-side workspace browser/picker.
     CloseWorkspaceBrowser,
     /// Show the requested file preview.
-    FilePreview { html: String },
+    FilePreview {
+        html: String,
+    },
     /// A ready-to-use download URL (a short-lived same-origin ticket).
-    DownloadReady { url: String },
+    DownloadReady {
+        url: String,
+    },
     /// A ready-to-use HTML preview URL (a short-lived same-origin ticket).
-    PreviewReady { url: String },
+    PreviewReady {
+        url: String,
+    },
     /// Close the file preview overlay.
     ClosePreview,
     /// Show or refresh the workflow graph zoom panel.
-    WorkflowZoom { run_id: String, html: String },
+    WorkflowZoom {
+        run_id: String,
+        html: String,
+    },
     /// Close the workflow graph zoom panel.
     CloseWorkflowZoom,
 }
