@@ -186,6 +186,16 @@ pub enum Op {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Observation {
+    Subagents {
+        cursor: Option<i64>,
+    },
+    Subagent {
+        child_session_id: String,
+        cursor: Option<i64>,
+    },
+    SubagentLive {
+        child_session_id: String,
+    },
     Bash {
         job_id: String,
         #[serde(default)]
@@ -203,6 +213,13 @@ pub struct BashDetachResult {
     pub job_id: Option<String>,
     pub outcome: String,
     pub status: BashJobStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub session_id: String,
+    pub profile: String,
+    pub model: Option<String>,
 }
 
 /// One file attached to an [`Op::Ask`].

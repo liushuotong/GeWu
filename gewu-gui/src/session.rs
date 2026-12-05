@@ -1562,7 +1562,9 @@ impl GuiSession {
                 let value = result.unwrap_or_else(
                     |error| serde_json::json!({"status":"unavailable","error":error.to_string()}),
                 );
-                let follow = value["status"] == "running";
+                let follow = value["status"] == "running"
+                    || value["running"] == true
+                    || value["live"]["running"] == true;
                 send_msg(
                     sender,
                     &ServerMsg::Observation {

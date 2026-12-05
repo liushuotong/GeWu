@@ -674,6 +674,15 @@ import {panelHost} from './panels.mjs';
         if (message.tab !== state.active) { closeObservation(); break; }
         observation.tab = message.tab;
         observation.busy = false;
+        if (observation.query.kind === 'subagent_live') {
+          const live = document.querySelector('#observation [data-subagent-live]');
+          if (!live) { closeObservation(); break; }
+          live.innerHTML = message.html;
+          observation.follow = message.follow;
+          if (message.follow) observationTimer = setTimeout(pollObservation, 450);
+          else requestObservation({kind:'subagent',child_session_id:observation.query.child_session_id,cursor:subagentCursor},{tab:observation.tab});
+          break;
+        }
         const old = document.getElementById('observation');
         const scroll = old?.querySelector('pre')?.scrollTop || 0;
         const focus = document.activeElement?.dataset.observe;
@@ -683,6 +692,9 @@ import {panelHost} from './panels.mjs';
         if (panel?.querySelector('pre')) panel.querySelector('pre').scrollTop = scroll;
         if (focus) [...panel.querySelectorAll('[data-observe]')].find(button => button.dataset.observe === focus)?.focus();
         observation.query.stop = false;
+        if (observation.query.kind === 'subagent' && message.follow) {
+          observation.query = {kind:'subagent_live',child_session_id:observation.query.child_session_id};
+        }
         observation.follow = message.follow;
         if (message.follow) observationTimer = setTimeout(pollObservation, 450);
         break;
@@ -1274,6 +1286,8 @@ import {panelHost} from './panels.mjs';
   let observation = null;
   let observationTimer;
   let observationRequest = 0;
+  let observationFocus;
+  let subagentCursor = null;
 
   function syncLiveWork() {
     for (const button of el.transcript.querySelectorAll('[data-bash-detach]')) button.disabled = pendingDetach.has(`${button.dataset.tab}:${button.dataset.bashDetach}`);
@@ -1324,11 +1338,14 @@ import {panelHost} from './panels.mjs';
     clearTimeout(observationTimer);
     observation = null;
     document.getElementById('observation')?.remove();
+    if (observationFocus?.isConnected) observationFocus.focus();
+    observationFocus = null;
   }
 
   function requestObservation(query, target = {tab:state.active}) {
     clearTimeout(observationTimer);
     observation = {...target, query, request:++observationRequest, busy:true};
+    if (query.kind === 'subagent') subagentCursor = query.cursor ?? null;
     document.querySelectorAll('#observation [data-observe]').forEach(button => { button.disabled = true; });
     send({op:'observe', ...target, request:observation.request, query});
   }
@@ -1353,6 +1370,7 @@ import {panelHost} from './panels.mjs';
       pendingDetach.add(key); syncLiveWork();
       send({op:'bash_detach',tab:Number(detach.dataset.tab),invocation_id:detach.dataset.bashDetach});
     } else if (!inspect.disabled) {
+      if (!inspect.closest('#observation')) observationFocus = inspect;
       requestObservation(JSON.parse(inspect.dataset.observe), {tab:observation?.tab || state.active});
     }
   }, true);

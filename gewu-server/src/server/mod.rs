@@ -56,6 +56,7 @@ pub use protocol::{ClientRequest, Op, RequestError, ServerMessage};
 
 mod bash_jobs;
 mod download;
+mod subagents;
 
 /// Default bind address for all listeners.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -74,6 +75,7 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Shared server context handed to each connection handler.
 struct ServerState {
     bash_jobs: Arc<gewu_tools::bash_jobs::BashJobs>,
+    traces: Arc<gewu_tools::subagent_trace::TraceBook>,
     workflow_service: tokio::sync::OnceCell<Arc<crate::workflows::WorkflowService>>,
     bootstrap: Bootstrap,
     /// When set, connections must authenticate with an `auth` request
@@ -507,6 +509,7 @@ pub async fn serve(
     let (workflow_completed, completion_rx) = tokio::sync::broadcast::channel(64);
     let state = Arc::new(ServerState {
         bash_jobs: Default::default(),
+        traces: Default::default(),
         workflow_service: tokio::sync::OnceCell::new(),
         bootstrap,
         token,
@@ -825,6 +828,10 @@ impl ServerState {
         }
 
         let session_id = session_id.unwrap_or_else(crate::bootstrap::new_session_id);
+        anyhow::ensure!(
+            gewu_storage::subagent_depth(&self.bootstrap.pool, &session_id).await? == 0,
+            "subagent sessions must be inspected read-only or resumed through their owning task"
+        );
         // Serialize initialization so multiple observers share one agent.
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(&session_id) {
@@ -923,6 +930,7 @@ impl ServerState {
                 workflow_progress: Some(self.workflow_progress.clone()),
                 question_broker: Some(self.questions.clone()),
                 bash_jobs: Some(self.bash_jobs.clone()),
+                traces: Some(self.traces.clone()),
                 session_id: &session_id,
             },
             self.bootstrap.log_writer.clone(),
@@ -1057,56 +1065,7 @@ impl ServerState {
 /// Without this, the next LLM request would contain an assistant message
 /// with tool calls but no matching tool results, which providers reject.
 async fn patch_dangling_tool_calls(agent: &mut gewu_core::Agent) {
-    if agent.repair_interrupted_tools().await {
-        return;
-    }
-    let messages = agent.memory.messages();
-    let Some(last_assistant_index) = messages.iter().rposition(
-        |m| matches!(m, Message::Assistant { tool_calls: Some(calls), .. } if !calls.is_empty()),
-    ) else {
-        return;
-    };
-
-    let pending_ids: Vec<(String, Option<String>)> = match &messages[last_assistant_index] {
-        Message::Assistant {
-            tool_calls: Some(calls),
-            ..
-        } => calls
-            .iter()
-            .map(|c| (c.id.clone(), Some(c.function.name.clone())))
-            .collect(),
-        _ => return,
-    };
-
-    let answered: std::collections::HashSet<String> = messages[last_assistant_index + 1..]
-        .iter()
-        .filter_map(|m| match m {
-            Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
-            _ => None,
-        })
-        .collect();
-
-    let missing: Vec<(String, Option<String>)> = pending_ids
-        .into_iter()
-        .filter(|(id, _)| !answered.contains(id))
-        .collect();
-    if missing.is_empty() {
-        return;
-    }
-
-    for (tool_call_id, tool_name) in missing {
-        agent
-            .memory
-            .add_message(Message::Tool {
-                execution_link: None,
-                invocation_id: None,
-                tool_call_id,
-                tool_name,
-                content: "Interrupted by user before the tool result was recorded.".to_string(),
-                media: Vec::new(),
-            })
-            .await;
-    }
+    agent.repair_interrupted_tools().await;
 }
 
 /// Drop the user prompt of an aborted ask when it produced no output.
@@ -1376,6 +1335,9 @@ async fn handle_request(
             .map_err(|e| RequestError::Failed(e.to_string()))?;
     }
     match request.op {
+        Op::Observe(query) if !matches!(query, protocol::Observation::Bash { .. }) => {
+            subagents::observe(state, request.id, request.session_id, query).await
+        }
         op @ (Op::BashDetach { .. } | Op::Observe(_) | Op::ListBashJobs) => {
             bash_jobs::handle(state, session.as_ref(), request.id, request.session_id, op).await
         }
@@ -1653,6 +1615,7 @@ async fn handle_request(
                 workflow_progress: Some(state.workflow_progress.clone()),
                 question_broker: Some(state.questions.clone()),
                 bash_jobs: Some(state.bash_jobs.clone()),
+                traces: Some(state.traces.clone()),
                 session_id: &current.session_id,
             });
             let result = match replacement {
@@ -4558,6 +4521,21 @@ mod tests {
         assert!(state.bash_jobs.summaries("child").is_empty());
     }
 
+    #[tokio::test]
+    async fn ordinary_session_activation_cannot_bypass_task_ownership() {
+        let state = server_state_with(TestLlm::plain());
+        gewu_storage::record_subagent_session(&state.bootstrap.pool, "child", "parent", "explore")
+            .await
+            .unwrap();
+        assert!(
+            state
+                .get_or_create_session(&mut None, Some("child".into()), None)
+                .await
+                .is_err()
+        );
+        assert!(state.sessions.lock().await.get("child").is_none());
+    }
+
     fn server_state_with(provider: Arc<dyn gewu_core::traits::LlmProvider>) -> Arc<ServerState> {
         server_state_with_token(provider, None)
     }
@@ -4568,6 +4546,7 @@ mod tests {
     ) -> Arc<ServerState> {
         Arc::new(ServerState {
             bash_jobs: Default::default(),
+            traces: Default::default(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
                 workflow_max_concurrency: 4,
@@ -6125,6 +6104,7 @@ mod tests {
 
         let state = Arc::new(ServerState {
             bash_jobs: Default::default(),
+            traces: Default::default(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
                 workflow_max_concurrency: 4,

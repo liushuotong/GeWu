@@ -678,6 +678,22 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             escape(tab.model.session_id.as_deref().unwrap_or(""))
         );
     }
+    let child = match execution_link {
+        Some(gewu_protocol::ExecutionLink::Subagent(id)) => Some(id.as_str()),
+        None if tool == "task" => output
+            .and_then(|text| text.lines().next())
+            .and_then(|line| line.strip_prefix("task_id: ")),
+        _ => None,
+    };
+    if let Some(child) = child {
+        out.push_str(&crate::observation::button(
+            &gewu_protocol::Observation::Subagent {
+                child_session_id: child.into(),
+                cursor: None,
+            },
+            "View subagent",
+        ));
+    }
     if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
         let _ = writeln!(
             out,
@@ -1253,6 +1269,12 @@ fn selectable_effort(model: &ModelSummary, effort: &str) -> bool {
 pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     // Mode controls are rendered with status updates, including busy changes.
     let mut out = String::from("<div class=\"status-inner\">");
+    if tab.model.session_id.is_some() {
+        out.push_str(&crate::observation::button(
+            &gewu_protocol::Observation::Subagents { cursor: None },
+            "Subagents",
+        ));
+    }
     for mode in ["build", "plan"] {
         let _ = write!(
             out,

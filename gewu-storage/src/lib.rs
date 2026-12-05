@@ -145,6 +145,103 @@ async fn ensure_subagents(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// Page direct children without activating an agent or changing its history.
+pub async fn list_subagents(
+    pool: &SqlitePool,
+    parent: &str,
+    cursor: Option<i64>,
+    limit: u32,
+) -> Result<(Vec<gewu_protocol::SubagentSummary>, Option<i64>)> {
+    ensure_subagents(pool).await?;
+    ensure_models(pool).await?;
+    let limit = limit.clamp(1, 100) as usize;
+    let mut rows=sqlx::query("SELECT s.rowid,s.session_id,s.description,m.model FROM subagent_sessions s LEFT JOIN session_models m ON m.session_id=s.session_id WHERE s.parent_session_id=? AND s.rowid<? ORDER BY s.rowid DESC LIMIT ?")
+        .bind(parent).bind(cursor.unwrap_or(i64::MAX)).bind((limit+1) as i64).fetch_all(pool).await?;
+    let next = if rows.len() > limit {
+        rows.pop();
+        Some(rows[limit - 1].try_get(0)?)
+    } else {
+        None
+    };
+    let agents = rows
+        .iter()
+        .map(|row| {
+            Ok(gewu_protocol::SubagentSummary {
+                session_id: row.try_get(1)?,
+                profile: row.try_get(2)?,
+                model: row.try_get(3)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((agents, next))
+}
+
+pub async fn is_subagent_of(pool: &SqlitePool, owner: &str, child: &str) -> Result<bool> {
+    if owner == child {
+        return Ok(false);
+    }
+    ensure_subagents(pool).await?;
+    Ok(sqlx::query_scalar("WITH RECURSIVE ancestors(id) AS (SELECT parent_session_id FROM subagent_sessions WHERE session_id=? UNION SELECT s.parent_session_id FROM subagent_sessions s JOIN ancestors a ON s.session_id=a.id) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?)")
+        .bind(child).bind(owner).fetch_one(pool).await?)
+}
+
+pub async fn get_subagent(
+    pool: &SqlitePool,
+    owner: &str,
+    child: &str,
+    cursor: Option<i64>,
+    limit: u32,
+) -> Result<Option<(gewu_protocol::SubagentSummary, Vec<Message>, Option<i64>)>> {
+    if !is_subagent_of(pool, owner, child).await? {
+        return Ok(None);
+    }
+    ensure_models(pool).await?;
+    let row=sqlx::query("SELECT s.description,m.model FROM subagent_sessions s LEFT JOIN session_models m ON m.session_id=s.session_id WHERE s.session_id=?").bind(child).fetch_one(pool).await?;
+    let agent = gewu_protocol::SubagentSummary {
+        session_id: child.into(),
+        profile: row.try_get(0)?,
+        model: row.try_get(1)?,
+    };
+    if !memory_table_exists(pool).await? {
+        return Ok(Some((agent, Vec::new(), None)));
+    }
+    const BUDGET: usize = 4 * 1024 * 1024;
+    let limit = limit.clamp(1, 200) as usize;
+    // Inspect lengths first so fetch_all below cannot materialize an unbounded page.
+    let rows=sqlx::query("SELECT id,length(CAST(content AS BLOB)) FROM memory_messages WHERE session_id=? AND id<? ORDER BY id DESC LIMIT ?")
+        .bind(child).bind(cursor.unwrap_or(i64::MAX)).bind((limit+1) as i64).fetch_all(pool).await?;
+    let mut bytes = 0usize;
+    let mut lower = None;
+    let mut next = None;
+    for (index, row) in rows.iter().enumerate() {
+        let size = row.try_get::<i64, _>(1)? as usize;
+        let size = if size > BUDGET { 128 } else { size };
+        if index == limit || (lower.is_some() && bytes + size > BUDGET) {
+            next = lower;
+            break;
+        }
+        bytes += size;
+        lower = Some(row.try_get::<i64, _>(0)?);
+    }
+    let mut messages = Vec::new();
+    if let Some(lower) = lower {
+        let rows=sqlx::query("SELECT CASE WHEN length(CAST(content AS BLOB))<=4194304 THEN content END FROM memory_messages WHERE session_id=? AND id<? AND id>=? ORDER BY id ASC")
+            .bind(child).bind(cursor.unwrap_or(i64::MAX)).bind(lower).fetch_all(pool).await?;
+        for row in rows {
+            messages.push(match row.try_get::<Option<String>, _>(0)? {
+                Some(content) => serde_json::from_str(&content)?,
+                None => Message::Assistant {
+                    content: Some("[Message omitted: larger than 4 MiB]".into()),
+                    reasoning: None,
+                    replay: None,
+                    tool_calls: None,
+                },
+            });
+        }
+    }
+    Ok(Some((agent, messages, next)))
+}
+
 /// Record `session_id` as a subagent spawned by `parent_session_id`.
 ///
 /// Idempotent: resuming a task id keeps its original parent row.

@@ -5,6 +5,59 @@ use gewu_core::{
     traits::{LlmProvider, Memory, Tool},
     types::{AgentEvent, ExecutionLink, Message, ProviderEvent, ToolContext, ToolResult},
 };
+
+#[tokio::test]
+async fn restored_interrupted_tools_repair_repeated_provider_call_slots_before_resume() {
+    use gewu_core::types::{FunctionCall, ToolCall};
+    let memory = PausedMemory {
+        messages: vec![
+            Message::Assistant {
+                content: None,
+                reasoning: None,
+                replay: None,
+                tool_calls: Some(vec![
+                    ToolCall {
+                        id: "reused".into(),
+                        r#type: "function".into(),
+                        function: FunctionCall {
+                            name: "first".into(),
+                            arguments: "{}".into(),
+                        },
+                    },
+                    ToolCall {
+                        id: "reused".into(),
+                        r#type: "function".into(),
+                        function: FunctionCall {
+                            name: "second".into(),
+                            arguments: "{}".into(),
+                        },
+                    },
+                ]),
+            },
+            Message::Tool {
+                tool_call_id: "reused".into(),
+                invocation_id: None,
+                tool_name: Some("first".into()),
+                execution_link: None,
+                content: "saved".into(),
+                media: vec![],
+            },
+        ],
+        tool_writes: 2,
+        ..Default::default()
+    };
+    let mut agent = Agent::builder()
+        .llm(Arc::new(Provider(Mutex::new(0))))
+        .memory(Box::new(memory))
+        .build()
+        .unwrap();
+    assert!(agent.repair_interrupted_tools().await);
+    assert!(!agent.repair_interrupted_tools().await);
+    assert_eq!(agent.memory.messages().len(), 3);
+    assert!(
+        matches!(&agent.memory.messages()[2], Message::Tool {tool_name:Some(name),content,..} if name == "second" && content.contains("Interrupted"))
+    );
+}
 use serde_json::{Value, json};
 use std::{
     error::Error,

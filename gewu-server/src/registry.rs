@@ -69,6 +69,7 @@ pub struct ProfileInputs<'a> {
     /// subagents, workflow agents).
     pub question_broker: Option<Arc<QuestionBroker>>,
     pub bash_jobs: Option<Arc<gewu_tools::bash_jobs::BashJobs>>,
+    pub traces: Option<Arc<gewu_tools::subagent_trace::TraceBook>>,
     pub session_id: &'a str,
 }
 
@@ -290,6 +291,11 @@ impl SqliteAgentFactory {
             )
             .into());
         }
+        if let Some(child) = &resume
+            && !gewu_storage::is_subagent_of(&self.pool, parent_session, child).await?
+        {
+            return Err("Subagent not found in this session".into());
+        }
         let session_id = resume.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let (provider, context_limit) = if let Some(catalog) = &self.model_catalog {
             let selector = match gewu_storage::session_model(&self.pool, &session_id).await? {
@@ -398,6 +404,7 @@ impl SqliteAgentFactory {
             workflow_progress: self.workflow_progress.clone(),
             question_broker: None,
             bash_jobs: None,
+            traces: None,
             session_id: "",
         })?;
         let session_state =
@@ -525,7 +532,10 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
             );
             let workflows = workflow_manager(factory.clone(), workflow_progress.clone());
             vec![
-                Box::new(task_tool(factory, agents.clone(), policy.task_allowlist)),
+                Box::new(
+                    task_tool(factory, agents.clone(), policy.task_allowlist)
+                        .with_traces(inputs.traces.clone()),
+                ),
                 Box::new(WorkflowStartTool::new(workflows.clone())),
                 Box::new(WorkflowStatusTool::new(workflows.clone())),
                 Box::new(WorkflowCancelTool::new(workflows)),
@@ -675,6 +685,7 @@ fn build_custom_agent_tools(
         workflow_progress: inputs.workflow_progress.clone(),
         question_broker: None,
         bash_jobs: inputs.bash_jobs.clone(),
+        traces: None,
         session_id: inputs.session_id,
     })?;
     let tools: Vec<Arc<dyn Tool>> = match &entry.tools {
@@ -724,6 +735,7 @@ pub async fn create_agent(
         workflow_progress,
         question_broker,
         bash_jobs,
+        traces,
         session_id,
         working_directory,
     } = inputs;
@@ -746,6 +758,7 @@ pub async fn create_agent(
         workflow_progress,
         question_broker,
         bash_jobs,
+        traces,
         session_id,
     })?;
     let mut builder = Agent::builder()
@@ -811,6 +824,7 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         workflow_progress,
         question_broker,
         bash_jobs,
+        traces,
         session_id,
     } = inputs;
     let (registry, tools_arc) = build_tool_registry_and_list(&ProfileInputs {
@@ -828,6 +842,7 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         workflow_progress,
         question_broker,
         bash_jobs,
+        traces,
         session_id,
     })?;
 
@@ -934,6 +949,24 @@ mod tests {
                 .as_deref(),
             Some("new")
         );
+        assert!(
+            factory
+                .create("explore", Some(id.clone()), "another-parent")
+                .await
+                .is_err()
+        );
+        assert!(
+            !gewu_storage::is_subagent_of(&pool, "another-parent", &id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            gewu_storage::session_model(&pool, &id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
         gewu_storage::set_session_model(&pool, "parent", "old")
             .await
             .unwrap();
@@ -1029,6 +1062,7 @@ mod tests {
             workflow_progress: None,
             question_broker: None,
             bash_jobs: None,
+            traces: None,
             session_id,
         }
     }

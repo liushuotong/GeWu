@@ -790,6 +790,53 @@ impl Agent {
 
     /// Repairs original call slots after the ask future is dropped.
     pub async fn repair_interrupted_tools(&mut self) -> bool {
+        if self.active_batch.is_empty() {
+            let messages = self.memory.messages();
+            let Some(index) = messages.iter().rposition(|message| matches!(message, Message::Assistant { tool_calls:Some(calls),.. } if !calls.is_empty())) else { return false; };
+            let Message::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } = &messages[index]
+            else {
+                unreachable!()
+            };
+            let mut answered: Vec<_> = messages[index + 1..]
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Tool {
+                        tool_call_id,
+                        tool_name,
+                        ..
+                    } => Some((tool_call_id, tool_name, false)),
+                    _ => None,
+                })
+                .collect();
+            let missing: Vec<_> = calls
+                .iter()
+                .filter(|call| {
+                    if let Some((_, _, used)) = answered.iter_mut().find(|(id, name, used)| {
+                        !*used
+                            && **id == call.id
+                            && name.as_ref().is_none_or(|name| name == &call.function.name)
+                    }) {
+                        *used = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+            self.active_batch = missing
+                .into_iter()
+                .map(|call| PendingToolCall {
+                    call,
+                    invocation_id: None,
+                    link: Default::default(),
+                    recorded: false,
+                })
+                .collect();
+        }
         let batch = std::mem::take(&mut self.active_batch);
         let had_batch = !batch.is_empty();
         for entry in batch.into_iter().filter(|entry| !entry.recorded) {

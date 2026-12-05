@@ -320,6 +320,7 @@ async fn run(cli: RunArgs) -> Result<()> {
             workflow_progress: None,
             question_broker: None,
             bash_jobs: None,
+            traces: None,
             session_id: &session_id,
         },
         boot.log_writer,

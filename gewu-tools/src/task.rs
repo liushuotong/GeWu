@@ -124,6 +124,7 @@ pub struct TaskTool {
     description: String,
     /// Subagent types this tool may launch; enforced in `execute`.
     allowed: Vec<String>,
+    traces: Option<Arc<crate::subagent_trace::TraceBook>>,
 }
 
 #[derive(Deserialize)]
@@ -186,7 +187,12 @@ impl TaskTool {
             factory,
             description,
             allowed,
+            traces: None,
         }
+    }
+    pub fn with_traces(mut self, traces: Option<Arc<crate::subagent_trace::TraceBook>>) -> Self {
+        self.traces = traces;
+        self
     }
 }
 
@@ -232,6 +238,17 @@ impl Tool for TaskTool {
             )
             .await
             .map_err(|e| format!("Failed to create agent: {}", e))?;
+        let trace = self
+            .traces
+            .as_ref()
+            .map(|book| book.start(&session_id, &ctx.message_id))
+            .transpose();
+        ctx.link_execution(gewu_core::types::ExecutionLink::Subagent(
+            session_id.clone(),
+        ));
+        let trace = trace?;
+        agent.set_tool_abort(ctx.abort.clone());
+        agent.repair_interrupted_tools().await;
 
         use futures_util::StreamExt;
         let mut stream = Box::pin(agent.ask(&input.prompt));
@@ -252,32 +269,37 @@ impl Tool for TaskTool {
                 ));
             }
             match event_result {
-                Ok(event) => match event {
-                    AgentEvent::ContentDelta { delta } => {
-                        result.push_str(&delta);
+                Ok(event) => {
+                    if let Some(trace) = &trace {
+                        trace.event(&event);
                     }
-                    AgentEvent::ToolStart {
-                        tool, input: args, ..
-                    } => {
-                        let status = format!(
-                            "{} — {}: {}",
-                            format_elapsed(started_at.elapsed()),
-                            tool,
-                            summarize_tool_input(&tool, &args)
-                        );
-                        if last_status.as_deref() != Some(status.as_str()) {
-                            ctx.report_progress(&status);
-                            last_status = Some(status);
+                    match event {
+                        AgentEvent::ContentDelta { delta } => {
+                            result.push_str(&delta);
                         }
+                        AgentEvent::ToolStart {
+                            tool, input: args, ..
+                        } => {
+                            let status = format!(
+                                "{} — {}: {}",
+                                format_elapsed(started_at.elapsed()),
+                                tool,
+                                summarize_tool_input(&tool, &args)
+                            );
+                            if last_status.as_deref() != Some(status.as_str()) {
+                                ctx.report_progress(&status);
+                                last_status = Some(status);
+                            }
+                        }
+                        AgentEvent::Finish { response } => {
+                            result = response;
+                        }
+                        AgentEvent::Error { error } => {
+                            return Err(format!("Agent execution failed: {}", error).into());
+                        }
+                        _ => {}
                     }
-                    AgentEvent::Finish { response } => {
-                        result = response;
-                    }
-                    AgentEvent::Error { error } => {
-                        return Err(format!("Agent execution failed: {}", error).into());
-                    }
-                    _ => {}
-                },
+                }
                 Err(e) => return Err(format!("Agent stream failed: {}", e).into()),
             }
         }
@@ -304,6 +326,24 @@ fn format_elapsed(elapsed: std::time::Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn task_links_its_child_even_when_the_child_fails() {
+        let tool = make_tool(Arc::new(MockFactory::new(vec![ProviderEvent::Error {
+            error: "failed review".into(),
+        }])));
+        let ctx = ToolContext::new("parent", "invocation");
+        assert!(
+            tool.execute(args("review", "explore", None), &ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *ctx.execution_link.lock().unwrap(),
+            Some(gewu_core::types::ExecutionLink::Subagent(
+                "fresh-session".into()
+            ))
+        );
+    }
     use super::*;
     use futures_util::stream::BoxStream;
     use gewu_core::traits::LlmProvider;
