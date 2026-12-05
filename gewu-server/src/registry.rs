@@ -34,6 +34,8 @@ const RESERVED_ADDITIONAL_TOOL_NAMES: &[&str] = &[
     "workflow_start",
     "workflow_status",
     "workflow_cancel",
+    "bash_output",
+    "bash_kill",
 ];
 
 pub struct AgentConfig {
@@ -66,6 +68,7 @@ pub struct ProfileInputs<'a> {
     /// Broker backing the `question` tool. `None` disables asking (CLI,
     /// subagents, workflow agents).
     pub question_broker: Option<Arc<QuestionBroker>>,
+    pub bash_jobs: Option<Arc<gewu_tools::bash_jobs::BashJobs>>,
     pub session_id: &'a str,
 }
 
@@ -394,6 +397,7 @@ impl SqliteAgentFactory {
             agents: self.agents.clone(),
             workflow_progress: self.workflow_progress.clone(),
             question_broker: None,
+            bash_jobs: None,
             session_id: "",
         })?;
         let session_state =
@@ -544,6 +548,11 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                 Box::new(BashTool {
                     working_directory: working_directory.clone(),
                     safe_mode: false,
+                    jobs: if policy.background_bash {
+                        inputs.bash_jobs.clone()
+                    } else {
+                        None
+                    },
                 }),
                 Box::new(GrepTool {
                     working_directory: working_directory.clone(),
@@ -565,6 +574,7 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                 Box::new(BashTool {
                     working_directory: working_directory.clone(),
                     safe_mode: true,
+                    jobs: None,
                 }),
                 Box::new(GrepTool {
                     working_directory: working_directory.clone(),
@@ -587,6 +597,16 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
 
     if !skills.is_empty() {
         tools.push(Box::new(SkillTool::new(skills.clone())));
+    }
+    if matches!(*name, "build" | "plan" | "general") {
+        tools.push(Box::new(gewu_tools::bash_jobs::BashJobTool(
+            inputs.bash_jobs.clone(),
+            false,
+        )));
+        tools.push(Box::new(gewu_tools::bash_jobs::BashJobTool(
+            inputs.bash_jobs.clone(),
+            true,
+        )));
     }
     // Only top-level build/plan/general sessions can ask: subagent templates
     // and config-defined agents are built with `question_broker: None`, since
@@ -654,6 +674,7 @@ fn build_custom_agent_tools(
         agents: inputs.agents.clone(),
         workflow_progress: inputs.workflow_progress.clone(),
         question_broker: None,
+        bash_jobs: inputs.bash_jobs.clone(),
         session_id: inputs.session_id,
     })?;
     let tools: Vec<Arc<dyn Tool>> = match &entry.tools {
@@ -702,6 +723,7 @@ pub async fn create_agent(
         agents,
         workflow_progress,
         question_broker,
+        bash_jobs,
         session_id,
         working_directory,
     } = inputs;
@@ -723,6 +745,7 @@ pub async fn create_agent(
         agents,
         workflow_progress,
         question_broker,
+        bash_jobs,
         session_id,
     })?;
     let mut builder = Agent::builder()
@@ -787,6 +810,7 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         agents,
         workflow_progress,
         question_broker,
+        bash_jobs,
         session_id,
     } = inputs;
     let (registry, tools_arc) = build_tool_registry_and_list(&ProfileInputs {
@@ -803,6 +827,7 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         agents: agents.clone(),
         workflow_progress,
         question_broker,
+        bash_jobs,
         session_id,
     })?;
 
@@ -1003,6 +1028,7 @@ mod tests {
             agents: Arc::new(BTreeMap::new()),
             workflow_progress: None,
             question_broker: None,
+            bash_jobs: None,
             session_id,
         }
     }

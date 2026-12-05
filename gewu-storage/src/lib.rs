@@ -189,7 +189,7 @@ pub async fn subagent_depth(pool: &SqlitePool, session_id: &str) -> Result<usize
 }
 
 /// Every transitive subagent session of `session_id`, order not guaranteed.
-async fn subagent_descendants(pool: &SqlitePool, session_id: &str) -> Result<Vec<String>> {
+pub async fn subagent_descendants(pool: &SqlitePool, session_id: &str) -> Result<Vec<String>> {
     ensure_subagents(pool).await?;
     let mut all = Vec::new();
     let mut frontier = vec![session_id.to_string()];

@@ -135,6 +135,41 @@ pub struct AskBuilder<'a> {
 }
 
 impl Client {
+    pub async fn detach_bash(
+        &self,
+        owner: &str,
+        invocation_id: &str,
+    ) -> Result<gewu_protocol::BashDetachResult> {
+        let request = ClientRequest::detach_bash(self.next_correlation_id(), owner, invocation_id);
+        match self.request(request).await? {
+            ServerMessage::BashDetached { result, .. } if result.invocation_id == invocation_id => {
+                Ok(result)
+            }
+            other => Err(unexpected(other, "bash_detached")),
+        }
+    }
+
+    pub async fn observe(
+        &self,
+        owner: &str,
+        query: gewu_protocol::Observation,
+    ) -> Result<serde_json::Value> {
+        let request = ClientRequest::observe(self.next_correlation_id(), owner, query);
+        match self.request(request).await? {
+            ServerMessage::Observation { result, .. } => Ok(result),
+            other => Err(unexpected(other, "observation")),
+        }
+    }
+
+    pub async fn list_bash_jobs(&self, owner: &str) -> Result<Vec<gewu_protocol::BashJobSummary>> {
+        let request = ClientRequest::list_bash_jobs(self.next_correlation_id(), owner);
+        match self.request(request).await? {
+            ServerMessage::BashJobs {
+                session_id, jobs, ..
+            } if session_id == owner => Ok(jobs),
+            other => Err(unexpected(other, "bash_jobs")),
+        }
+    }
     pub async fn workflow(
         &self,
         workspace: impl Into<String>,

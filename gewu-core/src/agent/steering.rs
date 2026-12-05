@@ -47,6 +47,7 @@ struct Queue {
     paused: bool,
     closed: bool,
     active_jobs: usize,
+    passive: VecDeque<BackgroundNotification>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +124,7 @@ impl Steering {
         queue.closed = true;
         queue.users.clear();
         queue.background.clear();
+        queue.passive.clear();
         self.wake();
     }
 
@@ -162,7 +164,19 @@ impl Steering {
         let mut queue = self.inner.queue.lock().unwrap();
         let mut messages: Vec<_> = queue.users.drain(..).map(InboxMessage::User).collect();
         messages.extend(queue.background.drain(..).map(InboxMessage::Background));
+        messages.extend(queue.passive.drain(..).map(InboxMessage::Background));
         messages
+    }
+
+    /// Collected at the next normal model boundary, never an idle wakeup.
+    pub fn notify_passive(&self, notification: BackgroundNotification) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        if !queue.closed {
+            if queue.passive.len() == 32 {
+                queue.passive.pop_front();
+            }
+            queue.passive.push_back(notification);
+        }
     }
 
     pub fn drain(&self) -> Vec<String> {
@@ -206,6 +220,20 @@ impl Steering {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn passive_bash_completion_does_not_request_another_turn() {
+        let inbox = Steering::new();
+        inbox.notify_passive(BackgroundNotification {
+            source: "bash".into(),
+            id: "job".into(),
+            status: "succeeded".into(),
+            output: "use bash_output".into(),
+        });
+        assert!(!inbox.is_pending());
+        assert!(!inbox.should_resume());
+        assert_eq!(inbox.drain_messages().len(), 1);
+    }
+
     use super::*;
 
     #[test]

@@ -54,6 +54,7 @@ use crate::bootstrap::Bootstrap;
 use crate::registry;
 pub use protocol::{ClientRequest, Op, RequestError, ServerMessage};
 
+mod bash_jobs;
 mod download;
 
 /// Default bind address for all listeners.
@@ -72,6 +73,7 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Shared server context handed to each connection handler.
 struct ServerState {
+    bash_jobs: Arc<gewu_tools::bash_jobs::BashJobs>,
     workflow_service: tokio::sync::OnceCell<Arc<crate::workflows::WorkflowService>>,
     bootstrap: Bootstrap,
     /// When set, connections must authenticate with an `auth` request
@@ -502,6 +504,7 @@ pub async fn serve(
     let (workflow_progress, workflow_rx) = tokio::sync::broadcast::channel(256);
     let (workflow_completed, completion_rx) = tokio::sync::broadcast::channel(64);
     let state = Arc::new(ServerState {
+        bash_jobs: Default::default(),
         workflow_service: tokio::sync::OnceCell::new(),
         bootstrap,
         token,
@@ -584,6 +587,7 @@ pub async fn serve(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     state.shutdown_turns().await;
+    state.bash_jobs.cleanup(None).await?;
     state.workflow_service().await?.shutdown().await;
     state.bootstrap.plugins.close_all().await?;
     Ok(())
@@ -912,6 +916,7 @@ impl ServerState {
                 agents: self.bootstrap.agents.clone(),
                 workflow_progress: Some(self.workflow_progress.clone()),
                 question_broker: Some(self.questions.clone()),
+                bash_jobs: Some(self.bash_jobs.clone()),
                 session_id: &session_id,
             },
             self.bootstrap.log_writer.clone(),
@@ -1365,6 +1370,9 @@ async fn handle_request(
             .map_err(|e| RequestError::Failed(e.to_string()))?;
     }
     match request.op {
+        op @ (Op::BashDetach { .. } | Op::Observe(_) | Op::ListBashJobs) => {
+            bash_jobs::handle(state, session.as_ref(), request.id, request.session_id, op).await
+        }
         Op::Workflow(action) => {
             let workspace = if session.is_some() || request.session_id.is_some() {
                 state
@@ -1637,6 +1645,7 @@ async fn handle_request(
                 agents: state.bootstrap.agents.clone(),
                 workflow_progress: Some(state.workflow_progress.clone()),
                 question_broker: Some(state.questions.clone()),
+                bash_jobs: Some(state.bash_jobs.clone()),
                 session_id: &current.session_id,
             });
             let result = match replacement {
@@ -2356,9 +2365,15 @@ async fn handle_request(
             if !state.claim_session(&session_id).await {
                 return Err(RequestError::Failed("session is busy".into()));
             }
-            let deleted = gewu_storage::delete_session(&state.bootstrap.pool, &session_id)
-                .await
-                .map_err(|e| RequestError::Failed(e.to_string()));
+            let deleted = async {
+                let mut owners =
+                    gewu_storage::subagent_descendants(&state.bootstrap.pool, &session_id).await?;
+                owners.push(session_id.clone());
+                state.bash_jobs.cleanup(Some(&owners)).await?;
+                gewu_storage::delete_session(&state.bootstrap.pool, &session_id).await
+            }
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()));
             if deleted.is_ok() {
                 if let Some(session) = state.sessions.lock().await.remove(&session_id) {
                     session.inbox.stop();
@@ -4356,6 +4371,109 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bash_controls_do_not_lock_the_agent_and_plan_can_only_read_existing_jobs() {
+        let state = server_state_with(TestLlm::plain());
+        let mut bound = None;
+        let current = state
+            .get_or_create_session(&mut bound, None, None)
+            .await
+            .unwrap();
+        let owner = current.session_id.clone();
+        let mut command = tokio::process::Command::new("bash");
+        command.args(["-c", "printf ready; sleep 60"]);
+        let id = state.bash_jobs.start(&owner, command, None, None).unwrap();
+        let agent = current.agent.lock().await;
+        let query = protocol::Observation::Bash {
+            job_id: id.clone(),
+            stderr: false,
+            cursor: 0,
+            stop: false,
+        };
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_request(
+                &state,
+                &mut None,
+                &mut None,
+                ClientRequest::observe(1, &owner, query.clone()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Handled::Reply(ServerMessage::Observation { .. })
+        ));
+        drop(agent);
+        handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::switch_agent(2, "plan"),
+        )
+        .await
+        .unwrap();
+        let denied = handle_request(
+            &state,
+            &mut None,
+            &mut None,
+            ClientRequest::observe(
+                3,
+                &owner,
+                protocol::Observation::Bash {
+                    job_id: id.clone(),
+                    stderr: false,
+                    cursor: 0,
+                    stop: true,
+                },
+            ),
+        )
+        .await;
+        assert!(denied.is_err());
+        assert!(
+            handle_request(
+                &state,
+                &mut None,
+                &mut None,
+                ClientRequest::observe(4, &owner, query)
+            )
+            .await
+            .is_ok()
+        );
+        state.bash_jobs.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_parent_cleans_its_child_owned_bash_before_deleting_history() {
+        let state = server_state_with(TestLlm::plain());
+        let current = state
+            .get_or_create_session(&mut None, None, None)
+            .await
+            .unwrap();
+        gewu_storage::record_subagent_session(
+            &state.bootstrap.pool,
+            "child",
+            &current.session_id,
+            "review",
+        )
+        .await
+        .unwrap();
+        let mut command = tokio::process::Command::new("bash");
+        command.args(["-c", "sleep 60"]);
+        state.bash_jobs.start("child", command, None, None).unwrap();
+        handle_request(
+            &state,
+            &mut None,
+            &mut None,
+            ClientRequest::delete_session(1, &current.session_id),
+        )
+        .await
+        .unwrap();
+        assert!(state.bash_jobs.summaries("child").is_empty());
+    }
+
     fn server_state_with(provider: Arc<dyn gewu_core::traits::LlmProvider>) -> Arc<ServerState> {
         server_state_with_token(provider, None)
     }
@@ -4365,6 +4483,7 @@ mod tests {
         token: Option<&str>,
     ) -> Arc<ServerState> {
         Arc::new(ServerState {
+            bash_jobs: Default::default(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
                 workflow_max_concurrency: 4,
@@ -5921,6 +6040,7 @@ mod tests {
         .unwrap();
 
         let state = Arc::new(ServerState {
+            bash_jobs: Default::default(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
                 workflow_max_concurrency: 4,

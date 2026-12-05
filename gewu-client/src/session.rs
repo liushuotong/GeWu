@@ -287,6 +287,7 @@ impl SessionModel {
                 }
                 Some(index)
             }
+            AgentEvent::BashForeground { .. } | AgentEvent::BashForegroundEnded { .. } => None,
             AgentEvent::QuestionAsked {
                 request_id,
                 questions,

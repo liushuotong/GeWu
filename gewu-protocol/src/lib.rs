@@ -67,10 +67,16 @@ pub use gewu_core::types::ExecutionLink;
 pub use gewu_core::types::{
     AgentEvent, ContentPart, FunctionCall, Message, TokenUsage, ToolCall, summarize_tool_input,
 };
+pub use gewu_core::types::{BashJobStatus, BashJobSummary};
 
 /// Operations a client can request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
+    BashDetach {
+        invocation_id: String,
+    },
+    Observe(Observation),
+    ListBashJobs,
     Workflow(workflow::WorkflowAction),
     Plugin(plugin::HostAction),
     RevertChat {
@@ -177,6 +183,28 @@ pub enum Op {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Observation {
+    Bash {
+        job_id: String,
+        #[serde(default)]
+        stderr: bool,
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default)]
+        stop: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashDetachResult {
+    pub invocation_id: String,
+    pub job_id: Option<String>,
+    pub outcome: String,
+    pub status: BashJobStatus,
+}
+
 /// One file attached to an [`Op::Ask`].
 ///
 /// An attachment carries either inline base64 `data` (small screenshots and
@@ -247,6 +275,8 @@ impl Serialize for ClientRequest {
             + matches!(
                 self.op,
                 Op::Ask { .. }
+                    | Op::BashDetach { .. }
+                    | Op::Observe(_)
                     | Op::Workflow(_)
                     | Op::Plugin(_)
                     | Op::Auth { .. }
@@ -267,6 +297,15 @@ impl Serialize for ClientRequest {
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("id", &self.id)?;
         match &self.op {
+            Op::BashDetach { invocation_id } => {
+                map.serialize_entry("op", "bash_detach")?;
+                map.serialize_entry("invocation_id", invocation_id)?;
+            }
+            Op::Observe(query) => {
+                map.serialize_entry("op", "observe")?;
+                map.serialize_entry("query", query)?;
+            }
+            Op::ListBashJobs => map.serialize_entry("op", "list_bash_jobs")?,
             Op::Workflow(action) => {
                 map.serialize_entry("op", "workflow")?;
                 map.serialize_entry("workflow", action)?;
@@ -381,6 +420,21 @@ impl Serialize for ClientRequest {
 }
 
 impl ClientRequest {
+    pub fn detach_bash(id: impl Into<Value>, owner: &str, invocation_id: &str) -> Self {
+        Self::simple(
+            id,
+            Op::BashDetach {
+                invocation_id: invocation_id.into(),
+            },
+        )
+        .with_session(owner)
+    }
+    pub fn observe(id: impl Into<Value>, owner: &str, query: Observation) -> Self {
+        Self::simple(id, Op::Observe(query)).with_session(owner)
+    }
+    pub fn list_bash_jobs(id: impl Into<Value>, owner: &str) -> Self {
+        Self::simple(id, Op::ListBashJobs).with_session(owner)
+    }
     pub fn workflow(id: impl Into<Value>, action: workflow::WorkflowAction) -> Self {
         Self::simple(id, Op::Workflow(action))
     }
@@ -874,6 +928,21 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 })?
                 .to_string(),
         },
+        "bash_detach" => Op::BashDetach {
+            invocation_id: obj
+                .get("invocation_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    RequestError::Invalid("bash_detach requires a nonempty invocation_id".into())
+                })?
+                .into(),
+        },
+        "observe" => Op::Observe(
+            serde_json::from_value(obj.get("query").cloned().unwrap_or_default())
+                .map_err(|error| RequestError::Invalid(format!("invalid observation: {error}")))?,
+        ),
+        "list_bash_jobs" => Op::ListBashJobs,
         "workflow" => Op::Workflow(
             serde_json::from_value(value.get("workflow").cloned().unwrap_or_default()).map_err(
                 |error| RequestError::Invalid(format!("invalid workflow action: {error}")),
@@ -1119,6 +1188,20 @@ pub struct WorkflowRunState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    BashDetached {
+        id: Value,
+        #[serde(flatten)]
+        result: BashDetachResult,
+    },
+    Observation {
+        id: Value,
+        result: Value,
+    },
+    BashJobs {
+        id: Option<Value>,
+        session_id: String,
+        jobs: Vec<BashJobSummary>,
+    },
     Workflow {
         id: Value,
         result: Value,
@@ -1438,6 +1521,9 @@ impl ServerMessage {
     pub fn kind(&self) -> &'static str {
         match self {
             ServerMessage::SessionSnapshot { .. } => "session_snapshot",
+            ServerMessage::BashDetached { .. } => "bash_detached",
+            ServerMessage::Observation { .. } => "observation",
+            ServerMessage::BashJobs { .. } => "bash_jobs",
             ServerMessage::AgentSwitched { .. } => "agent_switched",
             ServerMessage::ModelSwitched { .. } => "model_switched",
             ServerMessage::ReasoningEffortSwitched { .. } => "reasoning_effort_switched",
@@ -1478,6 +1564,10 @@ impl ServerMessage {
     /// are emitted by the background ask task; those return `None` here.
     pub fn correlation_id(&self) -> Option<&Value> {
         match self {
+            ServerMessage::BashDetached { id, .. } | ServerMessage::Observation { id, .. } => {
+                Some(id)
+            }
+            ServerMessage::BashJobs { id, .. } => id.as_ref(),
             ServerMessage::AgentSwitched { id, .. } => Some(id),
             ServerMessage::ModelSwitched { id, .. } => Some(id),
             ServerMessage::ReasoningEffortSwitched { id, .. } => Some(id),
