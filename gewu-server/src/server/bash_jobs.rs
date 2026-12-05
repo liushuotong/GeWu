@@ -2,6 +2,46 @@ use super::*;
 use gewu_protocol::{BashDetachResult, Observation};
 use gewu_tools::bash_jobs::OutputStream;
 
+pub(super) async fn forward(
+    state: Arc<ServerState>,
+    mut events: tokio::sync::broadcast::Receiver<protocol::BashJobSummary>,
+) {
+    loop {
+        match events.recv().await {
+            Ok(job) => {
+                let turn = state.turns.lock().await.get(&job.session_id).cloned();
+                if let Some(turn) = turn {
+                    let line = ServerMessage::BashCompleted { job }.to_line();
+                    turn.lock()
+                        .await
+                        .subscribers
+                        .retain(|subscriber| subscriber.send(&line));
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                let turns: Vec<_> = state
+                    .turns
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(owner, turn)| (owner.clone(), turn.clone()))
+                    .collect();
+                for (owner, turn) in turns {
+                    let mut turn = turn.lock().await;
+                    let line = ServerMessage::BashJobs {
+                        id: None,
+                        jobs: state.bash_jobs.summaries(&owner),
+                        session_id: owner,
+                    }
+                    .to_line();
+                    turn.subscribers.retain(|subscriber| subscriber.send(&line));
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
 pub(super) async fn handle(
     state: &ServerState,
     bound: Option<&ConnectionSession>,

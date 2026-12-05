@@ -1428,7 +1428,14 @@ mod tests {
     #[tokio::test]
     async fn closing_a_session_keeps_it_reopenable() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (upstream, mut ops) = spawn_recorded_fake_upstream().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let (tx, mut ops) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_fake_connection(stream, tx.clone(), None, true));
+                }
+            });
             let addr = spawn_gui(AppState {
                 endpoint: Endpoint::Tcp {
                     host: "127.0.0.1".into(),

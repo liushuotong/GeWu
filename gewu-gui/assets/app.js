@@ -389,6 +389,8 @@ import {panelHost} from './panels.mjs';
       state.follow.clear();
       state.loadingEarlier = false;
       closePendingPreview();
+      closeObservation();
+      pendingDetach.clear();
       updateComposer();
       if (state.authRequired && !state.token) {
         setOffline(false);
@@ -613,6 +615,7 @@ import {panelHost} from './panels.mjs';
   function handle(message) {
     switch (message.type) {
       case "snapshot":
+        if (observation?.tab && observation.tab !== message.active) closeObservation();
         state.active = message.active;
         state.ready = true;
         state.transcriptTab = message.active;
@@ -626,6 +629,7 @@ import {panelHost} from './panels.mjs';
         syncPanels(message);
         break;
       case "tabs": {
+        if (observation?.tab && observation.tab !== message.active) closeObservation();
         if (state.active !== message.active) {
           const active = message.tabs.find((tab) => tab.id === message.active);
           if (active) expandWorkspace(active.workspace);
@@ -658,6 +662,31 @@ import {panelHost} from './panels.mjs';
       case 'workflow':
         coreWorkflowReply(message);
         break;
+      case "bash_detached":
+        pendingDetach.delete(`${message.tab}:${message.invocation_id}`);
+        syncLiveWork();
+        break;
+      case "bash_jobs":
+        receiveBashJobs(message);
+        break;
+      case "observation": {
+        if (!observation || message.request !== observation.request) break;
+        if (message.tab !== state.active) { closeObservation(); break; }
+        observation.tab = message.tab;
+        observation.busy = false;
+        const old = document.getElementById('observation');
+        const scroll = old?.querySelector('pre')?.scrollTop || 0;
+        const focus = document.activeElement?.dataset.observe;
+        old?.remove();
+        el.app.insertAdjacentHTML('beforeend', message.html);
+        const panel = document.getElementById('observation');
+        if (panel?.querySelector('pre')) panel.querySelector('pre').scrollTop = scroll;
+        if (focus) [...panel.querySelectorAll('[data-observe]')].find(button => button.dataset.observe === focus)?.focus();
+        observation.query.stop = false;
+        observation.follow = message.follow;
+        if (message.follow) observationTimer = setTimeout(pollObservation, 450);
+        break;
+      }
       case "workflow_completed": {
         const seenKey = String(message.notification_id || message.run_id);
         if (workflowCompletionSeen.has(seenKey)) break;
@@ -1193,7 +1222,9 @@ import {panelHost} from './panels.mjs';
     // Escape inside a question form must not interrupt the ask that is
     // waiting for it.
     if (event.key === "Escape" && event.target.closest(".question-form")) return;
-    if (event.key === "Escape" && document.getElementById("session-history")) {
+    if (event.key === "Escape" && document.getElementById("observation")) {
+      closeObservation();
+    } else if (event.key === "Escape" && document.getElementById("session-history")) {
       document.getElementById("session-history").remove();
     } else if (event.key === "Escape" && !el.workflowZoom.classList.contains("hidden")) {
       send({ op: "close_workflow_zoom" });
@@ -1233,6 +1264,98 @@ import {panelHost} from './panels.mjs';
     return true;
   }
   const workflowCompletionSeen=new Set();
+  const pendingDetach = new Set();
+  const bashJobs = new Map();
+  const knownJobOwners = new Set();
+  let jobEndpoint = '';
+  let bashCompletionSeen;
+  try { bashCompletionSeen = new Set(JSON.parse(sessionStorage.getItem('gewu-bash-completions') || '[]').slice(-256)); }
+  catch { bashCompletionSeen = new Set(); }
+  let observation = null;
+  let observationTimer;
+  let observationRequest = 0;
+
+  function syncLiveWork() {
+    for (const button of el.transcript.querySelectorAll('[data-bash-detach]')) button.disabled = pendingDetach.has(`${button.dataset.tab}:${button.dataset.bashDetach}`);
+    for (const badge of el.transcript.querySelectorAll('[data-job-status]')) {
+      const status = bashJobs.get(badge.dataset.jobStatus)?.status || (knownJobOwners.has(badge.dataset.jobOwner) ? 'unavailable' : 'check status');
+      if (badge.textContent !== status) badge.textContent = status;
+    }
+  }
+
+  function receiveBashJobs(message) {
+    if (jobEndpoint && jobEndpoint !== message.endpoint) { bashJobs.clear(); knownJobOwners.clear(); }
+    jobEndpoint = message.endpoint;
+    if (message.full) {
+      knownJobOwners.add(message.session_id);
+      while (knownJobOwners.size > 1024) knownJobOwners.delete(knownJobOwners.values().next().value);
+      const retained = new Set(message.jobs.map(job => job.job_id));
+      for (const [id, job] of bashJobs) if (job.session_id === message.session_id && !retained.has(id)) bashJobs.delete(id);
+    }
+    for (const job of message.jobs) {
+      const previous = bashJobs.get(job.job_id);
+      if (previous && previous.status !== 'running' && job.status === 'running') continue;
+      bashJobs.set(job.job_id, job);
+      while (bashJobs.size > 1024) bashJobs.delete(bashJobs.keys().next().value);
+      if (job.status === 'running') continue;
+      const key = JSON.stringify([message.endpoint, job.session_id, job.job_id]);
+      if (bashCompletionSeen.has(key)) continue;
+      const node = document.createElement('button');
+      node.type = 'button';
+      node.className = `toast completion bash-completion ${job.status === 'succeeded' ? 'finished' : job.status === 'canceled' ? '' : 'failed'}`;
+      node.dataset.bashCompletion = job.job_id;
+      const label = document.querySelector(`[data-session-tab="${message.tab}"] .session-label`)?.textContent || job.session_id.slice(0, 8);
+      node.textContent = `${label.slice(0,100)} · Bash ${job.job_id.slice(0,8)} · ${job.status}${job.cleanup_pending ? ' (cleanup pending)' : ''} — View output`;
+      node.addEventListener('click', () => {
+        node.remove();
+        requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
+      });
+      el.toasts.appendChild(node);
+      while (el.toasts.querySelectorAll('.bash-completion').length > 32) el.toasts.querySelector('.bash-completion').remove();
+      bashCompletionSeen.add(key);
+      while (bashCompletionSeen.size > 256) bashCompletionSeen.delete(bashCompletionSeen.values().next().value);
+      try { sessionStorage.setItem('gewu-bash-completions', JSON.stringify([...bashCompletionSeen])); } catch {}
+      setTimeout(() => node.remove(), 20000);
+    }
+    syncLiveWork();
+  }
+
+  function closeObservation() {
+    clearTimeout(observationTimer);
+    observation = null;
+    document.getElementById('observation')?.remove();
+  }
+
+  function requestObservation(query, target = {tab:state.active}) {
+    clearTimeout(observationTimer);
+    observation = {...target, query, request:++observationRequest, busy:true};
+    document.querySelectorAll('#observation [data-observe]').forEach(button => { button.disabled = true; });
+    send({op:'observe', ...target, request:observation.request, query});
+  }
+
+  function pollObservation() {
+    if (!observation || observation.busy || !observation.follow || document.hidden || !state.connected) return;
+    requestObservation(observation.query, {tab:observation.tab});
+  }
+
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollObservation(); });
+  new MutationObserver(syncLiveWork).observe(el.transcript, {childList:true,subtree:true});
+  el.app.addEventListener('click', event => {
+    const detach = event.target.closest('[data-bash-detach]');
+    const inspect = event.target.closest('[data-observe]');
+    const close = event.target.closest('[data-observation-close]');
+    if (!detach && !inspect && !close) return;
+    event.preventDefault(); event.stopPropagation();
+    if (close) { closeObservation(); return; }
+    if (detach) {
+      const key = `${detach.dataset.tab}:${detach.dataset.bashDetach}`;
+      if (pendingDetach.has(key)) return;
+      pendingDetach.add(key); syncLiveWork();
+      send({op:'bash_detach',tab:Number(detach.dataset.tab),invocation_id:detach.dataset.bashDetach});
+    } else if (!inspect.disabled) {
+      requestObservation(JSON.parse(inspect.dataset.observe), {tab:observation?.tab || state.active});
+    }
+  }, true);
   const workflowCardCache=new Map();
   const workflowShows=new Set();
   function workflowShowKey(card){return JSON.stringify([card.dataset.tab,card.closest('[data-card]')?.dataset.card,card.dataset.workflowCard,card.dataset.workflowNode]);}

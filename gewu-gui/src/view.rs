@@ -518,8 +518,12 @@ fn render_tool_run(out: &mut String, tab: &Tab, run: &[Block], first: usize) {
                 images,
                 status,
                 question,
+                invocation_id,
+                execution_link,
                 ..
             } => Some(ToolView {
+                invocation_id: invocation_id.as_deref(),
+                execution_link: execution_link.as_ref(),
                 tool,
                 input,
                 output: output.as_deref(),
@@ -585,6 +589,8 @@ pub(crate) fn is_question_run(run: &[Block]) -> bool {
 
 /// One tool row's render inputs.
 struct ToolView<'a> {
+    invocation_id: Option<&'a str>,
+    execution_link: Option<&'a gewu_protocol::ExecutionLink>,
     tool: &'a str,
     input: &'a str,
     output: Option<&'a str>,
@@ -596,6 +602,8 @@ struct ToolView<'a> {
 /// One tool row plus its output.
 fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth: usize) {
     let ToolView {
+        invocation_id,
+        execution_link,
         tool,
         input,
         output,
@@ -614,12 +622,13 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     let _ = writeln!(
         out,
         "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
-         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
+         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-execution-id=\"{}\" data-block=\"{index}\">\
          <span class=\"tool-name\">{}</span>{} <span class=\"tool-title\">{}</span>{}\
          {}</button>",
         if running { " running" } else { "" },
         tab.id,
         tab.id,
+        escape(invocation_id.unwrap_or("")),
         escape(name),
         if running {
             "<span class=\"tool-spinner\" aria-hidden=\"true\"></span>"
@@ -639,6 +648,43 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             _ => String::new(),
         }
     );
+
+    if running
+        && let Some(id) = invocation_id
+        && tab.model.foreground_bash.contains(*id)
+        && execution_link.is_none()
+    {
+        let _ = write!(
+            out,
+            "<button type=\"button\" class=\"tool-more\" data-bash-detach=\"{}\" data-tab=\"{}\">Move to background</button>",
+            escape(id),
+            tab.id
+        );
+    }
+    if let Some(gewu_protocol::ExecutionLink::BashJob(id)) = execution_link {
+        out.push_str(&crate::observation::button(
+            &gewu_protocol::Observation::Bash {
+                job_id: id.clone(),
+                stderr: false,
+                cursor: 0,
+                stop: false,
+            },
+            "Bash job output",
+        ));
+        let _ = write!(
+            out,
+            "<span class=\"tool-badge\" data-job-status=\"{}\" data-job-owner=\"{}\">check status</span>",
+            escape(id),
+            escape(tab.model.session_id.as_deref().unwrap_or(""))
+        );
+    }
+    if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
+        let _ = writeln!(
+            out,
+            "<pre class=\"tool-input\">{}</pre>",
+            escape(input.trim_end())
+        );
+    }
 
     // Workflow cards draw the run's graph between the row and the output.
     if let Some(graph) = crate::workflow::card_graph(tab, tool, input, output, index) {
@@ -685,15 +731,6 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             escape(id)
         );
     }
-    // The one-line title ellipsizes long commands, so when the tool is
-    // expanded show the full command in its own block first.
-    if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
-        let _ = writeln!(
-            out,
-            "<pre class=\"tool-input\">{}</pre>",
-            escape(input.trim_end())
-        );
-    }
     let output = if (tool == "plugin_call" || tool.starts_with("plg_"))
         && let Some((text, id)) = output.rsplit_once("\n[GeWu plugin result: ")
         && let Some(id) = id.strip_suffix(']')
@@ -714,14 +751,26 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     } else {
         lines.len().min(TOOL_PREVIEW_LINES)
     };
+    let preview = lines[..shown].join("\n");
+    let cut = if expanded {
+        None
+    } else {
+        preview.char_indices().nth(400).map(|(index, _)| index)
+    };
     if shown > 0 {
         let _ = writeln!(
             out,
             "<pre class=\"tool-output\">{}</pre>",
-            escape(&lines[..shown].join("\n"))
+            escape(&preview[..cut.unwrap_or(preview.len())])
         );
     }
-    if lines.len() > shown {
+    if cut.is_some() {
+        let _ = writeln!(
+            out,
+            "<button class=\"tool-more\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">Show more</button>",
+            tab.id
+        );
+    } else if lines.len() > shown {
         let hidden = lines.len() - shown;
         let _ = writeln!(
             out,
@@ -1770,6 +1819,25 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn collapsed_unicode_single_line_output_is_bounded_but_expands_losslessly() {
+        let output = "界🙂<&>".repeat(1000);
+        let (mut workspace, id) = tab_with_blocks(vec![Block::Tool {
+            tool: "bash".into(),
+            input: "printf".into(),
+            output: Some(output.clone()),
+            invocation_id: None,
+            execution_link: None,
+            images: Vec::new(),
+            status: None,
+            question: None,
+        }]);
+        let collapsed = transcript_html(workspace.tab(id).unwrap());
+        assert!(collapsed.contains("Show more"));
+        assert!(!collapsed.contains(&escape(&output)));
+        workspace.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        assert!(transcript_html(workspace.tab(id).unwrap()).contains(&escape(&output)));
+    }
     #[test]
     fn workflow_definition_cards_keep_the_exact_revision_and_explicit_run_action() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {

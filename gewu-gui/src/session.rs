@@ -805,6 +805,47 @@ impl GuiSession {
             .cloned()
     }
 
+    async fn reopen_session(&mut self, session_id: &str) -> Result<u64> {
+        if let Some(id) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.model.session_id.as_deref() == Some(session_id))
+            .map(|tab| tab.id)
+        {
+            self.workspace.switch_to_id(id);
+            return Ok(id);
+        }
+        let admin = self.admin_client().await?;
+        let agent = admin
+            .list_sessions()
+            .await?
+            .into_iter()
+            .find(|summary| summary.session_id == session_id)
+            .ok_or_else(|| anyhow::anyhow!("saved session is unavailable"))?
+            .agent;
+        let messages = admin.get_session(session_id).await?;
+        let client = self
+            .endpoint
+            .connect_with_token(self.server_token.as_deref())
+            .await?;
+        let info = client.info_for_session(session_id).await?;
+        let id = self.workspace.open_session(session_id, &messages);
+        let tab = self.workspace.tab_mut(id).expect("opened");
+        tab.agent = agent;
+        tab.workspace = info.active_workspace;
+        tab.model_label = self.model_label.clone();
+        self.closed_workspaces.remove(&tab.workspace);
+        for workspace in info.workspaces {
+            if !self.workspaces.iter().any(|root| root.id == workspace.id) {
+                self.workspaces.push(workspace);
+            }
+        }
+        self.conns.entry(id).or_default().client = Some(client);
+        self.observe(id, session_id.into(), true).await?;
+        Ok(id)
+    }
+
     async fn ensure_session(&mut self, tab_id: u64) -> Result<(), ClientError> {
         let tab = self
             .workspace
@@ -1451,42 +1492,87 @@ impl GuiSession {
                 .await?;
             }
             ClientMsg::ReopenSession { session_id } => {
-                if let Some(id) = self
-                    .workspace
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.model.session_id.as_deref() == Some(&session_id))
-                    .map(|tab| tab.id)
-                {
-                    self.workspace.switch_to_id(id);
-                } else {
-                    let admin = self.admin_client().await?;
-                    let messages = admin.get_session(&session_id).await?;
-                    let agent = admin
-                        .list_sessions()
-                        .await?
-                        .into_iter()
-                        .find(|summary| summary.session_id == session_id)
-                        .map(|summary| summary.agent);
-                    let info = admin.info_for_session(&session_id).await?;
-                    let id = self.workspace.open_session(&session_id, &messages);
-                    let tab = self.workspace.tab_mut(id).expect("opened");
-                    if let Some(agent) = agent {
-                        tab.agent = agent;
-                    }
-                    tab.workspace = info.active_workspace;
-                    tab.model_label = self.model_label.clone();
-                    self.closed_workspaces.remove(&tab.workspace);
-                    for workspace in info.workspaces {
-                        if !self.workspaces.iter().any(|root| root.id == workspace.id) {
-                            self.workspaces.push(workspace);
-                        }
-                    }
-                    self.ensure_client(id).await?;
-                    self.observe(id, session_id, true).await?;
-                }
+                self.reopen_session(&session_id).await?;
                 self.refresh_tree_cache().await?;
                 self.send_active_full(sender).await?;
+            }
+            ClientMsg::BashDetach { tab, invocation_id } => {
+                self.ensure_client(tab).await?;
+                let owner = self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|tab| tab.model.session_id.clone())
+                    .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+                let result = self
+                    .client(tab)
+                    .expect("ensured")
+                    .detach_bash(&owner, &invocation_id)
+                    .await;
+                send_msg(
+                    sender,
+                    &ServerMsg::BashDetached {
+                        tab,
+                        invocation_id: invocation_id.clone(),
+                    },
+                )
+                .await?;
+                match result {
+                    Ok(result) => {
+                        if let Some(tab) = self.workspace.tab_mut(tab) {
+                            let event = match result.job_id {
+                                Some(id) => AgentEvent::ToolLinked {
+                                    invocation_id,
+                                    link: gewu_protocol::ExecutionLink::BashJob(id),
+                                },
+                                None => AgentEvent::BashForegroundEnded { invocation_id },
+                            };
+                            tab.model.apply_event(&event);
+                        }
+                        self.send_after_tab_change(tab, sender).await?;
+                    }
+                    Err(error) => self.send_error(sender, error.to_string()).await?,
+                }
+            }
+            ClientMsg::Observe {
+                tab,
+                session_id,
+                request,
+                query,
+            } => {
+                let tab = if let Some(owner) = session_id {
+                    let tab = self.reopen_session(&owner).await?;
+                    self.refresh_tree_cache().await?;
+                    self.send_active_full(sender).await?;
+                    tab
+                } else {
+                    tab.ok_or_else(|| anyhow::anyhow!("tab is required"))?
+                };
+                let owner = self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|tab| tab.model.session_id.clone())
+                    .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+                // Reads use their own connection, never replacing the parent's stream.
+                let reader = self
+                    .endpoint
+                    .connect_with_token(self.server_token.as_deref())
+                    .await?;
+                let result = reader.observe(&owner, query.clone()).await;
+                reader.close().await;
+                let value = result.unwrap_or_else(
+                    |error| serde_json::json!({"status":"unavailable","error":error.to_string()}),
+                );
+                let follow = value["status"] == "running";
+                send_msg(
+                    sender,
+                    &ServerMsg::Observation {
+                        tab,
+                        request,
+                        html: crate::observation::render(&query, &value),
+                        follow,
+                    },
+                )
+                .await?;
             }
             ClientMsg::CloseWorkspace { workspace } => {
                 let active = self.workspace.active_id();
@@ -2049,6 +2135,7 @@ impl GuiSession {
         // Run id to refresh in the zoom panel after this event.
         let mut zoom_run = None;
         let mut workflow_completions: Vec<ServerMsg> = Vec::new();
+        let mut bash_updates: Vec<(String, bool, Vec<gewu_protocol::BashJobSummary>)> = Vec::new();
         // Decide the throttle before borrowing the tab below.
         let stream_due = self.stream_update_due(event.tab_id);
 
@@ -2061,6 +2148,7 @@ impl GuiSession {
             match event.frame {
                 Some(Ok(ServerMessage::SessionSnapshot {
                     session_id,
+                    bash_jobs,
                     messages,
                     frames,
                     busy,
@@ -2068,6 +2156,7 @@ impl GuiSession {
                     reasoning_effort: snapshot_effort,
                     ..
                 })) => {
+                    bash_updates.push((session_id.clone(), true, bash_jobs));
                     let mut model = gewu_client::SessionModel::new();
                     model.set_session(Some(session_id));
                     for message in &messages {
@@ -2107,8 +2196,9 @@ impl GuiSession {
                         }
                     }
                     model.phase = if busy { Phase::Busy } else { Phase::Idle };
-                    let changed =
-                        tab.model.blocks != model.blocks || tab.model.phase != model.phase;
+                    let changed = tab.model.blocks != model.blocks
+                        || tab.model.phase != model.phase
+                        || tab.model.foreground_bash != model.foreground_bash;
                     tab.model = model;
                     if changed {
                         tab.reset_transcript_window();
@@ -2134,6 +2224,12 @@ impl GuiSession {
                     terminal = true;
                     update = TabUpdate::Full;
                 }
+                Some(Ok(ServerMessage::BashCompleted { job })) => {
+                    bash_updates.push((job.session_id.clone(), false, vec![job]))
+                }
+                Some(Ok(ServerMessage::BashJobs {
+                    session_id, jobs, ..
+                })) => bash_updates.push((session_id, true, jobs)),
                 Some(Ok(ServerMessage::Event { event, .. })) => {
                     match serde_json::from_value::<AgentEvent>(event) {
                         Ok(AgentEvent::ContentDelta { delta: text }) => {
@@ -2342,6 +2438,19 @@ impl GuiSession {
             }
         }
 
+        for (session_id, full, jobs) in bash_updates {
+            send_msg(
+                sender,
+                &ServerMsg::BashJobs {
+                    tab: event.tab_id,
+                    endpoint: self.endpoint.display(),
+                    session_id,
+                    full,
+                    jobs,
+                },
+            )
+            .await?;
+        }
         for message in workflow_completions {
             let _ = send_msg(sender, &message).await;
         }

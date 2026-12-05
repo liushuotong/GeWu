@@ -3585,3 +3585,5 @@ body {
 .app.canvas-focus[data-chat-dock="hidden"] .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .app.canvas-focus[data-chat-dock="hidden"] .transcript,
 .app.canvas-focus[data-chat-dock="hidden"] .footer { display: none; }
+.observation-card { width: min(900px, 90vw); max-height: 85vh; overflow: auto; }
+.observation-card pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; }

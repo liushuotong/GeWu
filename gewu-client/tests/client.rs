@@ -15,6 +15,76 @@ async fn connect(server: &FakeServer) -> Client {
 }
 
 #[tokio::test]
+async fn subscription_ack_routes_pending_replies_and_preserves_early_job_state() {
+    let server = fake::spawn(|| {
+        VecDeque::from([
+            Step::Reply(vec![]),
+            Step::Reply(vec![
+                fake::pong_line("1"),
+                serde_json::json!({"type":"bash_jobs","id":null,"session_id":"s1","jobs":[]})
+                    .to_string(),
+                fake::ready_line("2", "", "s1"),
+            ]),
+        ])
+    })
+    .await;
+    let client = connect(&server).await;
+    let (ping, stream) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(client.ping(), client.watch_session("s1"))
+    })
+    .await
+    .unwrap();
+    ping.unwrap();
+    let mut stream = stream.unwrap();
+    assert!(
+        matches!(stream.next_frame().await.unwrap().unwrap(), ServerMessage::BashJobs { session_id, .. } if session_id == "s1")
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn subscription_rejects_a_ready_for_a_different_request() {
+    let server =
+        fake::spawn(|| VecDeque::from([Step::Reply(vec![fake::ready_line("wrong", "", "s1")])]))
+            .await;
+    let client = connect(&server).await;
+    assert!(matches!(
+        client.watch_session("s1").await,
+        Err(Error::Protocol(_))
+    ));
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bash_controls_preserve_actionable_server_errors() {
+    let server = fake::spawn(|| {
+        VecDeque::from([
+            Step::Reply(vec![fake::error_line(
+                Some("1"),
+                "background_limit_reached",
+            )]),
+            Step::Reply(vec![fake::error_line(Some("2"), "job_not_found")]),
+            Step::Reply(vec![fake::error_line(Some("3"), "session_id is required")]),
+        ])
+    })
+    .await;
+    let client = connect(&server).await;
+    assert!(
+        matches!(client.detach_bash("s","i").await,Err(Error::Server(error)) if error == "background_limit_reached")
+    );
+    assert!(
+        matches!(client.observe("s",gewu_protocol::Observation::Bash { job_id:"missing".into(),stderr:false,cursor:0,stop:false }).await,Err(Error::Server(error)) if error == "job_not_found")
+    );
+    assert!(
+        matches!(client.list_bash_jobs("s").await,Err(Error::Server(error)) if error == "session_id is required")
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn ping_round_trip() {
     let server = fake::spawn(|| VecDeque::from([Step::Reply(vec![fake::pong_line("1")])])).await;
     let client = connect(&server).await;

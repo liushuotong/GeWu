@@ -145,6 +145,7 @@ impl Client {
             ServerMessage::BashDetached { result, .. } if result.invocation_id == invocation_id => {
                 Ok(result)
             }
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "bash_detached")),
         }
     }
@@ -157,6 +158,7 @@ impl Client {
         let request = ClientRequest::observe(self.next_correlation_id(), owner, query);
         match self.request(request).await? {
             ServerMessage::Observation { result, .. } => Ok(result),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "observation")),
         }
     }
@@ -167,6 +169,7 @@ impl Client {
             ServerMessage::BashJobs {
                 session_id, jobs, ..
             } if session_id == owner => Ok(jobs),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "bash_jobs")),
         }
     }

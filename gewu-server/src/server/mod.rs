@@ -167,6 +167,7 @@ async fn attach_subscriber(
         // Hold the turn lock through snapshot send and registration; a
         // publisher cannot send an event into the snapshot/live gap.
         let snapshot = ServerMessage::SessionSnapshot {
+            bash_jobs: state.bash_jobs.summaries(session_id),
             session_id: session_id.to_owned(),
             messages: live.messages.clone(),
             frames: live.frames.clone(),
@@ -241,6 +242,7 @@ async fn attach_subscriber(
         .out
         .send(
             ServerMessage::SessionSnapshot {
+                bash_jobs: state.bash_jobs.summaries(session_id),
                 session_id: session_id.to_owned(),
                 messages: live_guard.messages.clone(),
                 frames: vec![],
@@ -533,6 +535,10 @@ pub async fn serve(
     let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
 
     let mut tasks = JoinSet::new();
+    tasks.spawn(bash_jobs::forward(
+        state.clone(),
+        state.bash_jobs.subscribe(),
+    ));
     tasks.spawn(forward_workflow_progress(state.clone(), workflow_rx));
     tasks.spawn(forward_workflow_completions(state.clone(), completion_rx));
     tasks.spawn(accept_loop(
@@ -1585,6 +1591,7 @@ async fn handle_request(
                     let model = live.model.clone();
                     let reasoning_effort = live.reasoning_effort.clone();
                     live.publish(ServerMessage::SessionSnapshot {
+                        bash_jobs: state.bash_jobs.summaries(&current.session_id),
                         session_id: current.session_id.clone(),
                         messages: messages.clone(),
                         frames: vec![],
@@ -2723,6 +2730,7 @@ async fn start_session_turn(
     if let Some(mut previous) = previous {
         let snapshot = ServerMessage::SessionSnapshot {
             session_id: session.session_id.clone(),
+            bash_jobs: state.bash_jobs.summaries(&session.session_id),
             messages: new_turn.messages.clone(),
             frames: vec![],
             busy: true,
@@ -4100,6 +4108,82 @@ mod tests {
         drop(observer);
         drop(updates);
         observer_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_reconciles_retained_bash_completion_without_an_agent_turn() {
+        let state = server_state_with(TestLlm::plain());
+        let mut command = tokio::process::Command::new("bash");
+        command.args(["-c", "sleep 60"]);
+        let id = state
+            .bash_jobs
+            .start("observed", command, None, None)
+            .unwrap();
+        state.bash_jobs.kill("observed", &id).await.unwrap();
+        let (observer, mut updates, observer_task) = spawn_connection(state.clone()).await;
+        observer
+            .send(ClientRequest::subscribe_session(1, "observed").to_line())
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut updates).await["type"], "ready");
+        let snapshot = recv_json(&mut updates).await;
+        assert_eq!(snapshot["bash_jobs"][0]["job_id"], id);
+        assert_eq!(snapshot["bash_jobs"][0]["status"], "canceled");
+        drop(observer);
+        drop(updates);
+        observer_task.await.unwrap().unwrap();
+        state.bash_jobs.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bash_completion_is_owner_scoped_and_lag_reconciles_authoritative_state() {
+        let provider = TestLlm::plain();
+        let state = server_state_with(provider.clone());
+        let (observer, mut updates, observer_task) = spawn_connection(state.clone()).await;
+        observer
+            .send(ClientRequest::subscribe_session(1, "observed").to_line())
+            .await
+            .unwrap();
+        recv_json(&mut updates).await;
+        recv_json(&mut updates).await;
+        let receiver = state.bash_jobs.subscribe();
+        let forward = tokio::spawn(bash_jobs::forward(state.clone(), receiver));
+        let start = |owner: &str| {
+            let mut command = tokio::process::Command::new("bash");
+            command.args(["-c", "sleep 60"]);
+            state.bash_jobs.start(owner, command, None, None).unwrap()
+        };
+        let other = start("other");
+        state.bash_jobs.kill("other", &other).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), updates.recv())
+                .await
+                .is_err()
+        );
+        let owned = start("observed");
+        state.bash_jobs.kill("observed", &owned).await.unwrap();
+        let completion = recv_json(&mut updates).await;
+        assert_eq!(completion["type"], "bash_completed");
+        assert_eq!(completion["job"]["job_id"], owned);
+        forward.abort();
+        let _ = forward.await;
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let summary = state.bash_jobs.summaries("observed").pop().unwrap();
+        for _ in 0..3 {
+            tx.send(summary.clone()).unwrap();
+        }
+        let forward = tokio::spawn(bash_jobs::forward(state.clone(), rx));
+        let snapshot = recv_json(&mut updates).await;
+        assert_eq!(snapshot["type"], "bash_jobs");
+        assert_eq!(snapshot["jobs"][0]["job_id"], owned);
+        assert_eq!(snapshot["jobs"][0]["status"], "canceled");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        forward.abort();
+        let _ = forward.await;
+        drop(observer);
+        drop(updates);
+        observer_task.await.unwrap().unwrap();
+        state.bash_jobs.cleanup(None).await.unwrap();
     }
 
     #[tokio::test]

@@ -153,6 +153,8 @@ pub struct SessionModel {
     /// Transient status message (e.g. LLM retry backoff) shown in the busy
     /// indicator; cleared by the next non-status event.
     pub status: Option<String>,
+    /// Live registration only; saved messages never grant process control.
+    pub foreground_bash: std::collections::HashSet<String>,
     /// Block index of a thought collapsed during the last [`apply_event`];
     /// front-ends re-render it so the live "Thinking…" label settles even
     /// when the triggering event appends a different block.
@@ -173,6 +175,7 @@ impl SessionModel {
             phase: Phase::Idle,
             session_id: None,
             status: None,
+            foreground_bash: Default::default(),
             collapsed: None,
         }
     }
@@ -281,13 +284,26 @@ impl SessionModel {
                 invocation_id,
                 link,
             } => {
+                self.foreground_bash.remove(invocation_id);
                 let index = self.open_invocation(invocation_id)?;
                 if let Block::Tool { execution_link, .. } = &mut self.blocks[index] {
                     *execution_link = Some(link.clone());
                 }
                 Some(index)
             }
-            AgentEvent::BashForeground { .. } | AgentEvent::BashForegroundEnded { .. } => None,
+            AgentEvent::BashForeground { invocation_id } => {
+                let index = self.open_invocation(invocation_id)?;
+                if matches!(&self.blocks[index], Block::Tool { tool, execution_link: None, .. } if tool == "bash")
+                {
+                    self.foreground_bash.insert(invocation_id.clone());
+                    return Some(index);
+                }
+                None
+            }
+            AgentEvent::BashForegroundEnded { invocation_id } => {
+                self.foreground_bash.remove(invocation_id);
+                self.open_invocation(invocation_id)
+            }
             AgentEvent::QuestionAsked {
                 request_id,
                 questions,
@@ -302,6 +318,9 @@ impl SessionModel {
                 invocation_id,
                 ..
             } => {
+                if let Some(id) = invocation_id {
+                    self.foreground_bash.remove(id);
+                }
                 let (text, images) = tool_media(output);
                 let images = if let Some(id) = invocation_id {
                     if let Some(index) = self.open_invocation(id) {
@@ -361,6 +380,7 @@ impl SessionModel {
                 // Cancelling is not a failure: close the open thought and
                 // leave the transcript without inventing an error.
                 self.end_thought();
+                self.finish_ask();
                 self.status = Some(reason.clone());
                 None
             }
@@ -530,6 +550,7 @@ impl SessionModel {
         I: IntoIterator<Item = &'m Message>,
     {
         self.blocks.clear();
+        self.foreground_bash.clear();
         for message in messages {
             self.apply_message(message);
         }
@@ -734,6 +755,7 @@ impl SessionModel {
 
     /// An ask finished (success or terminal error).
     pub fn finish_ask(&mut self) {
+        self.foreground_bash.clear();
         self.phase = Phase::Idle;
         // A question still pending when the turn ends can never be answered:
         // the request is unregistered server-side (interrupt) or lost with
@@ -811,6 +833,7 @@ impl SessionModel {
     /// Clear the transcript and session identity (e.g. "new chat").
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.foreground_bash.clear();
         self.phase = Phase::Idle;
         self.session_id = None;
     }
@@ -868,6 +891,46 @@ fn image_parts(parts: &[ContentPart]) -> Vec<ContentPart> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn foreground_control_is_live_exact_and_revoked_by_link_end_or_interrupt() {
+        let mut model = SessionModel::new();
+        for id in ["a", "b"] {
+            model.apply_event(&AgentEvent::ToolStart {
+                tool: "bash".into(),
+                input: "{}".into(),
+                invocation_id: Some(id.into()),
+            });
+        }
+        model.apply_event(&AgentEvent::BashForeground {
+            invocation_id: "missing".into(),
+        });
+        assert!(model.foreground_bash.is_empty());
+        model.apply_event(&AgentEvent::BashForeground {
+            invocation_id: "b".into(),
+        });
+        assert!(!model.foreground_bash.contains("a"));
+        assert!(model.foreground_bash.contains("b"));
+        model.apply_event(&AgentEvent::ToolLinked {
+            invocation_id: "b".into(),
+            link: gewu_protocol::ExecutionLink::BashJob("j".into()),
+        });
+        model.apply_event(&AgentEvent::BashForeground {
+            invocation_id: "b".into(),
+        });
+        assert!(model.foreground_bash.is_empty());
+        model.apply_event(&AgentEvent::BashForeground {
+            invocation_id: "a".into(),
+        });
+        model.apply_event(&AgentEvent::BashForegroundEnded {
+            invocation_id: "a".into(),
+        });
+        assert!(model.foreground_bash.is_empty());
+        model.apply_event(&AgentEvent::BashForeground {
+            invocation_id: "a".into(),
+        });
+        model.finish_ask();
+        assert!(model.foreground_bash.is_empty());
+    }
     #[test]
     fn execution_links_match_the_exact_invocation_not_another_same_name_card() {
         let mut model = SessionModel::new();

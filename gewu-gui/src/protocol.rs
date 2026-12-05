@@ -23,6 +23,16 @@ pub struct TabInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
+    BashDetach {
+        tab: u64,
+        invocation_id: String,
+    },
+    Observe {
+        tab: Option<u64>,
+        session_id: Option<String>,
+        request: u64,
+        query: gewu_protocol::Observation,
+    },
     Workflow {
         tab: u64,
         request: u64,
@@ -200,6 +210,23 @@ pub struct UploadedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    BashDetached {
+        tab: u64,
+        invocation_id: String,
+    },
+    BashJobs {
+        tab: u64,
+        endpoint: String,
+        session_id: String,
+        full: bool,
+        jobs: Vec<gewu_protocol::BashJobSummary>,
+    },
+    Observation {
+        tab: u64,
+        request: u64,
+        html: String,
+        follow: bool,
+    },
     /// A durable workflow completion, independent of the current turn.
     WorkflowCompleted {
         tab: Option<u64>,

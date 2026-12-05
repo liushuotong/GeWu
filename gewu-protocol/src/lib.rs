@@ -1188,6 +1188,9 @@ pub struct WorkflowRunState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    BashCompleted {
+        job: BashJobSummary,
+    },
     BashDetached {
         id: Value,
         #[serde(flatten)]
@@ -1225,6 +1228,8 @@ pub enum ServerMessage {
     /// Consistent reconnect boundary: history before the turn and every
     /// streamed frame through `seq`. Subsequent frames are newer than it.
     SessionSnapshot {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bash_jobs: Vec<BashJobSummary>,
         session_id: String,
         messages: Vec<Message>,
         frames: Vec<ServerMessage>,
@@ -1524,6 +1529,7 @@ impl ServerMessage {
             ServerMessage::BashDetached { .. } => "bash_detached",
             ServerMessage::Observation { .. } => "observation",
             ServerMessage::BashJobs { .. } => "bash_jobs",
+            ServerMessage::BashCompleted { .. } => "bash_completed",
             ServerMessage::AgentSwitched { .. } => "agent_switched",
             ServerMessage::ModelSwitched { .. } => "model_switched",
             ServerMessage::ReasoningEffortSwitched { .. } => "reasoning_effort_switched",
@@ -1595,6 +1601,7 @@ impl ServerMessage {
             ServerMessage::Steered { id, .. } => Some(id),
             ServerMessage::QuestionReplied { id, .. } => Some(id),
             ServerMessage::Event { .. }
+            | ServerMessage::BashCompleted { .. }
             | ServerMessage::Result { .. }
             | ServerMessage::SessionSnapshot { .. }
             | ServerMessage::WorkflowProgress { .. }
@@ -1800,6 +1807,7 @@ mod tests {
             other => panic!("expected session_snapshot, got {}", other.kind()),
         }
         let with_model = ServerMessage::SessionSnapshot {
+            bash_jobs: Vec::new(),
             session_id: "s1".into(),
             messages: vec![],
             frames: vec![],
