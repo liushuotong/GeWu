@@ -159,7 +159,8 @@ async fn run_agent(agent: &mut gewu_core::Agent, prompt: &str, inbox: &Steering)
                         // The CLI runs without a question broker, so this
                         // tool is not offered here; nothing to render.
                         AgentEvent::QuestionAsked { .. }
-                        | AgentEvent::QuestionResolved { .. } => {}
+                        | AgentEvent::QuestionResolved { .. }
+                        | AgentEvent::ToolLinked { .. } => {}
                         AgentEvent::Error { error } => {
                             stop_spinner(&mut spinner_active, is_tty)?;
                             error!("Error from agent: {}", error);

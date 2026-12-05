@@ -2689,6 +2689,7 @@ mod tests {
 
     fn tool(tool: &str, output: Option<&str>) -> Block {
         Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: tool.into(),

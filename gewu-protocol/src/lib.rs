@@ -63,6 +63,7 @@ pub use release::{
 };
 
 pub use gewu_core::question::{Question, QuestionOption};
+pub use gewu_core::types::ExecutionLink;
 pub use gewu_core::types::{
     AgentEvent, ContentPart, FunctionCall, Message, TokenUsage, ToolCall, summarize_tool_input,
 };

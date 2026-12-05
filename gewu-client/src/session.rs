@@ -79,6 +79,7 @@ pub enum Block {
     Tool {
         tool: String,
         invocation_id: Option<String>,
+        execution_link: Option<gewu_protocol::ExecutionLink>,
         /// Rendered input summary (e.g. the bash command).
         input: String,
         output: Option<String>,
@@ -246,6 +247,7 @@ impl SessionModel {
             } => {
                 self.end_thought();
                 self.blocks.push(Block::Tool {
+                    execution_link: None,
                     tool: tool.clone(),
                     invocation_id: invocation_id.clone(),
                     input: summarize_tool_input(tool, input),
@@ -274,6 +276,16 @@ impl SessionModel {
                 } else {
                     self.set_tool_status(Some(tool), Some(message.clone()))
                 }
+            }
+            AgentEvent::ToolLinked {
+                invocation_id,
+                link,
+            } => {
+                let index = self.open_invocation(invocation_id)?;
+                if let Block::Tool { execution_link, .. } = &mut self.blocks[index] {
+                    *execution_link = Some(link.clone());
+                }
+                Some(index)
             }
             AgentEvent::QuestionAsked {
                 request_id,
@@ -318,6 +330,7 @@ impl SessionModel {
                     }
                 };
                 self.blocks.push(Block::Tool {
+                    execution_link: None,
                     tool: tool.clone(),
                     invocation_id: invocation_id.clone(),
                     input: String::new(),
@@ -455,6 +468,7 @@ impl SessionModel {
                 }
                 for call in tool_calls.iter().flatten() {
                     self.blocks.push(Block::Tool {
+                        execution_link: None,
                         invocation_id: None,
                         tool: call.function.name.clone(),
                         input: summarize_tool_input(&call.function.name, &call.function.arguments),
@@ -468,6 +482,7 @@ impl SessionModel {
             Message::Tool {
                 tool_name,
                 invocation_id,
+                execution_link,
                 content,
                 media,
                 ..
@@ -484,13 +499,17 @@ impl SessionModel {
                 match self.fill_open_tool(tool_name.as_deref(), &output, images) {
                     Ok(index) => {
                         if let Block::Tool {
-                            invocation_id: id, ..
+                            invocation_id: id,
+                            execution_link: link,
+                            ..
                         } = &mut self.blocks[index]
                         {
                             *id = invocation_id.clone();
+                            *link = execution_link.clone();
                         }
                     }
                     Err(images) => self.blocks.push(Block::Tool {
+                        execution_link: execution_link.clone(),
                         invocation_id: invocation_id.clone(),
                         tool: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
                         input: String::new(),
@@ -849,6 +868,43 @@ fn image_parts(parts: &[ContentPart]) -> Vec<ContentPart> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn execution_links_match_the_exact_invocation_not_another_same_name_card() {
+        let mut model = SessionModel::new();
+        for id in ["a", "b"] {
+            model.apply_event(&AgentEvent::ToolStart {
+                tool: "bash".into(),
+                input: "{}".into(),
+                invocation_id: Some(id.into()),
+            });
+        }
+        let link = gewu_protocol::ExecutionLink::BashJob("owned-job".into());
+        assert_eq!(
+            model.apply_event(&AgentEvent::ToolLinked {
+                invocation_id: "unknown".into(),
+                link: link.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            model.apply_event(&AgentEvent::ToolLinked {
+                invocation_id: "b".into(),
+                link: link.clone()
+            }),
+            Some(1)
+        );
+        assert!(matches!(
+            &model.blocks[0],
+            Block::Tool {
+                execution_link: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&model.blocks[1], Block::Tool { execution_link: Some(saved), .. } if saved == &link)
+        );
+    }
+
+    #[test]
     fn compaction_live_and_reloaded_summaries_match_without_recent_context() {
         let mut live = SessionModel::default();
         live.apply_event(&AgentEvent::Status {
@@ -1000,6 +1056,7 @@ mod tests {
         assert_eq!(
             m.blocks,
             vec![Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -1286,6 +1343,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -1674,6 +1732,7 @@ mod tests {
                 }]),
             },
             Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id: "c1".into(),
                 tool_name: Some("bash".into()),
@@ -1688,6 +1747,7 @@ mod tests {
                 Block::User("list files".into()),
                 Block::Assistant("checking".into()),
                 Block::Tool {
+                    execution_link: None,
                     invocation_id: None,
                     question: None,
                     tool: "bash".into(),
@@ -1747,6 +1807,7 @@ mod tests {
             tool_calls: Some(vec![call("1", "read_file"), call("2", "bash")]),
         });
         m.apply_message(&Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "1".into(),
             tool_name: Some("read_file".into()),
@@ -1754,6 +1815,7 @@ mod tests {
             media: vec![],
         });
         m.apply_message(&Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "2".into(),
             tool_name: Some("bash".into()),
@@ -1764,6 +1826,7 @@ mod tests {
             m.blocks,
             vec![
                 Block::Tool {
+                    execution_link: None,
                     invocation_id: None,
                     question: None,
                     tool: "read_file".into(),
@@ -1773,6 +1836,7 @@ mod tests {
                     status: None,
                 },
                 Block::Tool {
+                    execution_link: None,
                     invocation_id: None,
                     question: None,
                     tool: "bash".into(),
@@ -1813,6 +1877,7 @@ mod tests {
         assert_eq!(
             m.blocks,
             vec![Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -1845,6 +1910,7 @@ mod tests {
             }]),
         });
         m.apply_message(&Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "c1".into(),
             tool_name: Some("read_file".into()),
@@ -1855,6 +1921,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -1884,6 +1951,7 @@ mod tests {
         });
         // Sessions recorded before media was split out kept the payload here.
         m.apply_message(&Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "c1".into(),
             tool_name: Some("read_file".into()),
@@ -1939,6 +2007,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "task".into(),
@@ -1962,6 +2031,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "task".into(),

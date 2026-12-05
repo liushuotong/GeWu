@@ -395,6 +395,7 @@ mod tests {
     #[test]
     fn window_never_starts_inside_a_tool_run() {
         let tool = || Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),

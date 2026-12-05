@@ -1113,6 +1113,7 @@ mod tests {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         let mut memory = SqliteMemory::new(pool.clone(), "compact".into()).await?;
         let original = Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "call".into(),
             tool_name: None,

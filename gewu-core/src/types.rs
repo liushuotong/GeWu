@@ -227,6 +227,11 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invocation_id: Option<String>,
     },
+    /// Host-owned execution linked to an already announced invocation.
+    ToolLinked {
+        invocation_id: String,
+        link: ExecutionLink,
+    },
     /// A tool has finished executing.
     ToolFinish {
         tool: String,
@@ -460,12 +465,21 @@ pub enum Message {
         /// The name of the tool that was executed, if known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_link: Option<ExecutionLink>,
         /// The result content from the tool execution.
         content: String,
         /// Any additional media returned by the tool (e.g., images from reading a file).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         media: Vec<ContentPart>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum ExecutionLink {
+    Subagent(String),
+    BashJob(String),
 }
 
 /// Replay state belongs to exactly one endpoint and model. Anthropic stores
@@ -681,6 +695,8 @@ pub struct ToolContext {
     /// Live-status sink for this tool call; `None` when the host does not
     /// consume progress events.
     pub progress: Option<ProgressSink>,
+    /// Shared with the host so interruption cannot lose an unread link event.
+    pub execution_link: Arc<std::sync::Mutex<Option<ExecutionLink>>>,
     /// The session's selected workspace root. `None` keeps compatibility with
     /// direct tool callers, which use the tool's constructor fallback root.
     pub working_directory: Option<PathBuf>,
@@ -697,6 +713,7 @@ impl ToolContext {
             session_state: SessionState::in_memory(),
             inbox: None,
             progress: None,
+            execution_link: Default::default(),
             working_directory: None,
         }
     }
@@ -706,6 +723,16 @@ impl ToolContext {
     pub fn report_progress(&self, message: impl Into<String>) {
         if let Some(sink) = &self.progress {
             sink.send(message);
+        }
+    }
+
+    pub fn link_execution(&self, link: ExecutionLink) {
+        *self.execution_link.lock().unwrap() = Some(link.clone());
+        if let Some(sink) = &self.progress {
+            sink.send_event(AgentEvent::ToolLinked {
+                invocation_id: self.message_id.clone(),
+                link,
+            });
         }
     }
 

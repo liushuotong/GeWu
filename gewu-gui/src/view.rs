@@ -1773,6 +1773,7 @@ mod tests {
     #[test]
     fn workflow_definition_cards_keep_the_exact_revision_and_explicit_run_action() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow".into(),
@@ -1791,6 +1792,7 @@ mod tests {
     fn json_plugin_result_ids_render_application_links() {
         for tool in ["plugin_call", "plg_demo_echo_123"] {
             let (ws, id) = tab_with_blocks(vec![Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: tool.into(),
@@ -2516,6 +2518,7 @@ mod tests {
     #[test]
     fn single_tool_renders_row_and_output() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -2543,6 +2546,7 @@ mod tests {
     fn tool_card_html_renders_one_run() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -2553,6 +2557,7 @@ mod tests {
             },
             Block::Assistant("between".into()),
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -2593,6 +2598,7 @@ mod tests {
              node polish: pending, 0 done, 0 failed";
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2602,6 +2608,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2665,6 +2672,7 @@ mod tests {
         let start = "Started workflow run r-9. It executes in the background; check on it with \
              workflow_status (run_id: \"r-9\").";
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2688,6 +2696,7 @@ mod tests {
     #[test]
     fn workflow_start_without_live_state_stays_plain() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2704,6 +2713,7 @@ mod tests {
     #[test]
     fn running_workflow_start_draws_a_pending_graph() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2730,6 +2740,7 @@ mod tests {
              node read: pending, 0 done, 0 failed";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2739,6 +2750,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2765,6 +2777,7 @@ mod tests {
         let start = "Started workflow run r-77. It executes in the background.";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2775,6 +2788,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2784,6 +2798,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2808,6 +2823,7 @@ mod tests {
         let tab = ws.tab(id).unwrap();
         assert!(is_workflow_run(&tab.model.blocks[0..2]));
         assert!(!is_workflow_run(&[Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -2875,6 +2891,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -2904,6 +2921,7 @@ mod tests {
     #[test]
     fn expanded_tool_renders_image_media_inline() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2932,6 +2950,7 @@ mod tests {
     #[test]
     fn non_raster_media_is_never_inlined() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2951,6 +2970,7 @@ mod tests {
     fn oversized_image_falls_back_to_a_note() {
         let data = "A".repeat(MAX_INLINE_IMAGE_BYTES + 4);
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2969,6 +2989,7 @@ mod tests {
     #[test]
     fn image_payload_is_attribute_escaped() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2987,6 +3008,7 @@ mod tests {
     fn expanded_tool_shows_the_full_command() {
         let long_command = format!("echo {} # padded well past one line", "x".repeat(120));
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3012,6 +3034,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3030,6 +3053,7 @@ mod tests {
     fn consecutive_tools_group_and_expand() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3039,6 +3063,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3068,6 +3093,7 @@ mod tests {
     fn skill_loads_are_not_grouped_with_neighboring_tools() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3077,6 +3103,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3086,6 +3113,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "skill".into(),
@@ -3095,6 +3123,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3104,6 +3133,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3127,6 +3157,7 @@ mod tests {
     #[test]
     fn running_tool_shows_spinner() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3146,6 +3177,7 @@ mod tests {
     #[test]
     fn finished_tool_has_no_running_indicator() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3163,6 +3195,7 @@ mod tests {
     #[test]
     fn running_tool_shows_its_live_status() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "task".into(),
@@ -3182,6 +3215,7 @@ mod tests {
     #[test]
     fn tool_status_is_hidden_once_the_tool_finishes() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "task".into(),
@@ -3198,6 +3232,7 @@ mod tests {
     fn running_group_says_exploring() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3207,6 +3242,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3225,6 +3261,7 @@ mod tests {
     fn finished_group_has_no_running_class() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3234,6 +3271,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3258,6 +3296,7 @@ mod tests {
         // label pulses and the expanded rows show only the pending spinner.
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3267,6 +3306,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3671,6 +3711,7 @@ mod tests {
 
     fn question_block(question: QuestionState) -> Block {
         Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: Some(question),
             tool: "question".into(),
@@ -3791,6 +3832,7 @@ mod tests {
             questions: vec![sample_question()],
         });
         let bash = Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),

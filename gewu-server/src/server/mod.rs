@@ -1046,6 +1046,9 @@ impl ServerState {
 /// Without this, the next LLM request would contain an assistant message
 /// with tool calls but no matching tool results, which providers reject.
 async fn patch_dangling_tool_calls(agent: &mut gewu_core::Agent) {
+    if agent.repair_interrupted_tools().await {
+        return;
+    }
     let messages = agent.memory.messages();
     let Some(last_assistant_index) = messages.iter().rposition(
         |m| matches!(m, Message::Assistant { tool_calls: Some(calls), .. } if !calls.is_empty()),
@@ -1084,6 +1087,7 @@ async fn patch_dangling_tool_calls(agent: &mut gewu_core::Agent) {
         agent
             .memory
             .add_message(Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id,
                 tool_name,
@@ -3822,6 +3826,7 @@ mod tests {
         agent
             .memory
             .add_message(Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id: "call-1".to_string(),
                 tool_name: Some("echo".to_string()),
