@@ -224,7 +224,12 @@ serve(activate=fixture_adapter.activate, call=call)
     if mode == "wait" {
         assert!(interrupted);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while !workspace.path().join("cancel-state").exists() {
+            // write_text creates the file before its cancellation payload is readable.
+            while std::fs::read_to_string(workspace.path().join("cancel-state"))
+                .ok()
+                .as_deref()
+                != Some("CANCELLED")
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })

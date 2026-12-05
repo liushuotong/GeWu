@@ -27,6 +27,7 @@ test('an expanded running tool shows its full command', async ({page})=>{
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await prompt.fill('run the slow command');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.press('Enter');
 
     const row=page.locator('.tool-row').first();
@@ -61,6 +62,7 @@ test('long single-line output collapses and expands again', async ({page})=>{
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await prompt.fill('run the wide command');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.press('Enter');
 
     const output=page.locator('pre.tool-output').first();

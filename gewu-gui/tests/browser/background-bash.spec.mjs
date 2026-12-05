@@ -1,5 +1,24 @@
 import {expect,test} from '@playwright/test';
 import {startFixture} from './fixtures.mjs';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+
+test('graceful server shutdown drains an actual background process',async({page})=>{
+  const fixture=await startFixture();let closed=false;
+  try {
+    await page.goto(fixture.url);
+    await expect(page.locator('#transcript')).toContainText('connected');
+    const prompt=page.getByRole('textbox',{name:'Message'});
+    await expect(prompt).toBeEnabled();
+    await prompt.fill('call bash {"command":"echo $$ > shutdown.pid; sleep 60","run_in_background":true}');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();await prompt.press('Enter');
+    await expect.poll(()=>readFile(join(fixture.root,'shutdown.pid'),'utf8').catch(()=>'' )).toMatch(/^\d+\n$/);
+    const pid=Number(await readFile(join(fixture.root,'shutdown.pid'),'utf8'));
+    expect(()=>process.kill(pid,0)).not.toThrow();
+    await fixture.close();closed=true;
+    await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}}).toBe(true);
+  } finally {if(!closed)await fixture.close();}
+});
 
 test('a background command releases the turn, exposes both streams, and stops without a model call', async ({page})=>{
   let calls=0;
@@ -18,6 +37,7 @@ test('a background command releases the turn, exposes both streams, and stops wi
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await prompt.fill('run fixture in background');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.press('Enter');
     await expect(page.getByText('Parent can continue',{exact:true})).toBeVisible();
     await page.getByRole('button',{name:'Bash job output'}).click();

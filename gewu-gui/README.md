@@ -124,7 +124,11 @@ and dock preference are remembered locally; refresh starts in the normal layout.
 | Workspace header | Expand or collapse its session list |
 | Send / Stop | Send the composer / interrupt (buttons) |
 | Session click | Switch sessions |
-| `×` on a session | Close the session |
+| `×` on a session | Close its view; saved history is kept |
+| Session history | Reopen a closed conversation in its original workspace |
+| Move to background | Promote the same running Bash process |
+| Bash job output / Stop job | Inspect/stop the session's owned background job |
+| View subagent / Subagents | Read-only child history and bounded public live output |
 | Tool row / `… +N lines` | Expand or collapse tool output |
 | `+ Explored: …` | Expand or collapse a run of tool calls |
 | Question card tabs | Switch between the agent's questions; Submit answers them all, Dismiss returns "dismissed" |

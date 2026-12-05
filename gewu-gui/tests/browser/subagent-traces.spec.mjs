@@ -26,7 +26,9 @@ test('canceling a task stops its actual command and a deliberate resume repairs 
     await page.goto(fixture.url);
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
-    await prompt.fill('start cancelable review'); await prompt.press('Enter');
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await prompt.fill('start cancelable review');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();await prompt.press('Enter');
     await expect.poll(()=>readFile(join(fixture.root,'child.pid'),'utf8').catch(()=>'' )).toMatch(/^\d+\n$/);
     const pid=Number(await readFile(join(fixture.root,'child.pid'),'utf8'));
     const inspect=page.getByRole('button',{name:'View subagent',exact:true});
@@ -39,7 +41,8 @@ test('canceling a task stops its actual command and a deliberate resume repairs 
     await expect(dialog).toContainText('No active invocation on this host');
     expect(fixture.requests).toHaveLength(2);
     await page.keyboard.press('Escape');
-    await prompt.fill(`resume ${child}`); await prompt.press('Enter');
+    await prompt.fill(`resume ${child}`);
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();await prompt.press('Enter');
     await expect(page.getByText('parent completed',{exact:true})).toBeVisible();
     expect(await readFile(join(fixture.root,'child.starts'),'utf8')).toBe('start\n');
     const resumed=fixture.requests.find(turn=>JSON.stringify(turn.messages.filter(message=>message.role==='user').at(-1)?.content).includes('resumed child work'));
@@ -60,7 +63,9 @@ test('a failed child remains inspectable without a new provider request',async({
     await page.goto(fixture.url);
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
-    await prompt.fill('start failing review'); await prompt.press('Enter');
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await prompt.fill('start failing review');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();await prompt.press('Enter');
     await expect(page.getByText('parent saw failure',{exact:true})).toBeVisible();
     const count=fixture.requests.length;
     await page.getByRole('button',{name:'View subagent',exact:true}).click();
@@ -91,6 +96,7 @@ test('the parent can inspect a saved child without running it again', async ({pa
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await prompt.fill('delegate fixture');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.press('Enter');
     await expect(page.getByText('parent finished',{exact:true})).toBeVisible();
     const requests=fixture.requests.length;
@@ -137,6 +143,7 @@ test('live child output can be followed without restarting or canceling the chil
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt=page.getByRole('textbox',{name:'Message'});
     await prompt.fill('start live probe');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.press('Enter');
     await page.getByRole('button',{name:'View subagent'}).click();
     const dialog=page.getByRole('dialog',{name:'Subagents'});

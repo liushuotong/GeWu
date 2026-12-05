@@ -17,9 +17,11 @@ function respond(command, extra={}) {
 }
 async function start(page,fixture) {
   await page.goto(fixture.url);
+  await expect(page.locator('#transcript')).toContainText('connected');
   const prompt=page.getByRole('textbox',{name:'Message'});
   await expect(prompt).toBeEnabled();
-  await prompt.fill('start job'); await prompt.press('Enter');
+  await prompt.fill('start job');
+  await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();await prompt.press('Enter');
   await expect(page.getByText('Parent is free',{exact:true})).toBeVisible();
 }
 const gated='printf before; while [ ! -f release ]; do sleep .02; done; printf after';

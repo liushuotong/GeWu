@@ -11,6 +11,7 @@ test('closing a session keeps its transcript and reopens its original workspace'
     await expect(page.getByRole('textbox',{name:'Message'})).toBeEnabled();
     const prompt=page.getByRole('textbox',{name:'Message'});
     await prompt.fill('Remember this conversation');
+    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.press('Enter');
     await expect(page.locator('#transcript')).toContainText('No plugin tool selected.');
     const tabId=await page.locator('[data-session-workspace-group="other"] [data-session-tab]').getAttribute('data-session-tab');

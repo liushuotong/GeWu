@@ -20,6 +20,7 @@ async function ask(page,fixture) {
   await expect(page.locator('#transcript')).toContainText('connected');
   const prompt=page.getByRole('textbox',{name:'Message'});
   await prompt.fill('run a foreground command');
+  await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
   await prompt.press('Enter');
 }
 
