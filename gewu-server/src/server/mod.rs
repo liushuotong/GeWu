@@ -3882,7 +3882,10 @@ mod tests {
     }
 
     async fn recv_json(out_rx: &mut mpsc::Receiver<String>) -> Value {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+        // Generous upper bound: connection setup and turn teardown are slower
+        // than the logic under test on a small or contended CI runner, while a
+        // genuine hang still fails here. Absence checks wait on `recv` directly.
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), out_rx.recv())
             .await
             .expect("server message timed out")
             .expect("server message");

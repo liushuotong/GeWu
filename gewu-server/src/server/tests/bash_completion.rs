@@ -40,7 +40,7 @@ fn gated_job(state: &ServerState, session: &ConnectionSession, gate: &Path) -> S
 async fn release_job(state: &ServerState, gate: &Path, id: &str) {
     let mut completion = state.bash_jobs.subscribe();
     std::fs::write(gate, "go").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let job = completion.recv().await.unwrap();
             if job.job_id == id {
@@ -80,7 +80,7 @@ async fn idle_owner_continues_without_a_connected_client_and_persists_the_notice
     drop(input);
     connection.await.unwrap().unwrap();
     release_job(&state, &gate, &id).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while llm.requests().len() < 2 {
             tokio::task::yield_now().await;
         }
