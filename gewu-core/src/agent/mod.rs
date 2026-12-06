@@ -920,7 +920,7 @@ impl Agent {
                             }],
                         })
                         .await;
-                    events.push(AgentEvent::Status { message });
+                    events.push(AgentEvent::Steered { text: message });
                 }
             }
         }

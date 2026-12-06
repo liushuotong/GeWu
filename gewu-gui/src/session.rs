@@ -455,7 +455,7 @@ impl GuiSession {
                     tab.workspace = info.active_workspace;
                 }
             }
-            if let Err(e) = self.observe(id, session_id, true).await {
+            if let Err(e) = self.observe(id, session_id).await {
                 warn!("failed to restore observer for tab {id}: {e}");
             }
         }
@@ -892,7 +892,7 @@ impl GuiSession {
             }
         }
         self.conns.entry(id).or_default().client = Some(client);
-        self.observe(id, session_id.into(), true).await?;
+        self.observe(id, session_id.into()).await?;
         Ok(id)
     }
 
@@ -925,7 +925,7 @@ impl GuiSession {
         Ok(())
     }
 
-    async fn observe(&mut self, tab_id: u64, session_id: String, restore: bool) -> Result<()> {
+    async fn observe(&mut self, tab_id: u64, session_id: String) -> Result<()> {
         let observer = self
             .endpoint
             .connect_with_token(self.server_token.as_deref())
@@ -933,27 +933,7 @@ impl GuiSession {
         let mut stream = observer.watch_session(session_id).await?;
         let tx = self.tab_tx.clone().expect("running event loop");
         let task = tokio::spawn(async move {
-            let mut first = true;
-            while let Some(mut frame) = stream.next_frame().await {
-                // After our own turn finishes, the local model already has
-                // every event. Do not replace it with an idle snapshot and
-                // shift block indices by discarding connection-local notes.
-                if first
-                    && !restore
-                    && let Ok(ServerMessage::SessionSnapshot {
-                        busy: false,
-                        session_id,
-                        bash_jobs,
-                        ..
-                    }) = frame
-                {
-                    frame = Ok(ServerMessage::BashJobs {
-                        id: None,
-                        session_id,
-                        jobs: bash_jobs,
-                    });
-                }
-                first = false;
+            while let Some(frame) = stream.next_frame().await {
                 if tx
                     .send(TabEvent {
                         tab_id,
@@ -2254,6 +2234,15 @@ impl GuiSession {
                         }
                     }
                     model.phase = if busy { Phase::Busy } else { Phase::Idle };
+                    // Keep local connection notes so handoff does not shift rendered control indices.
+                    model.blocks.splice(
+                        0..0,
+                        tab.model
+                            .blocks
+                            .iter()
+                            .take_while(|block| matches!(block, Block::Info(_)))
+                            .cloned(),
+                    );
                     let changed = tab.model.blocks != model.blocks
                         || tab.model.phase != model.phase
                         || tab.model.foreground_bash != model.foreground_bash;
@@ -2556,7 +2545,7 @@ impl GuiSession {
                 .is_some_and(|conn| conn.observing)
                 && let Some(session_id) = session_id
             {
-                self.observe(event.tab_id, session_id, false).await?;
+                self.observe(event.tab_id, session_id).await?;
             }
             if active_id == event.tab_id && !self.file_cache.contains_key("") {
                 self.send_refreshed_tree(sender).await?;

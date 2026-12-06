@@ -13,14 +13,14 @@ const newParser='    with path.open(newline="", encoding="utf-8") as handle:\n  
 const text=message=>typeof message.content==='string'?message.content:(message.content??[]).map(part=>part.text??'').join('');
 const tool=(name,args,id='case-call')=>({index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}});
 
-test('Live Work: repair, same-process handoff, independent review, completion and a real HTML report',async({page},testInfo)=>{
+test('Live Work: repair, same-process handoff, review and automatic result verification from one prompt',async({page},testInfo)=>{
   let releaseReview;
   let reviewTimer;
   const reviewGate=new Promise(resolve=>{releaseReview=()=>{clearTimeout(reviewTimer);resolve();};});
   const fixture=await startFixture({async respond(turn,res){
     const reviewer=turn.messages.some(message=>message.role==='user'&&text(message).includes('CASE_REVIEW:'));
     const marker=turn.messages.findLastIndex(message=>message.role==='user'&&text(message).startsWith('CASE:'));
-    const asked=marker<0?'':text(turn.messages[marker]);
+    const completion=turn.messages.findLastIndex(message=>message.role==='user'&&text(message).startsWith('Background bash '));
     const results=turn.messages.slice(marker+1).filter(message=>message.role==='tool');
     const send=(delta,reason=null)=>res.write(`data: ${JSON.stringify({id:'fixture',model:'fixture',object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason:reason}]})}\n\n`);
     res.writeHead(200,{'content-type':'text/event-stream'});
@@ -37,11 +37,16 @@ test('Live Work: repair, same-process handoff, independent review, completion an
         await reviewGate;
         send({},'stop');res.end('data: [DONE]\n\n');return;
       }
-    } else if (asked.startsWith('CASE: summarize')) {
-      if (!results.length) calls=[tool('read_file',{file_path:'report.acceptance.json'},'manifest'),{...tool('read_file',{file_path:'report.html'},'report'),index:1}];
+    } else if (completion>marker) {
+      const completedResults=turn.messages.slice(completion+1).filter(message=>message.role==='tool');
+      if (!completedResults.length) {
+        const job_id=text(turn.messages[completion]).match(/^Background bash (\S+):/)[1];
+        calls=[tool('bash_output',{job_id},'acceptance-output')];
+      } else if (completedResults.length===1) calls=[tool('read_file',{file_path:'report.acceptance.json'},'manifest'),{...tool('read_file',{file_path:'report.html'},'report'),index:1}];
       else {
-        const evidence=results.map(text).join('\n');
-        send({content:evidence.includes('"passed"')&&evidence.includes('&lt;script&gt;')?'Verified the frozen acceptance result and the escaped HTML report.':'Could not verify the final artifacts.'});
+        const evidence=completedResults.map(text).join('\n');
+        const verified=['"status":"succeeded"','ACCEPTED snapshot=','"passed"','&lt;script&gt;'].every(item=>evidence.includes(item));
+        send({content:verified?'Verified the frozen acceptance result and the escaped HTML report.':'Could not verify the final artifacts.'});
       }
     } else {
       const steps=[
@@ -52,7 +57,7 @@ test('Live Work: repair, same-process handoff, independent review, completion an
         ['task',{description:'Independent CSV review',prompt:'CASE_REVIEW: Independently read report.py, test_report.py, baseline.log and report.acceptance.json. Check CSV parsing and HTML escaping. Do not edit. Do not claim the gated acceptance has passed.',subagent_type:'explore'}],
       ];
       if (results.length<steps.length) calls=[tool(...steps[results.length])];
-      else send({content:results.map(text).join('\n').includes('Reviewed actual parser')?'Review complete. Acceptance is still running; no automatic follow-up is needed.':'Review did not verify the repair.'});
+      else send({content:results.map(text).join('\n').includes('Reviewed actual parser')?'Review complete. Acceptance is still running; I will check it when notified.':'Review did not verify the repair.'});
     }
     if(calls) send({tool_calls:calls});
     send({},calls?'tool_calls':'stop');res.end('data: [DONE]\n\n');
@@ -92,7 +97,7 @@ test('Live Work: repair, same-process handoff, independent review, completion an
     await expect(review.getByRole('region',{name:'Live subagent output'})).toBeInViewport();
     await page.screenshot({path:testInfo.outputPath('review.png')});
     await page.keyboard.press('Escape');releaseReview();
-    await expect(page.getByText('Review complete. Acceptance is still running; no automatic follow-up is needed.',{exact:true})).toBeVisible();
+    await expect(page.getByText('Review complete. Acceptance is still running; I will check it when notified.',{exact:true})).toBeVisible();
     const calls=fixture.requests.length;
     await page.getByRole('button',{name:'New session in other',exact:true}).click();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
@@ -104,7 +109,8 @@ test('Live Work: repair, same-process handoff, independent review, completion an
     const output=page.getByRole('dialog',{name:'Bash job'});
     await expect(output.locator('pre')).toContainText('Ran 4 tests');
     await expect(output.locator('pre')).toContainText('ACCEPTED snapshot=');
-    expect(fixture.requests).toHaveLength(calls);
+    await expect(page.getByText('Verified the frozen acceptance result and the escaped HTML report.',{exact:true})).toHaveCount(1);
+    expect(fixture.requests).toHaveLength(calls+3);
     const manifest=JSON.parse(await readFile(join(fixture.root,'report.acceptance.json'),'utf8'));
     expect(manifest.status).toBe('passed');
     expect(manifest.snapshot_sha256).toBe(captured.snapshot_sha256);
@@ -126,13 +132,11 @@ test('Live Work: repair, same-process handoff, independent review, completion an
     await expect(preview.getByRole('cell',{name:'微胶质细胞',exact:true})).toBeVisible();
     await expect(preview.locator('script')).toHaveCount(0);
     await preview.screenshot({path:testInfo.outputPath('report.png')});await preview.close();
-    expect(fixture.requests).toHaveLength(calls);
-    await prompt.fill('CASE: summarize the final report');
-    await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();await prompt.press('Enter');
-    await expect(page.getByText('Verified the frozen acceptance result and the escaped HTML report.',{exact:true})).toBeVisible();
-    const followup=fixture.requests.find(turn=>turn.messages.some(message=>message.role==='user'&&text(message).startsWith('CASE: summarize')));
+    expect(fixture.requests).toHaveLength(calls+3);
+    const followup=fixture.requests[calls];
     expect(followup.messages.map(text).join('\n')).toContain('Background bash');
     expect(followup.messages.map(text).join('\n')).toContain('bash_output(job_id=');
+    expect(fixture.requests.at(-1).messages.filter(message=>message.role==='user'&&text(message).startsWith('CASE:'))).toHaveLength(1);
   } catch(error) {throw new Error(`${error}\n${fixture.log()}`);}
   finally {releaseReview();await fixture.close();}
 });

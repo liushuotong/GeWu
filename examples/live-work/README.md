@@ -1,4 +1,4 @@
-# Live Work: fix, test, review, inspect
+# Live Work: fix, background, review — then let the agent finish
 
 A small, deliberately broken CSV → HTML project, not a pre-solved demo.
 `report.py` splits physical lines and commas instead of parsing CSV records.
@@ -32,11 +32,13 @@ The case proves:
    or executing the command twice.
 4. An independent `explore` child actually reads the source, tests, baseline
    failure log and captured manifest. Its public output can be followed.
-5. Completion arrives while another conversation is selected. Clicking it
-   opens the owning job's real output, without a provider call.
+5. Completion arrives while another conversation is selected and automatically
+   resumes the owning agent. It reads job output and the final artifacts, then
+   summarizes them without a second user prompt.
 6. The generated report opens through Files → Preview and contains the correct
    quoted/Unicode cells, with script-like input escaped as text.
-7. Only an explicit follow-up asks the agent to summarize the verified artifacts.
+7. Clicking the notice, inspecting output and previewing the report add no model
+   calls beyond the automatic continuation.
 
 There is also a temporary input-drift probe after capture: the frozen candidate
 still passes and its digest is **not** the changed working file's digest. The
@@ -70,8 +72,10 @@ Then start this command in the foreground (I will click Move to background):
   set -o pipefail; python3 acceptance.py --wait-for release --output report.html 2>&1 | tee acceptance.log
 After handoff, delegate an independent explore reviewer to read report.py,
 test_report.py, baseline.log and report.acceptance.json. Do not edit in review.
-Distinguish code review from a completed acceptance result. Do not poll/sleep
-for completion, and do not automatically start another turn when Bash finishes.
+Distinguish code review from a completed acceptance result. Do not poll or sleep
+for completion. If no useful work remains, finish your response; completion will
+resume you automatically. When notified, read the Bash result, report.acceptance.json
+and report.html, then give a final summary grounded in those artifacts.
 ```
 
 Expand the tool group if needed, click **Move to background**, then **View
@@ -90,8 +94,10 @@ python3 acceptance.py --output report.html
 ```
 
 Click the completion notice → inspect output → close the inspector → Files →
-Refresh files → right-click `report.html` → Preview. Ask for a final summary
-grounded in `report.acceptance.json` and the HTML. Real-model choices may differ;
+Refresh files → right-click `report.html` → Preview. The agent should return
+automatically to inspect and summarize the artifacts; no follow-up prompt is
+needed. This makes additional model calls. Explicit Stop or closing the session
+tab pauses continuation; switching conversations does not. Real-model choices may differ;
 the automated fixture result is not a claim that a particular live provider ran.
 
 ## Artifact contract

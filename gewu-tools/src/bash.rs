@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::path::PathBuf;
 
+const BACKGROUND_GUIDANCE: &str = "This unfinished command is running in the background, not a success result. Continue useful independent work; do not wait, sleep, or poll merely for completion. If nothing useful remains, finish your response. Natural completion will notify you and resume the session unless the user has paused it. When notified, read the finished job output and continue the user's task. User cancellation does not trigger automatic continuation.";
+
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct BashArgs {
     pub command: String,
@@ -160,8 +162,9 @@ impl Tool for BashTool {
             )?;
             return Ok(ToolResult::new(
                 "bash",
-                serde_json::json!({"job_id":id,"status":"running","next_action":"bash_output"})
-                    .to_string(),
+                serde_json::json!({"job_id":id,"status":"running","next_action":"bash_output",
+                    "message":BACKGROUND_GUIDANCE})
+                .to_string(),
             ));
         }
         let timeout = input.timeout.unwrap_or_else(default_timeout);
@@ -178,10 +181,16 @@ impl Tool for BashTool {
             .context("Failed to spawn bash command")?;
         let execution = match foreground.wait(ctx).await {
             crate::bash_jobs::WaitResult::Completed(execution) => execution,
-            crate::bash_jobs::WaitResult::Backgrounded { job_id, status } => return Ok(ToolResult::new("bash", serde_json::json!({
-                "job_id":job_id,"status":status,"next_action":"bash_output",
-                "message":"The user moved unfinished work to managed background execution. This is not a success result. Continue useful unrelated work; do not wait, sleep, or poll merely for completion. If no useful work remains, finish your response. Completion does not automatically resume the agent."
-            }).to_string())),
+            crate::bash_jobs::WaitResult::Backgrounded { job_id, status } => {
+                return Ok(ToolResult::new(
+                    "bash",
+                    serde_json::json!({
+                        "job_id":job_id,"status":status,"next_action":"bash_output",
+                        "message":BACKGROUND_GUIDANCE
+                    })
+                    .to_string(),
+                ));
+            }
         };
         use crate::bash_jobs::JobStatus;
         let mut output = String::from_utf8_lossy(&execution.stdout.bytes).into_owned();

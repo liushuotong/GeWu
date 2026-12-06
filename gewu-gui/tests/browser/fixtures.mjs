@@ -90,7 +90,10 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     // the browser, is the surface that names plugin tools.
     const command = Array.isArray(askedMessage?.content) ? askedMessage.content.find(p => p.type === 'text')?.text ?? asked : asked;
     const askedCall = /^call\s+(\S+)\s+(\{[^\n]*\})$/m.exec(command.trim());
-    if (askedCall && !afterTool) {
+    if (asked.startsWith('Background bash ')) {
+      send({role:'assistant',content:'Background result received.'});
+      send({},'stop');
+    } else if (askedCall && !afterTool) {
       const name = turn.tools?.find(t => t.function.name === askedCall[1]
         || t.function.name.endsWith(`.${askedCall[1]}`)
         || (t.function.name.startsWith('plg_') && t.function.name.includes(`_${askedCall[1]}_`)))?.function.name;

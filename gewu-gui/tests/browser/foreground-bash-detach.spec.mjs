@@ -6,7 +6,8 @@ import {startFixture} from './fixtures.mjs';
 function respondWith(commands) {
   return (turn,res)=>{
     const first=turn.messages.every(message=>message.role!=='tool');
-    const delta=first ? {tool_calls:commands.map((command,index)=>({index,id:`foreground-${index}`,type:'function',function:{name:'bash',arguments:JSON.stringify(typeof command==='string'?{command}:command)}}))} : {content:'Parent can continue'};
+    const completion=turn.messages.some(message=>message.role==='user'&&JSON.stringify(message.content).includes('Background bash '));
+    const delta=first ? {tool_calls:commands.map((command,index)=>({index,id:`foreground-${index}`,type:'function',function:{name:'bash',arguments:JSON.stringify(typeof command==='string'?{command}:command)}}))} : {content:completion?'Parent continued after completion':'Parent can continue'};
     res.writeHead(200,{'content-type':'text/event-stream'});
     for(const [d,reason] of [[delta,null],[{},first?'tool_calls':'stop']]) {
       res.write(`data: ${JSON.stringify({id:'fixture',model:'fixture',object:'chat.completion.chunk',choices:[{index:0,delta:d,finish_reason:reason}]})}\n\n`);
@@ -57,6 +58,27 @@ test('moving foreground Bash releases the turn with the same process and continu
     await dialog.getByRole('button',{name:'Close',exact:true}).click();
     await expect(page.locator('[data-job-status]')).toHaveText('canceled');
     expect(fixture.requests).toHaveLength(2);
+  } finally {await fixture.close();}
+});
+
+test('a promoted command completes once and resumes its idle owner in another conversation',async({page})=>{
+  const fixture=await startFixture({respond:respondWith([
+    'echo $$ > foreground.pid; echo start >> starts; while [ ! -f release ]; do sleep .01; done; printf accepted',
+  ])});
+  try {
+    await ask(page,fixture);
+    await expect.poll(()=>readFile(join(fixture.root,'foreground.pid'),'utf8').catch(()=>'')).toMatch(/^\d+\n$/);
+    const pid=Number(await readFile(join(fixture.root,'foreground.pid'),'utf8'));
+    await page.getByRole('button',{name:'Move to background',exact:true}).click();
+    await expect(page.getByText('Parent can continue',{exact:true})).toBeVisible();
+    expect(()=>process.kill(pid,0)).not.toThrow();
+    await page.getByRole('button',{name:'New session in other',exact:true}).click();
+    await writeFile(join(fixture.root,'release'),'go');
+    await page.locator('[data-bash-completion]').filter({hasText:'succeeded'}).click();
+    await expect(page.getByRole('dialog',{name:'Bash job'}).locator('pre')).toHaveText('accepted');
+    await expect(page.getByText('Parent continued after completion',{exact:true})).toHaveCount(1);
+    expect(await readFile(join(fixture.root,'starts'),'utf8')).toBe('start\n');
+    expect(fixture.requests).toHaveLength(3);
   } finally {await fixture.close();}
 });
 

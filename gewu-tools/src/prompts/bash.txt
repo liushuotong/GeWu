@@ -121,6 +121,9 @@ It returns an owned job_id immediately. Use bash_output(job_id, stream, cursor)
 for bounded status/output reads and bash_kill(job_id) to stop it. Background
 work is host-local, not recovered after a server restart. A user may also move
 an already-running foreground command to the background without restarting it.
-Completion is delivered passively; do useful other work rather than polling or
-sleeping just for completion. A missing timeout means 120 seconds in foreground
+Natural completion notifies you and automatically resumes the session unless the
+user has paused it. Continue independent work; do not poll or sleep merely for
+completion. If nothing useful remains, finish your response. When notified, read
+the finished job output and continue the user's task. User-canceled jobs do not
+trigger automatic continuation. A missing timeout means 120 seconds in foreground
 and no deadline for preset background; an explicit timeout is never reset.

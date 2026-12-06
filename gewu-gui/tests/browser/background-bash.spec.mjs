@@ -73,9 +73,11 @@ test('background JSON has the same secret protection in the inspector and provid
     await ask('call bash {"command":"cat credentials.json"}',1);
     const foreground=fixture.requests.at(-1).messages.filter(message=>message.role==='tool').at(-1);
     expect(text(foreground)).toBe('{"password":"[redacted]"}');
-    await ask('call bash {"command":"cat credentials.json","run_in_background":true}',2);
-    const admission=fixture.requests.at(-1).messages.filter(message=>message.role==='tool').at(-1);
+    await ask('call bash {"command":"cat credentials.json; while [ ! -f secret-release ]; do sleep .01; done","run_in_background":true}',2);
+    const admission=fixture.requests.flatMap(turn=>turn.messages).findLast(message=>message.role==='tool'&&text(message).includes('"job_id"'));
     const {job_id}=JSON.parse(text(admission));
+    await writeFile(join(fixture.root,'secret-release'),'go');
+    await expect(page.getByText('Background result received.',{exact:true})).toHaveCount(1);
     await page.getByRole('button',{name:'Bash job output',exact:true}).click();
     const dialog=page.getByRole('dialog',{name:'Bash job'});
     await expect(dialog.locator('pre')).toHaveText('{"password":"[redacted]"}');

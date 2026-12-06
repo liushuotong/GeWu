@@ -1,6 +1,7 @@
 # Live Work
 
-Background Bash, inspectable delegation, and actionable in-app completion.
+Background Bash that brings the agent back when it finishes, inspectable
+delegation, and actionable in-app completion.
 Start with the [runnable fix/test/review case](../examples/live-work/README.md).
 
 ## Use
@@ -18,19 +19,28 @@ Start with the [runnable fix/test/review case](../examples/live-work/README.md).
   that ownership boundary.
 - Completion notices show success, failure, timeout or neutral cancellation,
   even when another open conversation is selected. Click to select/reopen the
-  owner and inspect output. Notifications, reads and job stops do not call a model.
+  owner and inspect output. Clicking, reading and stopping jobs do not call a model.
 
-Agent completion is passive: an active agent may consume it at its next normal
-model boundary. An idle/paused agent is not automatically resumed. `task` remains
-synchronous; this feature is not an asynchronous task scheduler.
+Natural Bash completion (success, failure or timeout) automatically notifies the
+owning agent. A busy agent receives it at a safe model boundary; an agent that
+finished its answer starts another turn, without another user message or a
+connected browser. The notice identifies the job and how to read its redacted
+output. This **can make additional provider calls and spend tokens**; subsequent
+actions depend on the task and model, not a guaranteed automatic repair loop.
+
+Explicit Stop or closing the session tab pauses continuation. Results remain
+available, but observing/reopening the session does not unpause it; send a message
+to continue. Explicit job cancellation, including lifecycle cleanup, is passive
+even if cancellation cleanup fails. `task` remains synchronous; no asynchronous
+task scheduler is introduced.
 
 ## Lifetimes and permissions
 
 | Action | Effect |
 | --- | --- |
 | Switch conversation / disconnect browser | Server-owned work continues. |
-| Close session tab | Stops its current turn, closes the view, **keeps history**; already-backgrounded jobs continue. |
-| Stop conversation | Cancels foreground/child work, not promoted jobs. Original execution links remain. |
+| Close session tab | Pauses the agent, closes the view, **keeps history**; already-backgrounded processes continue without automatically resuming the agent. |
+| Stop conversation | Pauses continuation and cancels foreground/child work, not promoted jobs. Original execution links remain. |
 | Close inspector | Closes observation only. |
 | Delete session explicitly | Cleans jobs in its subtree before deleting stored history. Cleanup failure prevents deletion. |
 | Graceful server shutdown | Cancels/drains owned jobs. |
@@ -90,8 +100,8 @@ only on intentional resume, not by observation. History with no active invocatio
 is never presented as proof of a successful terminal outcome.
 
 Linux process ownership is verified; macOS parity is not claimed here. Arbitrary
-daemon escape, durable Bash/log recovery, OS notifications, automatic repair and
-idle continuation are outside this feature.
+daemon escape, durable Bash/log recovery, OS notifications and guaranteed automatic
+repair are outside this feature.
 
 ## Notification recovery and wire boundary
 
@@ -100,8 +110,18 @@ hints. Subscribers receive no command/output bodies in these hints. Retained
 summaries are included in `SessionSnapshot.bash_jobs`; broadcast lag reconciles
 from that same manager instead of silently dropping completion. Process output
 and repeated notification history are not accumulated in `LiveTurn.frames`.
-The post-result observer handoff reconciles these summaries even when transcript
-replacement is skipped, so a job finishing during the handoff still notifies.
+The post-result observer handoff reconciles the full authoritative snapshot,
+including an automatic continuation that finished before observation attached.
+Ingested agent notices are saved as user-level inbox data and emitted through the
+existing `steered` message event, not transient status, so live and reloaded
+transcripts keep the same message boundaries. Explicit-user reminder cadence is
+not advanced by these machine notices.
+
+Agent delivery uses the existing owner-local inbox and serialized session runner,
+not the browser's completion event. Each job runner enqueues after settling output
+and cleanup, before releasing its background guard. Busy/finalizing owners recheck
+pending work; queued completions may share the next iteration. Both delivery and
+job retention are bounded and host-local, not restart-recoverable or exactly-once.
 
 Other open conversations receive immediate in-app notices. Closed/disconnected
 owners reconcile when reopened/reconnected, **within host retention**. The browser

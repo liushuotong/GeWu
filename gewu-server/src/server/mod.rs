@@ -3267,6 +3267,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[cfg(unix)]
+    mod bash_completion;
+    #[cfg(unix)]
     mod plugins;
     #[cfg(target_os = "linux")]
     mod shutdown;

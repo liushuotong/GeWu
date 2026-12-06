@@ -321,7 +321,7 @@ pub enum AgentEvent {
         request_id: String,
         answers: Option<Vec<Vec<String>>>,
     },
-    /// A steering message was appended to the running conversation.
+    /// An inbox message (user steering or background notice) was appended.
     ///
     /// Emitted when a message sent through the agent's
     /// [`Steering`](crate::agent::Steering) handle is injected into history

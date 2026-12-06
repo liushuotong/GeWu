@@ -221,12 +221,12 @@ impl Steering {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn passive_bash_completion_does_not_request_another_turn() {
+    fn passive_bash_cancellation_does_not_request_another_turn() {
         let inbox = Steering::new();
         inbox.notify_passive(BackgroundNotification {
             source: "bash".into(),
             id: "job".into(),
-            status: "succeeded".into(),
+            status: "canceled".into(),
             output: "use bash_output".into(),
         });
         assert!(!inbox.is_pending());

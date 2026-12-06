@@ -5,8 +5,23 @@ import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {port,startFixture} from './fixtures.mjs';
 
-test('completion during the result-to-observer handoff is reconciled without reload',async({page})=>{
-  const fixture=await startFixture();
+for(const timing of ['running','finished']) {
+test(`a ${timing} automatic continuation survives the result-to-observer handoff`,async({page})=>{
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  let allowHandoff;
+  const handoffGate=new Promise(resolve=>{allowHandoff=resolve;});
+  const fixture=await startFixture({async respond(turn,res){
+    const text=message=>typeof message.content==='string'?message.content:(message.content??[]).map(part=>part.text??'').join('');
+    const completion=turn.messages.some(message=>message.role==='user'&&text(message).startsWith('Background bash '));
+    const launch=!turn.messages.some(message=>message.role==='tool');
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    const send=(delta,finish_reason=null)=>res.write(`data: ${JSON.stringify({id:'fixture',model:'fixture',object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason}]})}\n\n`);
+    if(!launch&&!completion) await handoffGate;
+    if(completion&&timing==='running') await gate;
+    send(launch?{tool_calls:[{index:0,id:'job',type:'function',function:{name:'bash',arguments:JSON.stringify({command:'printf ready; while [ ! -f handoff-release ]; do sleep .01; done',run_in_background:true})}}]}:{content:completion?'Automatic continuation finished.':'Parent is free'});
+    send({},launch?'tool_calls':'stop');res.end('data: [DONE]\n\n');
+  }});
   const sockets=new Set();
   let released=false,owner,snapshot,gateError,gui;
 
@@ -44,11 +59,18 @@ test('completion during the result-to-observer handoff is reconciled without rel
         if(finished&&value.op==='usage'&&!released) {
           released=true;
           (async()=>{
+            await handoffGate;
             await writeFile(join(fixture.root,'handoff-release'),'go');
             await expect.poll(async()=>{
               const reply=await request({id:'jobs',op:'list_bash_jobs',session_id:owner});
               return reply.jobs?.[0]?.status;
             }).toBe('succeeded');
+            if(timing==='finished') {
+              await expect.poll(async()=>{
+                const reply=await request({id:'history',op:'get_session',session_id:owner});
+                return JSON.stringify(reply.messages);
+              }).toContain('Automatic continuation finished.');
+            } else await expect.poll(()=>fixture.requests.length).toBe(3);
           })().catch(error=>{gateError=error;}).finally(()=>upstream.write(line+'\n'));
         } else upstream.write(line+'\n');
       }
@@ -80,13 +102,30 @@ test('completion during the result-to-observer handoff is reconciled without rel
     await prompt.fill('call bash {"command":"printf ready; while [ ! -f handoff-release ]; do sleep .01; done","run_in_background":true}');
     await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
     await prompt.press('Enter');
+    const row=page.locator('.tool-row').first();
+    await expect(row).toBeVisible();
+    const originalBlock=await row.getAttribute('data-block');
+    await page.getByRole('button',{name:'Show more',exact:true}).click();
+    await expect(page.locator('pre.tool-output')).toContainText('User cancellation does not trigger automatic continuation.');
+    allowHandoff();
     await expect.poll(()=>snapshot?.bash_jobs?.[0]?.status).toBe('succeeded');
     expect(released).toBe(true);
     expect(gateError).toBeUndefined();
     await expect(page.locator('[data-bash-completion]')).toContainText('succeeded');
     await expect(page.locator('[data-job-status]')).toHaveText('succeeded');
-    expect(fixture.requests).toHaveLength(2);
+    if(timing==='running') {
+      expect(snapshot.busy).toBe(true);
+      await expect(page.getByRole('button',{name:'Interrupt',exact:true})).toBeVisible();
+      release();
+    } else expect(snapshot.busy).toBe(false);
+    await expect(page.getByText('Automatic continuation finished.',{exact:true})).toHaveCount(1);
+    expect(await row.getAttribute('data-block')).toBe(originalBlock);
+    await expect(page.locator('pre.tool-output')).toContainText('User cancellation does not trigger automatic continuation.');
+    await expect(page.getByRole('button',{name:'Interrupt',exact:true})).toBeHidden();
+    expect(fixture.requests).toHaveLength(3);
   } finally {
+    allowHandoff();
+    release();
     if(gui&&gui.exitCode===null&&gui.signalCode===null) {
       const exited=once(gui,'exit');
       gui.kill('SIGINT');
@@ -98,3 +137,4 @@ test('completion during the result-to-observer handoff is reconciled without rel
     await fixture.close();
   }
 });
+}

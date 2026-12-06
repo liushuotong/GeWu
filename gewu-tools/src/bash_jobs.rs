@@ -909,12 +909,18 @@ async fn run(
         });
     }
     if background && let Some(inbox) = &job.inbox {
-        inbox.notify_passive(BackgroundNotification {
+        let notification = BackgroundNotification {
             source: "bash".into(),
             id: id.clone(),
             status: format!("{status:?}"),
             output: format!("Read the output with bash_output(job_id={id})."),
-        });
+        };
+        // Failed cancellation cleanup can display Failed; it must not resume work.
+        if *cancel.borrow() {
+            inbox.notify_passive(notification);
+        } else {
+            inbox.notify(notification);
+        }
     }
     job.state.lock().unwrap().background_guard.take();
     if background {
@@ -1381,6 +1387,110 @@ tail'"#,
         let mut command = Command::new("bash");
         command.args(["-c", script]);
         command
+    }
+
+    #[tokio::test]
+    async fn natural_background_completion_requests_continuation_after_settlement() {
+        use gewu_core::agent::{IdleAction, InboxMessage};
+        for promoted in [false, true] {
+            for expected in [JobStatus::Succeeded, JobStatus::Failed, JobStatus::TimedOut] {
+                for paused in [false, true] {
+                    let manager = BashJobs::default();
+                    let inbox = Steering::new();
+                    let other = Steering::new();
+                    let directory = tempfile::tempdir().unwrap();
+                    let gate = directory.path().join("release");
+                    let mut ctx = ToolContext::new("owner", "call");
+                    ctx.inbox = Some(inbox.clone());
+                    let child = command(&format!(
+                        "printf ready; while [ ! -f '{}' ]; do sleep .01; done; exit {}",
+                        gate.display(),
+                        if expected == JobStatus::Failed { 7 } else { 0 }
+                    ));
+                    let (id, foreground) = if promoted {
+                        let foreground = manager
+                            .foreground(&ctx, child, Duration::from_secs(60), true, true)
+                            .unwrap();
+                        (
+                            manager.detach("owner", "call").unwrap().job_id.unwrap(),
+                            Some(foreground),
+                        )
+                    } else {
+                        (manager.start_with_context(&ctx, child, None).unwrap(), None)
+                    };
+                    let job = manager.owned("owner", &id).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while job.state.lock().unwrap().stdout.bytes != b"ready" {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(inbox.idle_action(), IdleAction::Wait);
+                    if paused {
+                        inbox.pause();
+                    }
+                    if expected == JobStatus::TimedOut {
+                        job.state.lock().unwrap().deadline = Some(Instant::now());
+                        job.backgrounded.send_replace(true);
+                    } else {
+                        std::fs::write(&gate, "go").unwrap();
+                    }
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        job.done.subscribe().wait_for(|done| *done),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    let page = manager
+                        .output("owner", &id, OutputStream::Stdout, 0, 1024)
+                        .unwrap();
+                    assert_eq!(page.status, expected);
+                    assert_eq!(page.output, "ready");
+                    assert!(!page.cleanup_pending);
+                    assert_eq!(inbox.should_resume(), !paused);
+                    assert_eq!(
+                        inbox.idle_action(),
+                        IdleAction::Resume,
+                        "completion must be queued before releasing the last background guard"
+                    );
+                    let notices = inbox.drain_messages();
+                    assert!(matches!(&notices[..], [InboxMessage::Background(n)]
+                        if n.id == id && n.source == "bash" && n.output.contains("bash_output")));
+                    assert!(!inbox.is_pending());
+                    assert!(!other.is_pending());
+                    assert_eq!(inbox.idle_action(), IdleAction::Finish);
+                    drop(foreground);
+                    manager.cleanup(None).await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_cleanup_failure_does_not_request_continuation() {
+        let manager = BashJobs::default();
+        let inbox = Steering::new();
+        let id = manager
+            .start("owner", command("sleep 60"), None, Some(inbox.clone()))
+            .unwrap();
+        let job = manager.owned("owner", &id).unwrap();
+        // Fault at the cleanup outcome: cancellation may be displayed as Failed.
+        job.state.lock().unwrap().cleanup_pending = true;
+        job.cancel.send_replace(true);
+        job.done.subscribe().wait_for(|done| *done).await.unwrap();
+        assert_eq!(
+            manager
+                .output("owner", &id, OutputStream::Stdout, 0, 4)
+                .unwrap()
+                .status,
+            JobStatus::Failed
+        );
+        assert!(!inbox.should_resume());
+        assert_eq!(inbox.drain_messages().len(), 1);
+        job.state.lock().unwrap().cleanup_pending = false;
+        manager.cleanup(None).await.unwrap();
     }
 
     #[tokio::test]
