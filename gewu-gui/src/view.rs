@@ -108,6 +108,30 @@ fn render_transcript_range(out: &mut String, tab: &Tab, start: usize, end: usize
 
 /// Render one non-tool transcript block.
 fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, streaming: bool) {
+    if let Block::User(text) = block
+        && let Some((job_id, label, tone)) = bash_completion(tab, index, text)
+    {
+        let glyph = match tone {
+            "finished" => "✓",
+            "failed" => "!",
+            _ => "–",
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\">\
+             <span class=\"activity-mark\" aria-hidden=\"true\">{glyph}</span><span>{label}</span>{}</div>",
+            crate::observation::button(
+                &gewu_protocol::Observation::Bash {
+                    job_id: job_id.into(),
+                    stderr: false,
+                    cursor: 0,
+                    stop: false,
+                },
+                "View output",
+            )
+        );
+        return;
+    }
     if let Block::Compaction { summary } = block {
         let _ = writeln!(
             out,
@@ -128,6 +152,34 @@ fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, stream
     let _ = writeln!(out, "<div class=\"block {class}\" data-block=\"{index}\">");
     write_block_body(out, tab, block, index, streaming);
     out.push_str("</div>\n");
+}
+
+fn bash_completion<'a>(
+    tab: &Tab,
+    index: usize,
+    text: &'a str,
+) -> Option<(&'a str, &'static str, &'static str)> {
+    let (header, instruction) = text.split_once('\n')?;
+    let (id, status) = header.strip_prefix("Background bash ")?.split_once(": ")?;
+    uuid::Uuid::parse_str(id).ok()?;
+    // The wire/history format is shared with user turns; require the exact job link.
+    if instruction != format!("Read the output with bash_output(job_id={id}).")
+        || !tab.model.blocks[..index].iter().any(|block| {
+            matches!(block, Block::Tool {
+                execution_link: Some(gewu_protocol::ExecutionLink::BashJob(job)), ..
+            } if job == id)
+        })
+    {
+        return None;
+    }
+    let (label, tone) = match status {
+        "Succeeded" => ("Background task completed", "finished"),
+        "Failed" => ("Background task failed", "failed"),
+        "TimedOut" => ("Background task timed out", "failed"),
+        "Canceled" => ("Background task canceled", "canceled"),
+        _ => return None,
+    };
+    Some((id, label, tone))
 }
 
 /// The message-actions trigger and its menu, written inside the message
@@ -619,16 +671,31 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     let (name, title) = tool_row(tool, input);
     let running = output.is_none();
     let expanded = tab.expanded_outputs.contains(&index);
+    let compact = (tool == "bash_output"
+        || matches!(
+            execution_link,
+            Some(gewu_protocol::ExecutionLink::BashJob(_))
+        ))
+        && output.is_none_or(|text| !text.starts_with("Error:"));
     let _ = writeln!(
         out,
         "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
-         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-execution-id=\"{}\" data-block=\"{index}\">\
+         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-execution-id=\"{}\" data-block=\"{index}\" aria-expanded=\"{expanded}\">\
+         {}\
          <span class=\"tool-name\">{}</span>{} <span class=\"tool-title\">{}</span>{}\
          {}</button>",
         if running { " running" } else { "" },
         tab.id,
         tab.id,
         escape(invocation_id.unwrap_or("")),
+        if compact {
+            format!(
+                "<span class=\"tool-disclosure\" aria-hidden=\"true\">{}</span>",
+                if expanded { "−" } else { "+" }
+            )
+        } else {
+            String::new()
+        },
         escape(name),
         if running {
             "<span class=\"tool-spinner\" aria-hidden=\"true\"></span>"
@@ -678,14 +745,7 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             escape(tab.model.session_id.as_deref().unwrap_or(""))
         );
     }
-    let child = match execution_link {
-        Some(gewu_protocol::ExecutionLink::Subagent(id)) => Some(id.as_str()),
-        None if tool == "task" => output
-            .and_then(|text| text.lines().next())
-            .and_then(|line| line.strip_prefix("task_id: ")),
-        _ => None,
-    };
-    if let Some(child) = child {
+    if let Some(child) = child_session_id(tool, output, *execution_link) {
         out.push_str(&crate::observation::button(
             &gewu_protocol::Observation::Subagent {
                 child_session_id: child.into(),
@@ -711,6 +771,10 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str("</div>\n");
         return;
     };
+    if compact && !expanded {
+        out.push_str("</div>\n");
+        return;
+    }
     if tool == "workflow"
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
         && value["ok"] == true
@@ -803,6 +867,20 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     out.push_str("</div>\n");
 }
 
+fn child_session_id<'a>(
+    tool: &str,
+    output: Option<&'a str>,
+    link: Option<&'a gewu_protocol::ExecutionLink>,
+) -> Option<&'a str> {
+    match link {
+        Some(gewu_protocol::ExecutionLink::Subagent(id)) => Some(id),
+        None if tool == "task" => output
+            .and_then(|text| text.lines().next())
+            .and_then(|line| line.strip_prefix("task_id: ")),
+        _ => None,
+    }
+}
+
 /// Whether any image part is a raster format the GUI draws inline.
 fn has_inline_image(images: &[ContentPart]) -> bool {
     images.iter().any(|part| {
@@ -856,6 +934,7 @@ fn tool_name(tool: &str) -> &str {
         "webfetch" | "web_fetch" => "fetch",
         "websearch" | "web_search" => "search",
         "shell" => "bash",
+        "bash_output" => "bash",
         "workflow_start" => "wf·start",
         "workflow_status" => "wf·status",
         "workflow_cancel" => "wf·cancel",
@@ -865,6 +944,7 @@ fn tool_name(tool: &str) -> &str {
 
 fn tool_row<'a>(tool: &'a str, input: &str) -> (&'a str, String) {
     let title = match tool {
+        "bash_output" => "Background output".into(),
         "workflow_start" => crate::workflow::spec_title(input).unwrap_or_else(|| input.to_string()),
         // Status/cancel inputs are already just the run_id.
         "workflow_status" | "workflow_cancel" => input.to_string(),
@@ -1269,7 +1349,12 @@ fn selectable_effort(model: &ModelSummary, effort: &str) -> bool {
 pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     // Mode controls are rendered with status updates, including busy changes.
     let mut out = String::from("<div class=\"status-inner\">");
-    if tab.model.session_id.is_some() {
+    if tab.model.session_id.is_some()
+        && tab.model.blocks.iter().any(|block| {
+            matches!(block, Block::Tool { tool, output, execution_link, .. }
+                if child_session_id(tool, output.as_deref(), execution_link.as_ref()).is_some())
+        })
+    {
         out.push_str(&crate::observation::button(
             &gewu_protocol::Observation::Subagents { cursor: None },
             "Subagents",
@@ -2532,6 +2617,150 @@ mod tests {
         assert!(html.contains("&lt;b&gt;hi&lt;/b&gt;"), "{html}");
         assert!(html.contains("<strong>bold</strong>"), "{html}");
         assert!(!html.contains("<b>hi</b>"), "user HTML must be escaped");
+    }
+
+    fn execution_block(
+        tool: &str,
+        link: Option<gewu_protocol::ExecutionLink>,
+        output: &str,
+    ) -> Block {
+        Block::Tool {
+            tool: tool.into(),
+            input: r#"{"job_id":"c90c061f-c713-4175-8541-f9bc7ffd64ce"}"#.into(),
+            output: Some(output.into()),
+            execution_link: link,
+            invocation_id: None,
+            images: Vec::new(),
+            status: None,
+            question: None,
+        }
+    }
+
+    #[test]
+    fn compact_background_notice_is_not_a_user_message_or_agent_instruction() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        for (status, label) in [
+            ("Succeeded", "Background task completed"),
+            ("Failed", "Background task failed"),
+            ("TimedOut", "Background task timed out"),
+            ("Canceled", "Background task canceled"),
+        ] {
+            let (mut ws, id) = tab_with_blocks(vec![execution_block(
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+                "{}",
+            )]);
+            let tab = ws.tab_mut(id).unwrap();
+            let index = tab.model.apply_event(&AgentEvent::Steered {
+                text: format!(
+                    "Background bash {job}: {status}\nRead the output with bash_output(job_id={job})."
+                ),
+            }).unwrap();
+            let html = block_html(tab, index).unwrap();
+            assert!(html.contains(label), "{html}");
+            assert!(html.contains("class=\"block activity"), "{html}");
+            assert!(html.contains("View output"), "{html}");
+            assert!(!html.contains("class=\"block user\""), "{html}");
+            assert!(!html.contains("Message actions"), "{html}");
+            assert!(!html.contains("Read the output"), "{html}");
+            assert!(!html.contains("Background bash "), "{html}");
+            assert!(transcript_html(tab).contains(&html));
+        }
+    }
+
+    #[test]
+    fn compact_notice_does_not_hide_human_text_or_unlinked_notifications() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        for text in [
+            format!(
+                "Background bash {job}: Succeeded\nRead the output with bash_output(job_id={job})."
+            ),
+            "Background bash <script>: Succeeded\nPlease explain this notice.".into(),
+        ] {
+            let (ws, id) = tab_with_blocks(vec![Block::User(text.clone())]);
+            let html = transcript_html(ws.tab(id).unwrap());
+            assert!(html.contains("class=\"block user\""), "{html}");
+            assert!(html.contains(&escape(&text)), "{html}");
+        }
+        let quoted = format!(
+            "Background bash {job}: Succeeded\nRead the output with bash_output(job_id={job}).\nWhat does this mean?"
+        );
+        let (ws, id) = tab_with_blocks(vec![
+            execution_block(
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+                "{}",
+            ),
+            Block::User(quoted.clone()),
+        ]);
+        assert!(
+            block_html(ws.tab(id).unwrap(), 1)
+                .unwrap()
+                .contains(&escape(&quoted))
+        );
+    }
+
+    #[test]
+    fn compact_bash_cards_hide_raw_envelopes_but_expand_losslessly() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        let output = r#"{"job_id":"c90c061f-c713-4175-8541-f9bc7ffd64ce","status":"succeeded","output":"BACKGROUND_DONE\n"}"#;
+        for (tool, link) in [
+            (
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+            ),
+            ("bash_output", None),
+        ] {
+            let (mut ws, id) = tab_with_blocks(vec![execution_block(tool, link, output)]);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(!html.contains("class=\"tool-output\""), "{html}");
+            if tool == "bash_output" {
+                assert!(html.contains("Background output"), "{html}");
+                assert!(!html.contains(job), "{html}");
+            } else {
+                assert!(html.contains("Bash job output"), "{html}");
+            }
+            ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(html.contains(&escape(output)), "{html}");
+        }
+    }
+
+    #[test]
+    fn compact_bash_output_keeps_read_errors_visible_without_expansion() {
+        let (ws, id) = tab_with_blocks(vec![execution_block(
+            "bash_output",
+            None,
+            "Error: background Bash job not found",
+        )]);
+        let html = transcript_html(ws.tab(id).unwrap());
+        assert!(
+            html.contains("Error: background Bash job not found"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn compact_subagents_entry_requires_an_inspectable_child() {
+        let (mut ws, id) = tab_with_blocks(vec![]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.model.set_session(Some("parent".into()));
+        assert!(!status_html(tab, &[]).contains(">Subagents<"));
+        tab.model
+            .blocks
+            .push(execution_block("task", None, "permission denied"));
+        assert!(!status_html(tab, &[]).contains(">Subagents<"));
+        for link in [
+            None,
+            Some(gewu_protocol::ExecutionLink::Subagent("child".into())),
+        ] {
+            tab.model.blocks.push(execution_block(
+                "task",
+                link,
+                "task_id: child\nreview result",
+            ));
+            assert!(status_html(tab, &[]).contains(">Subagents<"));
+        }
     }
 
     #[test]

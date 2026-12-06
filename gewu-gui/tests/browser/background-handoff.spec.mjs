@@ -105,7 +105,7 @@ test(`a ${timing} automatic continuation survives the result-to-observer handoff
     const row=page.locator('.tool-row').first();
     await expect(row).toBeVisible();
     const originalBlock=await row.getAttribute('data-block');
-    await page.getByRole('button',{name:'Show more',exact:true}).click();
+    await row.click();
     await expect(page.locator('pre.tool-output')).toContainText('User cancellation does not trigger automatic continuation.');
     allowHandoff();
     await expect.poll(()=>snapshot?.bash_jobs?.[0]?.status).toBe('succeeded');

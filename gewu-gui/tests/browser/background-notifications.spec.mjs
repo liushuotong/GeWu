@@ -106,7 +106,7 @@ for (const [status,command,extra] of [['failed','printf failure; exit 7',{}],['t
     const fixture=await startFixture({respond:respond(command,extra)});
     try {
       await start(page,fixture,false);
-      await expect(page.locator('[data-bash-completion]')).toContainText(status);
+      await expect(page.locator('[data-bash-completion]')).toContainText(status.replaceAll('_',' '));
       await expect(page.getByText('Continued after background completion.',{exact:true})).toHaveCount(1);
       expect(completionRequests(fixture)).toHaveLength(1);
       const calls=fixture.requests.length;

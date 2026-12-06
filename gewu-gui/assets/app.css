@@ -609,6 +609,34 @@ body {
   border-left: 1px solid var(--line-strong);
 }
 
+/* Background events are activity, not messages from the user. */
+.block.activity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 4px 0;
+  color: var(--text-dim);
+  font: 12px/1.5 var(--mono);
+}
+
+.activity-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  color: var(--accent);
+}
+
+.activity.failed .activity-mark { color: var(--warn); }
+.activity.canceled .activity-mark { color: var(--text-faint); }
+.block.activity .tool-more { font-size: 11px; color: var(--text-faint); }
+.block.activity .tool-more:hover { color: var(--accent); }
+
 /* Compaction divider: a distinct card marking where earlier context was
  * summarized away — amber, echoing the status bar's context-usage warn. */
 .block.compaction {
@@ -1095,6 +1123,8 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.tool-disclosure { color: var(--text-faint); }
 
 .tool.depth-1 {
   margin-left: 10px;
@@ -2305,6 +2335,15 @@ body {
 
 .toast.completion { border-color: var(--accent); cursor: pointer; text-align: left; }
 .toast.completion.failed { border-color: var(--warn); }
+
+.toast.bash-completion {
+  border-color: var(--line-strong);
+  border-left-color: var(--accent-dim);
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.toast.bash-completion.failed { border-left-color: var(--warn); }
+.toast.bash-completion:hover { color: var(--text); border-color: var(--accent-dim); }
 
 .toast.leaving {
   opacity: 0;

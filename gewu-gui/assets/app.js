@@ -1339,7 +1339,7 @@ import {panelHost} from './panels.mjs';
       node.className = `toast completion bash-completion ${job.status === 'succeeded' ? 'finished' : job.status === 'canceled' ? '' : 'failed'}`;
       node.dataset.bashCompletion = job.job_id;
       const label = document.querySelector(`[data-session-tab="${message.tab}"] .session-label`)?.textContent || job.session_id.slice(0, 8);
-      node.textContent = `${label.slice(0,100)} · Bash ${job.job_id.slice(0,8)} · ${job.status}${job.cleanup_pending ? ' (cleanup pending)' : ''} — View output`;
+      node.textContent = `${label.slice(0,48)} · Background task ${job.status.replaceAll('_', ' ')}${job.cleanup_pending ? ' (cleanup pending)' : ''} · View output`;
       node.addEventListener('click', () => {
         node.remove();
         requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
