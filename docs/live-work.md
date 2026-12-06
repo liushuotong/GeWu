@@ -36,6 +36,12 @@ synchronous; this feature is not an asynchronous task scheduler.
 | Graceful server shutdown | Cancels/drains owned jobs. |
 | Server restart | No Bash adoption/recovery. Old job links explicitly show unavailable; they are not success results. |
 
+Reload/reconnect restores this browser tab's open views and active selection,
+not every saved conversation. Open-view state is endpoint-scoped sessionStorage;
+a first visit (or unavailable storage after reload) opens only the newest saved
+session. **Session history** opens other conversations on demand. Closing a view
+does not delete its history or change another browser's open views.
+
 Background admission/detach/kill are enabled for server-hosted Build/General and
 eligible config-defined profiles, not Plan, safe-mode Explore, embedded CLI
 Bash or durable workflow component agents. Plan still permits ordinary foreground
@@ -58,6 +64,10 @@ Unrepresentable deadlines are rejected before spawning.
 - Model output pages default to **16 KiB**, cap at **64 KiB**, and use stable,
   redacted UTF-8 byte cursors. Output clipping, drain errors and process failure
   are distinct; inspect both streams and error metadata.
+- Sensitive JSON fields are redacted before output is paged or wrapped for a
+  model. JSON-like objects are buffered until parseable; incomplete/malformed
+  objects (including capture-clipped objects) are withheld rather than exposed
+  as plaintext. Ordinary text and bracketed progress logs still stream.
 - Failed cleanup reports `cleanup_pending: true`, retains the actual owned
   scope and its admission capacity, and allows Stop job to retry. A cancellation
   request is not proof that the process stopped.
@@ -90,6 +100,8 @@ hints. Subscribers receive no command/output bodies in these hints. Retained
 summaries are included in `SessionSnapshot.bash_jobs`; broadcast lag reconciles
 from that same manager instead of silently dropping completion. Process output
 and repeated notification history are not accumulated in `LiveTurn.frames`.
+The post-result observer handoff reconciles these summaries even when transcript
+replacement is skipped, so a job finishing during the handoff still notifies.
 
 Other open conversations receive immediate in-app notices. Closed/disconnected
 owners reconcile when reopened/reconnected, **within host retention**. The browser

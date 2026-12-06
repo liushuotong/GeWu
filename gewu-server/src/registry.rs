@@ -608,7 +608,7 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
     if !skills.is_empty() {
         tools.push(Box::new(SkillTool::new(skills.clone())));
     }
-    if matches!(*name, "build" | "plan" | "general") {
+    if inputs.bash_jobs.is_some() && matches!(*name, "build" | "plan" | "general") {
         tools.push(Box::new(gewu_tools::bash_jobs::BashJobTool(
             inputs.bash_jobs.clone(),
             false,
@@ -892,6 +892,36 @@ pub fn profile_reminder(previous: Option<&str>, target: &str) -> gewu_core::agen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bash_job_tools_require_a_manager_without_changing_mode_catalogs() {
+        let pool = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        for managed in [false, true] {
+            for profile in ["build", "plan", "general", "explore"] {
+                let mut inputs = test_inputs(
+                    profile,
+                    Arc::new(DummyLlm),
+                    pool.clone(),
+                    directory.path().into(),
+                    vec![],
+                    vec![],
+                    "s",
+                );
+                if managed {
+                    inputs.bash_jobs = Some(Default::default());
+                }
+                let (_, tools) = build_tool_registry_and_list(&inputs).unwrap();
+                for name in ["bash_output", "bash_kill"] {
+                    assert_eq!(
+                        tools.iter().any(|tool| tool.name() == name),
+                        managed && profile != "explore",
+                        "{profile}, managed={managed}: {name}"
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn subagent_inherits_current_model_and_resume_keeps_its_selection() {

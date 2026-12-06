@@ -595,11 +595,7 @@ pub async fn serve(
     while tasks.join_next().await.is_some() {}
     connections.abort_all();
     while connections.join_next().await.is_some() {}
-    state.shutdown_turns().await;
-    state.bash_jobs.cleanup(None).await?;
-    state.workflow_service().await?.shutdown().await;
-    state.bootstrap.plugins.close_all().await?;
-    Ok(())
+    state.shutdown().await
 }
 
 /// The transport a connection came in on.
@@ -635,6 +631,22 @@ async fn accept_loop(
 // ---------------------------------------------------------------------------
 
 impl ServerState {
+    async fn shutdown(&self) -> Result<()> {
+        self.shutdown_turns().await;
+        let bash = self.bash_jobs.cleanup(None).await;
+        if let Some(service) = self.workflow_service.get() {
+            service.shutdown().await;
+        }
+        let plugins = self.bootstrap.plugins.close_all().await;
+        match (bash, plugins) {
+            (Err(bash), Err(plugins)) => {
+                anyhow::bail!("Bash cleanup: {bash}; plugin cleanup: {plugins}")
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     async fn workflow_service(&self) -> Result<Arc<crate::workflows::WorkflowService>> {
         Ok(self
             .workflow_service
@@ -3256,6 +3268,8 @@ mod tests {
 
     #[cfg(unix)]
     mod plugins;
+    #[cfg(target_os = "linux")]
+    mod shutdown;
 
     // -- Test doubles -------------------------------------------------------
 
@@ -4096,6 +4110,65 @@ mod tests {
         drop(updates);
         observer_task.await.unwrap().unwrap();
         state.bash_jobs.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_an_inspected_bash_job_preserves_stderr_and_cursor() {
+        let state = server_state_with(TestLlm::plain());
+        state
+            .sessions
+            .lock()
+            .await
+            .insert("observed".into(), plain_session());
+        let mut command = tokio::process::Command::new("bash");
+        command.args([
+            "-c",
+            "printf stdout; printf 'skip-stderr-ready' >&2; sleep 60",
+        ]);
+        let id = state
+            .bash_jobs
+            .start("observed", command, None, None)
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state
+                .bash_jobs
+                .output(
+                    "observed",
+                    &id,
+                    gewu_tools::bash_jobs::OutputStream::Stderr,
+                    0,
+                    1024,
+                )
+                .unwrap()
+                .output
+                != "skip-stderr-ready"
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let reply = bash_jobs::handle(
+            &state,
+            None,
+            serde_json::json!(1),
+            Some("observed".into()),
+            Op::Observe(gewu_protocol::Observation::Bash {
+                job_id: id,
+                stderr: true,
+                cursor: 5,
+                stop: true,
+            }),
+        )
+        .await
+        .unwrap();
+        state.bash_jobs.cleanup(None).await.unwrap();
+        let Handled::Reply(ServerMessage::Observation { result, .. }) = reply else {
+            panic!("expected an observation");
+        };
+        assert_eq!(result["output"], "stderr-ready");
+        assert_eq!(result["next_cursor"], 17);
+        assert_eq!(result["status"], "canceled");
     }
 
     #[tokio::test]

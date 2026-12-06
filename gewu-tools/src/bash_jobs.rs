@@ -236,9 +236,9 @@ impl BashJobs {
                 !context.as_ref().is_some_and(ToolContext::is_aborted),
                 "background_cancelled: surrounding run was canceled before admission"
             );
-            let mut jobs = self.jobs.lock().unwrap();
+            let jobs = self.jobs.lock().unwrap();
             Self::reserve_background(
-                &mut jobs,
+                &jobs,
                 owner,
                 spawning
                     .iter()
@@ -339,7 +339,7 @@ impl BashJobs {
 
     pub fn detach(&self, owner: &str, invocation_id: &str) -> anyhow::Result<DetachResult> {
         let spawning = self.spawning.lock().unwrap();
-        let mut jobs = self.jobs.lock().unwrap();
+        let jobs = self.jobs.lock().unwrap();
         let (id, job) = jobs
             .iter()
             .find(|(_, job)| {
@@ -371,7 +371,7 @@ impl BashJobs {
             }
         }
         Self::reserve_background(
-            &mut jobs,
+            &jobs,
             owner,
             spawning
                 .iter()
@@ -424,22 +424,19 @@ impl BashJobs {
     }
 
     fn reserve_background(
-        jobs: &mut HashMap<String, Arc<Job>>,
+        jobs: &HashMap<String, Arc<Job>>,
         owner: &str,
         starting_owned: usize,
         starting_global: usize,
     ) -> anyhow::Result<()> {
         let mut running = 0;
         let mut owned = 0;
-        let mut finished = Vec::new();
-        for (id, job) in jobs.iter() {
+        for job in jobs.values() {
             let state = job.state.lock().unwrap();
             if !state.background && !state.cleanup_pending {
                 continue;
             }
-            if let Some(ended) = state.done.filter(|_| !state.cleanup_pending) {
-                finished.push((ended, id.clone(), job.owner == owner));
-            } else {
+            if state.done.is_none() || state.cleanup_pending {
                 running += 1;
                 owned += usize::from(job.owner == owner);
             }
@@ -448,18 +445,6 @@ impl BashJobs {
             owned + starting_owned < 3 && running + starting_global < 32,
             "background_limit_reached: background job limit reached"
         );
-        finished.sort_by_key(|(ended, _, _)| *ended);
-        let owned_finished = finished.iter().filter(|(_, _, local)| *local).count();
-        for (_, id, _) in finished
-            .iter()
-            .filter(|(_, _, local)| *local)
-            .take(owned_finished.saturating_sub(RETAINED - 1))
-        {
-            jobs.remove(id);
-        }
-        for (_, id, _) in finished.iter().take(finished.len().saturating_sub(63)) {
-            jobs.remove(id);
-        }
         Ok(())
     }
 
@@ -577,7 +562,7 @@ impl BashJobs {
             OutputStream::Stdout => &state.stdout,
             OutputStream::Stderr => &state.stderr,
         };
-        let text = gewu_core::redaction::redact_stream_prefix(
+        let text = gewu_core::redaction::redact_output_prefix(
             &cap.bytes,
             state.done.is_some()
                 && cap.dropped == 0
@@ -1016,6 +1001,111 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn structured_output_is_redacted_before_paging_and_tool_wrapping() {
+        let manager = Arc::new(BashJobs::default());
+        let id = manager
+            .start(
+                "s",
+                command(
+                    r#"printf '{"password":"unregistered-output-canary","keep":7}'; printf '{"access_token":"unregistered-stderr-canary"}' >&2"#,
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+        let job = manager.owned("s", &id).unwrap();
+        job.done.subscribe().wait_for(|done| *done).await.unwrap();
+        let mut output = String::new();
+        let mut cursor = 0;
+        loop {
+            let page = manager
+                .output("s", &id, OutputStream::Stdout, cursor, 4)
+                .unwrap();
+            output.push_str(&page.output);
+            cursor = page.next_cursor;
+            if !page.more {
+                break;
+            }
+        }
+        assert_eq!(output, r#"{"keep":7,"password":"[redacted]"}"#);
+        let tool = BashJobTool(Some(manager.clone()), false);
+        let result = tool
+            .execute(
+                serde_json::json!({"job_id":id,"stream":"stderr"}),
+                &ToolContext::new("s", "read"),
+            )
+            .await
+            .unwrap();
+        let page: JobPage = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(page.output, r#"{"access_token":"[redacted]"}"#);
+        manager.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_structured_output_is_withheld_without_moving_public_cursors() {
+        let manager = BashJobs::default();
+        let directory = tempfile::tempdir().unwrap();
+        let gate = directory.path().join("release");
+        let prefix = r#"prefix {"password":"unregistered-live-canary"#;
+        let id = manager
+            .start(
+                "s",
+                command(&format!(
+                    r#"printf '%s' '{prefix}'; while [ ! -f '{}' ]; do sleep .01; done; printf '%s' '","x":7}}
+tail'"#,
+                    gate.display()
+                )),
+                None,
+                None,
+            )
+            .unwrap();
+        let job = manager.owned("s", &id).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while job.state.lock().unwrap().stdout.bytes.len() != prefix.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let first = manager
+            .output("s", &id, OutputStream::Stdout, 0, 1024)
+            .unwrap();
+        std::fs::write(gate, "go").unwrap();
+        job.done.subscribe().wait_for(|done| *done).await.unwrap();
+        assert_eq!(first.output, "prefix ");
+        let rest = manager
+            .output("s", &id, OutputStream::Stdout, first.next_cursor, 1024)
+            .unwrap();
+        assert_eq!(rest.output, "{\"password\":\"[redacted]\",\"x\":7}\ntail");
+        manager.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_keeps_terminal_evidence_until_another_job_settles() {
+        let manager = BashJobs::default();
+        let mut retained = Vec::new();
+        for _ in 0..RETAINED {
+            let id = manager.start("s", command("true"), None, None).unwrap();
+            manager
+                .owned("s", &id)
+                .unwrap()
+                .done
+                .subscribe()
+                .wait_for(|done| *done)
+                .await
+                .unwrap();
+            retained.push(id);
+        }
+        manager.start("s", command("sleep 60"), None, None).unwrap();
+        let available = retained.iter().all(|id| manager.owned("s", id).is_ok());
+        manager.cleanup(None).await.unwrap();
+        assert!(
+            available,
+            "admission evicted terminal evidence before settlement"
+        );
+    }
+
+    #[tokio::test]
     async fn overflow_deadline_is_rejected_before_spawn() {
         let manager = BashJobs::default();
         assert!(
@@ -1344,30 +1434,47 @@ mod tests {
         assert!(manager.detach("owner", "call").is_err());
     }
 
-    #[tokio::test]
+    async fn wait_for_drain(job: &Job) {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let state = job.state.lock().unwrap();
+                if state.status != JobStatus::Running && state.stdout.bytes == b"ready" {
+                    assert!(state.done.is_none());
+                    assert!(!state.stdout.finished);
+                    return;
+                }
+            }
+            assert!(Instant::now() < until, "child did not reach the drain gate");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn committed_exit_cannot_be_promoted_while_pipes_are_draining() {
         let manager = BashJobs::default();
+        let directory = tempfile::tempdir().unwrap();
+        let gate = directory.path().join("release");
         let ctx = ToolContext::new("owner", "call");
         let foreground = manager
             .foreground(
                 &ctx,
-                command("printf before; sleep .2 &"),
+                command(&format!(
+                    "(printf ready; while [ ! -f '{}' ]; do sleep .01; done) &",
+                    gate.display()
+                )),
                 Duration::from_secs(10),
                 true,
                 true,
             )
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while foreground.job.state.lock().unwrap().status == JobStatus::Running {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_drain(&foreground.job).await;
         let response = manager.detach("owner", "call").unwrap();
         assert_eq!(response.outcome, "finished");
         assert_eq!(response.status, JobStatus::Succeeded);
         assert!(response.job_id.is_none());
+        std::fs::write(gate, "go").unwrap();
+        tokio::time::resume();
         assert!(matches!(
             foreground.wait(&ctx).await,
             WaitResult::Completed(_)
@@ -1376,28 +1483,24 @@ mod tests {
         assert!(manager.detach("owner", "call").is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn public_terminal_status_waits_for_output_drain() {
         let manager = BashJobs::default();
+        let directory = tempfile::tempdir().unwrap();
+        let gate = directory.path().join("release");
         let id = manager
             .start(
                 "owner",
-                command("printf start; (sleep .2; printf tail) &"),
+                command(&format!(
+                    "(printf ready; while [ ! -f '{}' ]; do sleep .01; done; printf tail) &",
+                    gate.display()
+                )),
                 None,
                 None,
             )
             .unwrap();
         let job = manager.owned("owner", &id).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if job.state.lock().unwrap().status == JobStatus::Succeeded {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_drain(&job).await;
         assert!(job.state.lock().unwrap().done.is_none());
         assert_eq!(
             manager
@@ -1406,42 +1509,51 @@ mod tests {
                 .status,
             JobStatus::Running
         );
+        std::fs::write(gate, "go").unwrap();
+        tokio::time::resume();
         let _ = job.done.subscribe().wait_for(|done| *done).await;
         let page = manager
             .output("owner", &id, OutputStream::Stdout, 0, 1024)
             .unwrap();
         assert_eq!(page.status, JobStatus::Succeeded);
-        assert_eq!(page.output, "starttail");
+        assert_eq!(page.output, "readytail");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dropping_foreground_during_drain_still_stops_owned_children() {
         let manager = BashJobs::default();
         let directory = tempfile::tempdir().unwrap();
-        let sentinel = directory.path().join("survived");
+        let gate = directory.path().join("release");
         let ctx = ToolContext::new("owner", "call");
         let foreground = manager
             .foreground(
                 &ctx,
-                command(&format!("(sleep .5; touch '{}') &", sentinel.display())),
+                command(&format!(
+                    "(printf ready; while [ ! -f '{}' ]; do sleep .01; done) &",
+                    gate.display()
+                )),
                 Duration::from_secs(10),
                 true,
                 true,
             )
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while foreground.job.state.lock().unwrap().status == JobStatus::Running {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_drain(&foreground.job).await;
+        let job = foreground.job.clone();
         drop(foreground);
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::resume();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            job.done.subscribe().wait_for(|done| *done),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         manager.cleanup(None).await.unwrap();
+        let state = job.state.lock().unwrap();
+        assert!(state.stdout.finished, "owned child kept its pipe open");
         assert!(
-            !sentinel.exists(),
-            "dropping the draining waiter left its child alive"
+            !state.stdout.drain_timed_out,
+            "drop did not interrupt drain"
         );
     }
 

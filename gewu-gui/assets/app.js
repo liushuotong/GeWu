@@ -49,6 +49,8 @@ import {panelHost} from './panels.mjs';
     connected: false,
     ready: false,
     authRequired: false,
+    endpoint: "",
+    openViews: null,
     token: loadToken(),
     active: 0,
     transcriptTab: null,
@@ -327,6 +329,13 @@ import {panelHost} from './panels.mjs';
       const response = await fetch("/api/config", { cache: "no-store" });
       const config = await response.json();
       state.authRequired = Boolean(config.auth_required);
+      state.endpoint = config.server || "";
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(`gewu-open-views.v1:${state.endpoint}`));
+        if (Array.isArray(saved?.tabs) && Number.isSafeInteger(saved.active) && saved.active >= 0
+          && saved.tabs.every(tab => tab && typeof tab.workspace === "string"
+            && (tab.session_id === null || typeof tab.session_id === "string"))) state.openViews = saved;
+      } catch {}
     } catch (error) {
       showAlert(`Could not reach gewu-gui: ${error.message}`);
     }
@@ -349,7 +358,8 @@ import {panelHost} from './panels.mjs';
     clearReconnect();
 
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${scheme}//${location.host}/ws`;
+    const url = new URL(`${scheme}//${location.host}/ws`);
+    if (state.openViews) url.searchParams.set("views", JSON.stringify(state.openViews));
     const ws = new WebSocket(url);
     state.ws = ws;
 
@@ -598,7 +608,16 @@ import {panelHost} from './panels.mjs';
     setSidebarTab(state.sidebarTab || 'files');
   }
 
+  function rememberViews(tabs, active) {
+    state.openViews = {
+      tabs: tabs.map(tab => ({session_id: tab.session_id, workspace: tab.workspace})),
+      active: tabs.findIndex(tab => tab.id === active),
+    };
+    try { sessionStorage.setItem(`gewu-open-views.v1:${state.endpoint}`, JSON.stringify(state.openViews)); } catch {}
+  }
+
   function syncPanels(message) {
+    rememberViews(message.tabs, message.active);
     pluginTabs = message.tabs;
     panels.switchTab(pluginTabs.find(tab=>tab.id===message.active));
     mountPanels();
@@ -654,6 +673,7 @@ import {panelHost} from './panels.mjs';
         if (tab && !tab.session_id && message.session_id) {
           const bound={...tab,session_id:message.session_id};
           pluginTabs=pluginTabs.map(item=>item.id===bound.id ? bound : item);
+          rememberViews(pluginTabs, state.active);
           if (state.active===entry.tab) panels.switchTab(bound);
         }
         if (message.error) entry.reject(Error(message.error)); else entry.resolve(message.result);

@@ -14,11 +14,11 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::protocol::{ClientMsg, ServerMsg};
-use crate::session::GuiSession;
+use crate::session::{GuiSession, OpenViews};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -345,11 +345,28 @@ async fn preview(State(state): State<AppState>, Path(ticket): Path<String>) -> R
         })
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+#[derive(Deserialize)]
+struct SocketQuery {
+    views: Option<String>,
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(query): Query<SocketQuery>,
+) -> Response {
+    let views = match query
+        .views
+        .map(|json| serde_json::from_str::<OpenViews>(&json))
+        .transpose()
+    {
+        Ok(views) => views,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid open views").into_response(),
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, state, views))
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState, views: Option<OpenViews>) {
     match authenticate(&mut socket, state.token.as_deref()).await {
         Ok(true) => {}
         Ok(false) => return,
@@ -366,6 +383,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         state.updates.clone(),
         state.downloads.clone(),
         state.apps.clone(),
+        views,
     )
     .await
     {

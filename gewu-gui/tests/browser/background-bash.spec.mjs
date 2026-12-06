@@ -1,6 +1,6 @@
 import {expect,test} from '@playwright/test';
 import {startFixture} from './fixtures.mjs';
-import {readFile} from 'node:fs/promises';
+import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
 test('graceful server shutdown drains an actual background process',async({page})=>{
@@ -47,10 +47,42 @@ test('a background command releases the turn, exposes both streams, and stops wi
     await expect(dialog.locator('pre')).toHaveText('stderr-ready');
     await dialog.getByRole('button',{name:'Stop job'}).click();
     await expect(dialog.getByRole('status')).toContainText('canceled');
+    await expect(dialog.locator('pre')).toHaveText('stderr-ready');
     await expect(page.locator('[data-bash-completion]')).toContainText('canceled');
     await expect(page.locator('[data-bash-completion]')).not.toHaveClass(/failed/);
     await dialog.getByRole('button',{name:'Close',exact:true}).click();
     await expect(page.locator('[data-job-status]')).toHaveText('canceled');
     expect(calls).toBe(2);
   } finally { await fixture.close(); }
+});
+
+test('background JSON has the same secret protection in the inspector and provider result',async({page})=>{
+  const fixture=await startFixture();
+  const canary='unregistered-browser-output-canary';
+  const text=message=>typeof message.content==='string' ? message.content : (message.content??[]).map(part=>part.text??'').join('');
+  try {
+    await writeFile(join(fixture.root,'credentials.json'),JSON.stringify({password:canary}));
+    await page.goto(fixture.url);
+    await expect(page.locator('#transcript')).toContainText('connected');
+    async function ask(prompt,count) {
+      await page.getByRole('textbox',{name:'Message'}).fill(prompt);
+      await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();
+      await page.getByRole('textbox',{name:'Message'}).press('Enter');
+      await expect(page.getByText('The adapter returned a result.',{exact:true})).toHaveCount(count);
+    }
+    await ask('call bash {"command":"cat credentials.json"}',1);
+    const foreground=fixture.requests.at(-1).messages.filter(message=>message.role==='tool').at(-1);
+    expect(text(foreground)).toBe('{"password":"[redacted]"}');
+    await ask('call bash {"command":"cat credentials.json","run_in_background":true}',2);
+    const admission=fixture.requests.at(-1).messages.filter(message=>message.role==='tool').at(-1);
+    const {job_id}=JSON.parse(text(admission));
+    await page.getByRole('button',{name:'Bash job output',exact:true}).click();
+    const dialog=page.getByRole('dialog',{name:'Bash job'});
+    await expect(dialog.locator('pre')).toHaveText('{"password":"[redacted]"}');
+    await dialog.getByRole('button',{name:'Close',exact:true}).click();
+    await ask(`call bash_output ${JSON.stringify({job_id})}`,3);
+    const result=fixture.requests.at(-1).messages.filter(message=>message.role==='tool').at(-1);
+    expect(JSON.parse(text(result)).output).toBe('{"password":"[redacted]"}');
+    expect(JSON.stringify(fixture.requests)).not.toContain(canary);
+  } finally {await fixture.close();}
 });

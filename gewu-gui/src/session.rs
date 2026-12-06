@@ -244,8 +244,20 @@ enum Incoming {
     Out(Option<ServerMsg>),
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct OpenViews {
+    tabs: Vec<OpenView>,
+    active: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenView {
+    session_id: Option<String>,
+    workspace: String,
+}
+
 impl GuiSession {
-    /// Connect upstream and load the stored sessions into tabs.
+    /// Connect upstream and restore only this browser's open views.
     pub async fn new(
         endpoint: &Endpoint,
         server_token: Option<&str>,
@@ -253,6 +265,7 @@ impl GuiSession {
         updates: watch::Receiver<Option<gewu_update::Update>>,
         downloads: Arc<DownloadTickets>,
         apps: Arc<crate::plugin_apps::AppGateway>,
+        views: Option<OpenViews>,
     ) -> Result<Self> {
         let admin = endpoint
             .connect_with_token(server_token)
@@ -298,15 +311,45 @@ impl GuiSession {
 
         let mut workspace = Workspace::new();
 
-        // `list_sessions` is newest-first; opening in reverse puts the oldest
-        // tab on the left and focuses the newest.
         match admin.list_sessions().await {
             Ok(sessions) => {
-                for summary in sessions.into_iter().rev() {
-                    match admin.get_session(&summary.session_id).await {
+                // First visit opens only the newest session; history is lazy.
+                let views = views.unwrap_or_else(|| OpenViews {
+                    tabs: sessions
+                        .first()
+                        .map(|summary| OpenView {
+                            session_id: Some(summary.session_id.clone()),
+                            workspace: "cwd".into(),
+                        })
+                        .into_iter()
+                        .collect(),
+                    active: 0,
+                });
+                let mut active = None;
+                for (index, view) in views.tabs.into_iter().enumerate() {
+                    let Some(session_id) = view.session_id else {
+                        let root = if workspaces.iter().any(|root| root.id == view.workspace) {
+                            view.workspace
+                        } else {
+                            "cwd".into()
+                        };
+                        let id = workspace.open_blank_in_workspace(root);
+                        if index == views.active {
+                            active = Some(id);
+                        }
+                        continue;
+                    };
+                    let Some(summary) = sessions
+                        .iter()
+                        .find(|summary| summary.session_id == session_id)
+                    else {
+                        continue;
+                    };
+                    let id = match admin.get_session(&session_id).await {
                         Ok(messages) => {
-                            let id = workspace.open_session(&summary.session_id, &messages);
+                            let id = workspace.open_session(&session_id, &messages);
                             workspace.tab_mut(id).expect("opened").agent = summary.agent.clone();
+                            id
                         }
                         Err(e) => {
                             let id = workspace.open_blank();
@@ -318,8 +361,15 @@ impl GuiSession {
                                     "could not load session {}: {e}",
                                     short_id(&summary.session_id)
                                 ));
+                            id
                         }
+                    };
+                    if index == views.active {
+                        active = Some(id);
                     }
+                }
+                if let Some(id) = active {
+                    workspace.switch_to_id(id);
                 }
             }
             Err(e) => {
@@ -884,20 +934,26 @@ impl GuiSession {
         let tx = self.tab_tx.clone().expect("running event loop");
         let task = tokio::spawn(async move {
             let mut first = true;
-            while let Some(frame) = stream.next_frame().await {
+            while let Some(mut frame) = stream.next_frame().await {
                 // After our own turn finishes, the local model already has
                 // every event. Do not replace it with an idle snapshot and
                 // shift block indices by discarding connection-local notes.
-                let skip = first
+                if first
                     && !restore
-                    && matches!(
-                        &frame,
-                        Ok(ServerMessage::SessionSnapshot { busy: false, .. })
-                    );
-                first = false;
-                if skip {
-                    continue;
+                    && let Ok(ServerMessage::SessionSnapshot {
+                        busy: false,
+                        session_id,
+                        bash_jobs,
+                        ..
+                    }) = frame
+                {
+                    frame = Ok(ServerMessage::BashJobs {
+                        id: None,
+                        session_id,
+                        jobs: bash_jobs,
+                    });
                 }
+                first = false;
                 if tx
                     .send(TabEvent {
                         tab_id,

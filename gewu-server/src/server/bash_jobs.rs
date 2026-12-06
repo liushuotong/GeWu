@@ -114,10 +114,16 @@ pub(super) async fn handle(
             cursor,
             stop,
         }) => {
-            let page = if stop {
-                state.bash_jobs.kill(&owner, &job_id).await
-            } else {
-                state.bash_jobs.output(
+            if stop {
+                state
+                    .bash_jobs
+                    .kill(&owner, &job_id)
+                    .await
+                    .map_err(|error| RequestError::Failed(error.to_string()))?;
+            }
+            let page = state
+                .bash_jobs
+                .output(
                     &owner,
                     &job_id,
                     if stderr {
@@ -128,8 +134,7 @@ pub(super) async fn handle(
                     cursor,
                     16384,
                 )
-            }
-            .map_err(|error| RequestError::Failed(error.to_string()))?;
+                .map_err(|error| RequestError::Failed(error.to_string()))?;
             ServerMessage::Observation {
                 id,
                 result: serde_json::to_value(page)
