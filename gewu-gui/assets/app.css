@@ -2581,7 +2581,8 @@ body {
 .session-sidebar {
   display: flex;
   flex-direction: column;
-  width: 280px;
+  width: 100%;
+  min-width: 0;
   height: 100%;
   overflow: hidden;
   padding: 10px 8px 16px;
@@ -2893,6 +2894,52 @@ body {
 .session-list {
   padding: 2px 0 2px 10px;
 }
+
+.session-row.session-extra { display: none; }
+.session-workspace-group.sessions-expanded .session-row.session-extra { display: flex; }
+.session-more {
+  width: 100%;
+  padding: 6px 4px 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 12px var(--sans);
+  text-align: left;
+  cursor: pointer;
+}
+.session-more:hover { background: var(--bg-hover); color: var(--text); }
+.session-more:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sessions-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--session-sidebar-width, 280px);
+  width: 9px;
+  margin-left: -5px;
+  z-index: 8;
+  cursor: col-resize;
+  touch-action: none;
+}
+.sessions-resizer::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  width: 2px;
+  height: 44px;
+  transform: translateY(-50%);
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0;
+}
+.sessions-resizer:hover::after,
+.sessions-resizer:focus-visible::after,
+.sessions-resizer.dragging::after { opacity: .7; }
+.sessions-resizer:focus-visible { outline: none; }
+.app.sessions-collapsed .sessions-resizer,
+.app.canvas-focus .sessions-resizer { display: none; }
+@media (max-width: 800px) { .sessions-resizer { display: none; } }
 
 .session-add {
   display: flex;

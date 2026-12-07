@@ -1477,11 +1477,27 @@ pub fn session_sidebar_html_with_update(
             escape(&workspace_id),
             escape(&label),
         );
-        let group_tabs: Vec<&TabInfo> = tabs
+        let mut group_tabs: Vec<&TabInfo> = tabs
             .iter()
             .filter(|tab| tab.workspace == workspace_id)
             .collect();
-        for tab in group_tabs {
+        group_tabs.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let hidden = group_tabs
+            .iter()
+            .skip(8)
+            .filter(|tab| tab.id != active)
+            .count();
+        for (index, tab) in group_tabs.into_iter().enumerate() {
+            let extra = if index >= 8 && tab.id != active {
+                " session-extra"
+            } else {
+                ""
+            };
             let active_class = if tab.id == active { " active" } else { "" };
             let busy = if tab.busy { " busy" } else { "" };
             let waiting = if tab.waiting { " waiting" } else { "" };
@@ -1499,13 +1515,20 @@ pub fn session_sidebar_html_with_update(
             };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session\" aria-label=\"Close {}\">×</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}{extra}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session\" aria-label=\"Close {}\">×</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
                 spinner,
                 tab.id,
                 escape(&tab.label),
+            );
+        }
+        if hidden > 0 {
+            let _ = write!(
+                out,
+                "<button type=\"button\" class=\"session-more\" data-session-more=\"{}\" data-more-label=\"Show {hidden} more\" data-less-label=\"Show less\" aria-expanded=\"false\">Show {hidden} more</button>",
+                escape(&workspace_id)
             );
         }
         let _ = write!(
@@ -1743,6 +1766,53 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn navigation_tab(id: u64, workspace: &str, time: i64) -> TabInfo {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "label":format!("session-{id}"), "busy":false, "waiting":false,
+            "workspace":workspace, "session_id":format!("s-{id:02}"), "updated_at_ms":time
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn session_navigation_orders_activity_and_counts_only_hidden_members() {
+        let mut tabs: Vec<_> = (1..=10)
+            .map(|id| navigation_tab(id, "cwd", id as i64))
+            .collect();
+        tabs.push(navigation_tab(20, "other", 100));
+        let html = session_sidebar_html_with_update(&tabs, &[], 20, "test", None);
+        assert!(
+            html.find("data-session-tab=\"10\"").unwrap()
+                < html.find("data-session-tab=\"1\"").unwrap()
+        );
+        assert!(html.contains("Show 2 more"), "{html}");
+        assert_eq!(html.matches("session-extra").count(), 2);
+        let own = session_sidebar_html_with_update(&tabs, &[], 1, "test", None);
+        assert!(own.contains("Show 1 more"), "{own}");
+        assert_eq!(own.matches("session-extra").count(), 1);
+        assert!(own.contains("session-row active\""), "{own}");
+        for count in [0, 8] {
+            let short = session_sidebar_html_with_update(&tabs[..count], &[], 1, "test", None);
+            assert!(!short.contains("data-session-more="));
+        }
+        let nine = session_sidebar_html_with_update(&tabs[..9], &[], 1, "test", None);
+        assert!(
+            !nine.contains("data-session-more="),
+            "the ninth row is already active"
+        );
+        let ties = session_sidebar_html_with_update(
+            &[navigation_tab(9, "cwd", 1), navigation_tab(7, "cwd", 1)],
+            &[],
+            9,
+            "test",
+            None,
+        );
+        assert!(
+            ties.find("data-session-tab=\"7\"").unwrap()
+                < ties.find("data-session-tab=\"9\"").unwrap()
+        );
+    }
+
     #[test]
     fn workflow_definition_cards_keep_the_exact_revision_and_explicit_run_action() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
@@ -2073,6 +2143,7 @@ mod tests {
                     waiting: false,
                     session_id: Some("session-1".into()),
                     workspace: "tachyon".into(),
+                    updated_at_ms: 0,
                 },
                 TabInfo {
                     id: 2,
@@ -2081,6 +2152,7 @@ mod tests {
                     waiting: true,
                     session_id: Some("session-2".into()),
                     workspace: "wiki".into(),
+                    updated_at_ms: 0,
                 },
             ],
             &[

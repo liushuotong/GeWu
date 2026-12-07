@@ -13,6 +13,8 @@ import {panelHost} from './panels.mjs';
   const SIDEBAR_KEY = "gewu-gui-sidebar";
   const SESSIONS_KEY = "gewu-gui-sessions";
   const WORKSPACES_KEY = "gewu-gui-collapsed-workspaces";
+  const EXPANDED_KEY = "gewu-gui-expanded-sessions";
+  const SESSIONS_WIDTH_KEY = "gewu-gui-session-sidebar-width";
   const MAX_RECONNECT_MS = 60000;
 
   const el = {
@@ -34,6 +36,7 @@ import {panelHost} from './panels.mjs';
     token: document.getElementById("token"),
     sidebar: document.getElementById("sidebar"),
     sessionSidebar: document.getElementById("session-sidebar"),
+    sessionsResizer: document.getElementById("sessions-resizer"),
     sessionsExpand: document.getElementById("sessions-expand"),
     filesExpand: document.getElementById("files-expand"),
     drawerBackdrop: document.getElementById("drawer-backdrop"),
@@ -177,6 +180,69 @@ import {panelHost} from './panels.mjs';
     return Number.isFinite(saved) && saved >= PANEL_MIN ? saved : 240;
   }
 
+  function loadSessionsWidth() {
+    try {
+      const width = Number(localStorage.getItem(SESSIONS_WIDTH_KEY));
+      if (Number.isFinite(width) && width >= 200) return width;
+    } catch {}
+    return 280;
+  }
+
+  function sessionsWidthMax() {
+    const dock = el.app.classList.contains("sidebar-collapsed") ? 0
+      : el.sidebar.getBoundingClientRect().width;
+    return Math.max(200, Math.min(560, Math.floor(window.innerWidth - dock - TRANSCRIPT_MIN)));
+  }
+
+  function setSessionsWidth(px, remember) {
+    const max = sessionsWidthMax();
+    const width = px <= 0 ? 0 : Math.min(max, Math.max(200, Math.round(px)));
+    el.app.style.setProperty("--session-sidebar-width", `${width}px`);
+    el.sessionsResizer.setAttribute("aria-valuemax", String(max));
+    el.sessionsResizer.setAttribute("aria-valuenow", String(width));
+    if (remember && width > 0) {
+      try { localStorage.setItem(SESSIONS_WIDTH_KEY, String(width)); } catch {}
+    }
+  }
+
+  function installSessionsResizer() {
+    const handle = el.sessionsResizer;
+    let startX = 0, startWidth = 0;
+    const move = event => setSessionsWidth(startWidth + event.clientX - startX, false);
+    const stop = () => {
+      if (!handle.classList.contains("dragging")) return;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+      handle.classList.remove("dragging");
+      el.app.classList.remove("resizing");
+      setSessionsWidth(el.sessionSidebar.getBoundingClientRect().width, true);
+    };
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || el.app.classList.contains("sessions-collapsed")) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      startX = event.clientX;
+      startWidth = el.sessionSidebar.getBoundingClientRect().width;
+      handle.classList.add("dragging");
+      el.app.classList.add("resizing");
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", stop, {once:true});
+    });
+    handle.addEventListener("pointercancel", stop);
+    handle.addEventListener("lostpointercapture", stop);
+    handle.addEventListener("keydown", event => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      setSessionsWidth(el.sessionSidebar.getBoundingClientRect().width
+        + (event.key === "ArrowRight" ? 24 : -24), true);
+    });
+    window.addEventListener("resize", () => {
+      if (narrowScreen() || el.app.classList.contains("canvas-focus")) return;
+      if (!el.app.classList.contains("sessions-collapsed")) setSessionsWidth(loadSessionsWidth(), false);
+      if (!el.app.classList.contains("sidebar-collapsed")) setPanelWidth(loadPanelWidth(), false);
+    });
+  }
+
   function installSidebarResizer() {
     setPanelWidth(loadPanelWidth(), false);
     const handle = el.sidebarResizer;
@@ -218,6 +284,7 @@ import {panelHost} from './panels.mjs';
   function setSessionsOpen(open, remember) {
     el.app.classList.toggle("sessions-collapsed", !open);
     el.sessionsExpand.setAttribute("aria-expanded", String(open));
+    setSessionsWidth(open ? loadSessionsWidth() : 0, false);
     if (!remember) return;
     try {
       localStorage.setItem(SESSIONS_KEY, open ? "open" : "closed");
@@ -247,6 +314,26 @@ import {panelHost} from './panels.mjs';
     }
   }
 
+  const expandedGroups = (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(EXPANDED_KEY) || "[]");
+      if (Array.isArray(saved)) return new Set(saved.filter(id => typeof id === "string"));
+    } catch {}
+    return new Set();
+  })();
+
+  function applySessionFoldState() {
+    for (const group of el.sessionSidebar.querySelectorAll("[data-session-workspace-group]")) {
+      const expanded = expandedGroups.has(group.dataset.sessionWorkspaceGroup);
+      group.classList.toggle("sessions-expanded", expanded);
+      const more = group.querySelector("[data-session-more]");
+      if (more) {
+        more.setAttribute("aria-expanded", String(expanded));
+        more.textContent = expanded ? more.dataset.lessLabel : more.dataset.moreLabel;
+      }
+    }
+  }
+
   function applyWorkspaceCollapseState() {
     for (const group of el.sessionSidebar.querySelectorAll("[data-session-workspace-group]")) {
       const collapsed = collapsedWorkspaces.has(group.dataset.sessionWorkspaceGroup);
@@ -266,6 +353,7 @@ import {panelHost} from './panels.mjs';
     const scrollTop = scroller ? scroller.scrollTop : 0;
     el.sessionSidebar.innerHTML = html || "";
     applyWorkspaceCollapseState();
+    applySessionFoldState();
     const replaced = el.sessionSidebar.querySelector(".session-workspace-groups");
     if (replaced) replaced.scrollTop = scrollTop;
   }
@@ -1644,6 +1732,15 @@ import {panelHost} from './panels.mjs';
   el.sidebar.addEventListener("scroll", () => closeFileMenu(), true);
 
   el.sessionSidebar.addEventListener("click", (event) => {
+    const more = event.target.closest("[data-session-more]");
+    if (more) {
+      const id = more.dataset.sessionMore;
+      if (expandedGroups.has(id)) expandedGroups.delete(id);
+      else expandedGroups.add(id);
+      try { localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expandedGroups])); } catch {}
+      applySessionFoldState();
+      return;
+    }
     if (event.target.closest("[data-sessions-collapse]")) {
       setSessionsOpen(false, true);
       return;
@@ -2213,6 +2310,7 @@ import {panelHost} from './panels.mjs';
   setSessionsOpen(loadSessionsOpen(), false);
   setSidebarOpen(loadSidebarOpen(), false);
   installSidebarResizer();
+  installSessionsResizer();
   requestAnimationFrame(() => {
     requestAnimationFrame(() => el.app.classList.remove("preload"));
   });

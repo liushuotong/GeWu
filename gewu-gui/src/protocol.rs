@@ -17,6 +17,8 @@ pub struct TabInfo {
     pub session_id: Option<String>,
     #[serde(default)]
     pub workspace: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 /// Browser -> GUI commands.
@@ -463,6 +465,7 @@ mod tests {
                 waiting: false,
                 session_id: None,
                 workspace: "cwd".into(),
+                updated_at_ms: 0,
             }],
             active: 1,
         };

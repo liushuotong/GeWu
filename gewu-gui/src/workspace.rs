@@ -63,6 +63,8 @@ pub struct Tab {
     pub transcript_start: usize,
     /// Whether the browser is following output at the bottom of the transcript.
     pub follow: bool,
+    pub updated_at_ms: i64,
+    pub title: Option<String>,
 }
 
 impl Tab {
@@ -85,6 +87,8 @@ impl Tab {
             workflows: BTreeMap::new(),
             transcript_start: 0,
             follow: true,
+            updated_at_ms: now_ms(),
+            title: None,
         }
     }
 
@@ -144,8 +148,16 @@ impl Tab {
             waiting: self.busy() && self.model.has_pending_question(),
             session_id: self.model.session_id.clone(),
             workspace: self.workspace.clone(),
+            updated_at_ms: self.updated_at_ms,
         }
     }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Start index of a page ending before `before`, widened so a run of tool
@@ -270,9 +282,16 @@ impl Workspace {
     }
 }
 
-/// The tab's title: its first user prompt, falling back to the short session
-/// id, then `new` for a tab that never sent anything.
+/// Saved title, first user prompt, short session ID, then `new` for an unused tab.
 pub fn tab_title(tab: &Tab) -> String {
+    if let Some(title) = tab
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_string();
+    }
     if let Some(Block::User(text)) = tab
         .model
         .blocks
