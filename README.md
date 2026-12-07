@@ -108,6 +108,15 @@ is rejected while a turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 
+### Session navigation
+
+Conversations sort by recent activity within each workspace. Long groups fold
+behind **Show more**, and the session sidebar can be resized with the mouse or
+keyboard and remembers its width. Optional short titles are generated once,
+after the initial request succeeds, using an explicitly selected title model.
+See [session navigation and title settings](docs/session-ux.md) for privacy,
+cost, persistence and the credential-free browser case.
+
 ### YAML workflows
 
 Write, review and share agent workflows as readable YAML—or ask the Build agent

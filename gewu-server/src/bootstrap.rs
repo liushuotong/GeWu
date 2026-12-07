@@ -59,6 +59,9 @@ pub struct CommonArgs {
     /// Path to LLM configuration file
     #[arg(long)]
     pub llm_config: Option<String>,
+    /// One-shot session-title model (`off` disables); otherwise a unique */title alias.
+    #[arg(long)]
+    pub title_model: Option<String>,
 }
 
 /// One switchable model: a ready provider plus the settings agents need.
@@ -140,6 +143,7 @@ pub struct Bootstrap {
     /// Server-owned directory where ask attachments are stored, one
     /// subdirectory per session, outside every workspace.
     pub attachment_store: std::path::PathBuf,
+    pub titles: Option<Arc<crate::session_title::TitleModel>>,
 }
 
 /// Initialize tracing from the `--log-level` flag.
@@ -615,6 +619,18 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         models.keys().cloned().collect::<Vec<_>>().join(", ")
     );
 
+    let titles = crate::session_title::resolve(
+        args.title_model
+            .as_deref()
+            .or(file_config.title_model.as_deref()),
+        &models,
+    )?;
+    if let Some(model) = &titles {
+        info!(
+            "Session titles use `{}` after the first successful ask",
+            model.label
+        );
+    }
     let db_path = resolve_db_path(args.db_path.clone())?;
     info!("Using database: {}", db_path);
     let db_url = format!("sqlite://{}?mode=rwc", db_path);
@@ -664,6 +680,7 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         model_selector,
         agents: Arc::new(file_config.agents.clone()),
         attachment_store,
+        titles,
     })
 }
 

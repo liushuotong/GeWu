@@ -32,6 +32,7 @@
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use gewu_core::ToolRegistry;
+use gewu_core::traits::SessionStateStore;
 use gewu_core::types::{AgentEvent, Message, PathEnforcement};
 pub use gewu_protocol as protocol;
 use gewu_protocol::{
@@ -154,11 +155,25 @@ impl LiveTurn {
     }
 }
 
+fn title_message(session_id: &str, title: String) -> ServerMessage {
+    ServerMessage::Event {
+        id: Value::Null,
+        request_id: String::new(),
+        event: protocol::agent_event_to_value(&AgentEvent::SessionTitle {
+            session_id: session_id.into(),
+            title,
+        }),
+    }
+}
+
 async fn attach_subscriber(
     state: &ServerState,
     session_id: &str,
     mut subscriber: Subscriber,
 ) -> Result<(), RequestError> {
+    let title = gewu_storage::session_title(&state.bootstrap.pool, session_id)
+        .await
+        .map_err(|error| RequestError::Failed(error.to_string()))?;
     let turn = state.turns.lock().await.get(session_id).cloned();
     if let Some(turn) = turn {
         let mut live = turn.lock().await;
@@ -204,6 +219,13 @@ async fn attach_subscriber(
         live.subscribers
             .retain(|s| !s.out.same_channel(&subscriber.out));
         replay_workflow_completions(state, session_id, &mut subscriber).await?;
+        if let Some(title) = title {
+            subscriber
+                .out
+                .send(title_message(session_id, title).to_line())
+                .await
+                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+        }
         live.subscribers.push(subscriber);
         return Ok(());
     }
@@ -272,6 +294,13 @@ async fn attach_subscriber(
             .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
     }
     replay_workflow_completions(state, session_id, &mut subscriber).await?;
+    if let Some(title) = title {
+        subscriber
+            .out
+            .send(title_message(session_id, title).to_line())
+            .await
+            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+    }
     live_guard.subscribers.push(subscriber);
     Ok(())
 }
@@ -2652,6 +2681,12 @@ async fn start_session_turn(
         };
         (agent.memory.messages().to_vec(), previous)
     };
+    let title_prompt = (state.bootstrap.titles.is_some()
+        && !input.prompt.trim().is_empty()
+        && !messages
+            .iter()
+            .any(|message| matches!(message, Message::User { .. })))
+    .then(|| input.prompt.clone());
     let AskInput { prompt, media } = &mut input;
     if !prompt.is_empty() || !media.is_empty() {
         session.inbox.steering.unpause();
@@ -2734,6 +2769,7 @@ async fn start_session_turn(
     drop(new_turn);
     let worker_pool = state.bootstrap.pool.clone();
     tokio::spawn(async move {
+        let title_request = request_id.clone();
         let worker_session = session.clone();
         let worker_live = live.clone();
         let plugin_host = state.bootstrap.plugins.clone();
@@ -2773,6 +2809,7 @@ async fn start_session_turn(
             result = &mut worker => result.err().map(|e| format!("turn task failed: {e}")),
             _ = &mut cancelled => { worker.abort(); let _ = worker.await; Some("interrupted".into()) },
         };
+        let title_succeeded;
         {
             let mut agent = session.agent.lock().await;
             if let Some(tools) = original_tools {
@@ -2795,6 +2832,8 @@ async fn start_session_turn(
             let terminal = failure
                 .map(|error| ServerMessage::Error { id: None, error })
                 .or_else(|| live.terminal.take());
+            title_succeeded =
+                !live.interrupted && matches!(terminal, Some(ServerMessage::Result { .. }));
             live.messages = agent.memory.messages().to_vec();
             live.frames.clear();
             live.bytes = 0;
@@ -2814,6 +2853,44 @@ async fn start_session_turn(
                 .retain(|s| (s.persistent || pending) && !s.out.is_closed());
             drop(busy_sessions);
             session.inbox.steering.wake();
+        }
+        if title_succeeded
+            && let (Some(model), Some(prompt)) = (state.bootstrap.titles.clone(), title_prompt)
+        {
+            let owner = Arc::downgrade(&state);
+            let pool = state.bootstrap.pool.clone();
+            let session_id = session.session_id.clone();
+            tokio::spawn(async move {
+                let Some(title) = crate::session_title::generate_once(
+                    &pool,
+                    &model,
+                    &session_id,
+                    &title_request,
+                    &prompt,
+                )
+                .await
+                else {
+                    return;
+                };
+                let Some(state) = owner.upgrade() else { return };
+                let _lifecycle = state.lifecycle.lock().await;
+                let store = gewu_storage::SqliteSessionStateStore::new(pool);
+                if store
+                    .load(&session_id, "gewu.session.title.claim")
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    != Some(title_request.as_str())
+                {
+                    return;
+                }
+                // A later ask/auto-resume may have replaced the completed turn.
+                let turn = state.turns.lock().await.get(&session_id).cloned();
+                if let Some(turn) = turn {
+                    turn.lock().await.publish(title_message(&session_id, title));
+                }
+            });
         }
     });
 }
@@ -3257,6 +3334,7 @@ async fn tcp_reader<R: AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    mod session_titles;
     use super::*;
     use base64::Engine as _;
     use gewu_core::types::{ContentPart, ToolContext, ToolResult};
@@ -4419,6 +4497,7 @@ mod tests {
                 model_selector: "test-model".to_string(),
                 agents: Arc::new(BTreeMap::new()),
                 attachment_store: std::env::temp_dir().join("gewu-test-attachments"),
+                titles: None,
             },
             token: token.map(str::to_string),
             busy_sessions: Mutex::new(HashSet::new()),
@@ -5951,6 +6030,7 @@ mod tests {
                 model_selector: "test-model".to_string(),
                 agents: Arc::new(BTreeMap::new()),
                 attachment_store: std::env::temp_dir().join("gewu-test-attachments"),
+                titles: None,
             },
             token: None,
             busy_sessions: Mutex::new(HashSet::new()),

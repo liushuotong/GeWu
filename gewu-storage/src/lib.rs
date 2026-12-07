@@ -536,6 +536,51 @@ async fn memory_table_exists(pool: &SqlitePool) -> Result<bool> {
     Ok(row.is_some())
 }
 
+pub async fn session_title(pool: &SqlitePool, session_id: &str) -> Result<Option<String>> {
+    SqliteSessionStateStore::new(pool.clone())
+        .load(session_id, "gewu.session.title")
+        .await
+}
+
+/// Claim once; the request ID fences a deleted and subsequently recreated session.
+pub async fn claim_session_title(
+    pool: &SqlitePool,
+    session_id: &str,
+    request_id: &str,
+) -> Result<bool> {
+    if !memory_table_exists(pool).await? {
+        return Ok(false);
+    }
+    ensure_session_state(pool).await?;
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO session_state (session_id, key, value)
+         SELECT ?, 'gewu.session.title.claim', ?
+         WHERE EXISTS (SELECT 1 FROM memory_messages WHERE session_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM session_state WHERE session_id = ? AND key = 'gewu.session.title')",
+    ).bind(session_id).bind(request_id).bind(session_id).bind(session_id).execute(pool).await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Late writes cannot resurrect metadata or overwrite a replacement session's title.
+pub async fn save_session_title(
+    pool: &SqlitePool,
+    session_id: &str,
+    request_id: &str,
+    title: &str,
+) -> Result<bool> {
+    if !memory_table_exists(pool).await? {
+        return Ok(false);
+    }
+    ensure_session_state(pool).await?;
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO session_state (session_id, key, value)
+         SELECT ?, 'gewu.session.title', ?
+         WHERE EXISTS (SELECT 1 FROM memory_messages WHERE session_id = ?)
+           AND EXISTS (SELECT 1 FROM session_state WHERE session_id = ? AND key = 'gewu.session.title.claim' AND value = ?)",
+    ).bind(session_id).bind(title).bind(session_id).bind(session_id).bind(request_id).execute(pool).await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// List persisted conversation sessions, newest first.
 ///
 /// Sessions start with a stored message or a persisted application binding.

@@ -6,6 +6,7 @@ pub use gewu_server::plugins;
 mod memory_view;
 pub mod registry;
 pub mod server;
+pub mod session_title;
 pub mod tool_policy;
 pub mod workflows;
 
