@@ -73,6 +73,59 @@ async fn ask(input: &mpsc::Sender<String>, output: &mut mpsc::Receiver<String>, 
 }
 
 #[tokio::test]
+async fn a_delayed_title_job_cannot_claim_a_recreated_session() {
+    let title = RecordingLlm::gated();
+    title.release_first_send();
+    let state = titled_state(TestLlm::plain(), &title);
+    let id = "reused-title-id";
+    let original = state
+        .get_or_create_session(&mut None, Some(id.into()), None)
+        .await
+        .unwrap();
+    handle_request(
+        &state,
+        &mut None,
+        &mut None,
+        ClientRequest::delete_session(1, id),
+    )
+    .await
+    .unwrap();
+    let replacement = state
+        .get_or_create_session(&mut None, Some(id.into()), None)
+        .await
+        .unwrap();
+    replacement
+        .agent
+        .lock()
+        .await
+        .memory
+        .add_message(Message::User {
+            content: vec![ContentPart::Text {
+                text: "replacement prompt".into(),
+            }],
+        })
+        .await;
+    let before = history(&state, id).await;
+    generate_session_title(
+        Arc::downgrade(&state),
+        id.into(),
+        Arc::downgrade(&original.inbox),
+        "old-completed-request".into(),
+        "original prompt".into(),
+    )
+    .await;
+    assert_eq!(
+        gewu_storage::session_title(&state.bootstrap.pool, id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(title.requests().is_empty());
+    assert_eq!(history(&state, id).await, before);
+    state.shutdown_turns().await;
+}
+
+#[tokio::test]
 async fn a_late_title_follows_the_current_turn_and_replays_without_another_model_call() {
     let title = RecordingLlm::gated();
     let state = titled_state(TestLlm::plain(), &title);
@@ -85,16 +138,18 @@ async fn a_late_title_follows_the_current_turn_and_replays_without_another_model
     assert!(!state.busy_sessions.lock().await.contains(&id));
     ask(&input, &mut output, "a later request").await;
     let before = history(&state, &id).await;
+    let activity = state.turns.lock().await[&id].lock().await.updated_at_ms;
     title.release_first_send();
     let event = until(&mut watch, "session_title").await;
-    assert_eq!(event["event"]["session_id"], id);
-    assert_eq!(event["event"]["title"], "ok");
+    assert_eq!(event["session_id"], id);
+    assert_eq!(event["title"], "ok");
+    assert_eq!(
+        state.turns.lock().await[&id].lock().await.updated_at_ms,
+        activity
+    );
     assert_eq!(title.requests(), vec![vec!["first raw prompt".to_string()]]);
     let (_, replay_input, mut replay, replay_connection) = connect(&state, Some(&id)).await;
-    assert_eq!(
-        until(&mut replay, "session_title").await["event"]["title"],
-        "ok"
-    );
+    assert_eq!(until(&mut replay, "session_title").await["title"], "ok");
     assert_eq!(title.requests().len(), 1);
     assert_eq!(history(&state, &id).await, before);
     drop(input);
@@ -204,10 +259,7 @@ async fn inbox_auto_continuation_does_not_request_a_second_title_or_lose_the_pen
     assert_eq!(primary.requests().len(), 2);
     assert_eq!(title.requests().len(), 1);
     title.release_first_send();
-    assert_eq!(
-        until(&mut watch, "session_title").await["event"]["session_id"],
-        id
-    );
+    assert_eq!(until(&mut watch, "session_title").await["session_id"], id);
     assert_eq!(title.requests(), vec![vec!["run a workflow".to_string()]]);
     drop(input);
     drop(watch_input);

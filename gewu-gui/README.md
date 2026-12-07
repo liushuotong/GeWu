@@ -88,9 +88,12 @@ turn. Turns also have a one-hour execution limit. These are currently fixed
 server safeguards, not configurable options.
 
 On startup the GUI opens **every stored session** in the left sidebar, grouped
-by workspace, and focuses the newest. Titles come from the first user prompt,
-falling back to the short session id or `new`. Each session has its own
-upstream connection, so an ask can keep streaming while you work in another.
+by workspace, and focuses the newest. Groups sort by actual activity, not viewing
+or title updates, and show eight recent sessions plus an older selected session;
+**Show more / Show less** reveals the rest. Saved timestamps retain second
+precision, with stable session-ID ties. Labels use a saved title, the first user
+prompt, the short session id, or `new`. Each session has its own upstream
+connection, so an ask can keep streaming while you work in another.
 **Open workspace** at the top of the left sidebar opens the workspace picker;
 choosing a directory starts a fresh session there. `×` next to a session closes
 it **and permanently deletes that session from the server's store**, with no
@@ -104,6 +107,22 @@ icon floats in the top-left corner; hovering or focusing it reveals
 **Open sidebar**. The files sidebar starts hidden and its floating control
 reopens it. On narrow screens both sidebars become overlay drawers with a
 clickable scrim, and `Esc` closes an open drawer.
+
+Drag the sessions divider or use its Left/Right keys (24px steps) to resize it
+from the default 280px within 200–560px and the available space. Width and group
+expansion are remembered in this browser, not synchronized across devices.
+
+Automatic titles are **off by default**. Opt in with
+`"title_model": "my-endpoint/small-model"` in `config.jsonc`, or
+`gewu serve --title-model my-endpoint/small-model`; the CLI overrides the file.
+`off` disables generation; catalog aliases do not enable it. After the initial
+text request succeeds, one additional provider call sends only its first 2,048
+characters after registered-credential redaction, never history or attachments.
+This is not general sensitive-text detection: leave titles off if the prompt
+must not reach another model. The one attempt per session has a 30-second
+deadline, no later-turn retry or historical backfill, and produces at most 80
+characters of metadata, not a chat message. Its cost is outside the conversation
+token meter.
 
 ## Interaction
 

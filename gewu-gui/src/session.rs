@@ -1790,7 +1790,6 @@ impl GuiSession {
                 Ok(()) => {
                     let (index, collapsed) = {
                         let tab = self.workspace.tab_mut(tab_id).expect("tab exists");
-                        tab.updated_at_ms = crate::workspace::now_ms();
                         let index = tab
                             .model
                             .apply_event(&AgentEvent::Steered {
@@ -1850,10 +1849,6 @@ impl GuiSession {
 
         match builder.send().await {
             Ok(stream) => {
-                self.workspace
-                    .tab_mut(tab_id)
-                    .expect("tab exists")
-                    .updated_at_ms = crate::workspace::now_ms();
                 if self.conns.get(&tab_id).is_some_and(|conn| conn.observing) {
                     // The observer receives the authoritative new-turn snapshot;
                     // do not also apply the initiating connection's deltas.
@@ -2108,17 +2103,28 @@ impl GuiSession {
                     terminal = true;
                     update = TabUpdate::Full;
                 }
+                Some(Ok(ServerMessage::SessionTitle { session_id, title })) => {
+                    if tab.model.session_id.as_deref() == Some(&session_id)
+                        && !title.trim().is_empty()
+                        && tab.title.as_ref() != Some(&title)
+                    {
+                        tab.title = Some(title);
+                        sidebar_updated = true;
+                    }
+                }
+                Some(Ok(ServerMessage::SessionActivity {
+                    session_id,
+                    updated_at_ms,
+                })) => {
+                    if tab.model.session_id.as_deref() == Some(&session_id)
+                        && tab.updated_at_ms != updated_at_ms
+                    {
+                        tab.updated_at_ms = updated_at_ms;
+                        sidebar_updated = true;
+                    }
+                }
                 Some(Ok(ServerMessage::Event { event, .. })) => {
                     match serde_json::from_value::<AgentEvent>(event) {
-                        Ok(AgentEvent::SessionTitle { session_id, title }) => {
-                            if tab.model.session_id.as_deref() == Some(&session_id)
-                                && !title.trim().is_empty()
-                                && tab.title.as_ref() != Some(&title)
-                            {
-                                tab.title = Some(title);
-                                sidebar_updated = true;
-                            }
-                        }
                         Ok(AgentEvent::ContentDelta { delta: text }) => {
                             let affected = tab
                                 .model
@@ -2275,13 +2281,11 @@ impl GuiSession {
                     }
                 }
                 Some(Ok(ServerMessage::Result { session_id, .. })) => {
-                    tab.updated_at_ms = crate::workspace::now_ms();
                     tab.model.set_session(Some(session_id));
                     terminal = true;
                     update = TabUpdate::Full;
                 }
                 Some(Ok(ServerMessage::Error { error, .. })) => {
-                    tab.updated_at_ms = crate::workspace::now_ms();
                     alert = Some((error.clone(), Some(format!("error:{error}"))));
                     tab.model.fail(error);
                     terminal = true;

@@ -6,7 +6,7 @@ use gewu_core::{
 };
 use gewu_server::{
     bootstrap::ModelEntry,
-    session_title::{TitleModel, generate_once, resolve, sanitize},
+    session_title::{TitleModel, generate_claimed, resolve, sanitize},
 };
 use gewu_storage::{SqliteMemory, claim_session_title, save_session_title, session_title};
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ struct Provider {
     mode: &'static str,
     calls: AtomicUsize,
     requests: Mutex<Vec<Value>>,
+    started: tokio::sync::Notify,
 }
 impl Provider {
     fn new(mode: &'static str) -> Arc<Self> {
@@ -31,6 +32,7 @@ impl Provider {
             mode,
             calls: AtomicUsize::new(0),
             requests: Mutex::new(vec![]),
+            started: tokio::sync::Notify::new(),
         })
     }
 }
@@ -53,6 +55,7 @@ impl LlmProvider for Provider {
     > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.requests.lock().unwrap().push(request);
+        self.started.notify_one();
         match self.mode {
             "opening" => futures::future::pending().await,
             "streaming" => Ok(Box::pin(stream::pending())),
@@ -96,12 +99,16 @@ async fn generation_is_claimed_once_and_does_not_modify_messages() {
     let provider = Provider::new("text");
     let model = TitleModel::new(provider.clone(), "local/title");
     let (first, second) = tokio::join!(
-        generate_once(&pool, &model, "one", "first", "study navigation"),
-        generate_once(&pool, &model, "one", "second", "study navigation"),
+        claim_session_title(&pool, "one", "first"),
+        claim_session_title(&pool, "one", "second"),
     );
-    assert_eq!(
-        usize::from(first.is_some()) + usize::from(second.is_some()),
-        1
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_ne!(first, second);
+    let request = if first { "first" } else { "second" };
+    assert!(
+        generate_claimed(&pool, &model, "one", request, "study navigation")
+            .await
+            .is_some()
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     let summaries = gewu_storage::list_sessions(&pool).await.unwrap();
@@ -120,11 +127,13 @@ async fn failed_requests_do_not_retry_on_later_turns() {
     let provider = Provider::new("fail");
     let model = TitleModel::new(provider.clone(), "title");
     for id in ["a", "b"] {
-        assert!(
-            generate_once(&pool, &model, "one", id, "prompt")
-                .await
-                .is_none()
-        );
+        if claim_session_title(&pool, "one", id).await.unwrap() {
+            assert!(
+                generate_claimed(&pool, &model, "one", id, "prompt")
+                    .await
+                    .is_none()
+            );
+        }
     }
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(session_title(&pool, "one").await.unwrap(), None);
@@ -167,7 +176,8 @@ async fn title_input_is_redacted_bounded_and_excludes_conversation_history() {
     let secret = "title-fixture-private-credential";
     gewu_core::redaction::register_secret(secret);
     let text = format!("api_key={secret} {}", "界".repeat(5000));
-    generate_once(&pool, &model, "one", "a", &text)
+    assert!(claim_session_title(&pool, "one", "a").await.unwrap());
+    generate_claimed(&pool, &model, "one", "a", &text)
         .await
         .unwrap();
     let requests = provider.requests.lock().unwrap();
@@ -182,26 +192,35 @@ async fn title_input_is_redacted_bounded_and_excludes_conversation_history() {
 
 #[tokio::test]
 async fn the_deadline_bounds_stream_setup_as_well_as_stream_consumption() {
-    async fn stalled(mode: &'static str) {
+    for mode in ["opening", "streaming"] {
         let pool = pool().await;
-        let model = TitleModel::new(Provider::new(mode), "title");
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(40),
-            generate_once(&pool, &model, "one", "a", "prompt"),
+        assert!(claim_session_title(&pool, "one", "a").await.unwrap());
+        let provider = Provider::new(mode);
+        let model = TitleModel::new(provider.clone(), "title");
+        let job_pool = pool.clone();
+        let job =
+            tokio::spawn(
+                async move { generate_claimed(&job_pool, &model, "one", "a", "prompt").await },
+            );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.started.notified(),
         )
-        .await;
-        assert!(
-            result
-                .expect("the title deadline must cover provider setup")
-                .is_none()
-        );
+        .await
+        .unwrap();
+        // Keep real SQLite IO outside the paused provider deadline.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(29)).await;
+        assert!(!job.is_finished());
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(job.await.unwrap().is_none());
+        tokio::time::resume();
         assert_eq!(session_title(&pool, "one").await.unwrap(), None);
     }
-    tokio::join!(stalled("opening"), stalled("streaming"));
 }
 
 #[test]
-fn titles_are_plain_bounded_lines_and_default_model_selection_never_guesses() {
+fn titles_are_plain_bounded_lines_and_models_require_explicit_selection() {
     assert_eq!(sanitize("## **A title**.\nOther text"), "A title");
     assert_eq!(sanitize(&"界🙂".repeat(100)).chars().count(), 80);
     assert_eq!(sanitize("a\u{0}b"), "a b");
@@ -218,10 +237,7 @@ fn titles_are_plain_bounded_lines_and_default_model_selection_never_guesses() {
     let mut models = BTreeMap::new();
     assert!(resolve(None, &models).unwrap().is_none());
     models.insert("local/title".into(), entry());
-    assert_eq!(
-        resolve(None, &models).unwrap().unwrap().label,
-        "local/title"
-    );
+    assert!(resolve(None, &models).unwrap().is_none());
     models.insert("other/title".into(), entry());
     assert!(resolve(None, &models).unwrap().is_none());
     assert!(resolve(Some("off"), &models).unwrap().is_none());

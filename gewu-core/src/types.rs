@@ -254,8 +254,6 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<TokenUsage>,
     },
-    /// Host-owned metadata; never part of the conversation transcript.
-    SessionTitle { session_id: String, title: String },
     /// A transient status message for frontends (e.g. context compaction).
     ///
     /// Not part of the transcript: frontends render it in their busy

@@ -136,6 +136,7 @@ import {panelHost} from './panels.mjs';
     if (!open) setCanvasFocus(false);
     el.app.classList.toggle("sidebar-collapsed", !open);
     el.filesExpand.setAttribute("aria-expanded", String(open));
+    if (open && !narrowScreen()) setPanelWidth(loadPanelWidth(), false);
     if (!remember) return;
     try {
       localStorage.setItem(SIDEBAR_KEY, open ? "open" : "closed");
@@ -285,6 +286,8 @@ import {panelHost} from './panels.mjs';
     el.app.classList.toggle("sessions-collapsed", !open);
     el.sessionsExpand.setAttribute("aria-expanded", String(open));
     setSessionsWidth(open ? loadSessionsWidth() : 0, false);
+    if (!narrowScreen() && !el.app.classList.contains("sidebar-collapsed")
+        && !el.app.classList.contains("canvas-focus")) setPanelWidth(loadPanelWidth(), false);
     if (!remember) return;
     try {
       localStorage.setItem(SESSIONS_KEY, open ? "open" : "closed");
@@ -566,6 +569,10 @@ import {panelHost} from './panels.mjs';
       el.sidebarResizer.setAttribute('aria-valuemin', String(PANEL_MIN));
       el.sidebarResizer.setAttribute('aria-valuemax', String(panelWidthMax()));
       el.sidebarResizer.setAttribute('aria-valuenow', getComputedStyle(el.app).getPropertyValue('--panel-width').trim().replace('px',''));
+      if (!narrowScreen()) {
+        if (!el.app.classList.contains('sessions-collapsed')) setSessionsWidth(loadSessionsWidth(), false);
+        if (!el.app.classList.contains('sidebar-collapsed')) setPanelWidth(loadPanelWidth(), false);
+      }
     }
     syncCanvasDock();
     return {maximized:on};

@@ -203,14 +203,11 @@ impl SessionModel {
         // thought — they can arrive mid-setup, before reasoning starts.
         if !matches!(
             event,
-            AgentEvent::Status { .. }
-                | AgentEvent::Retrying { .. }
-                | AgentEvent::SessionTitle { .. }
+            AgentEvent::Status { .. } | AgentEvent::Retrying { .. }
         ) {
             self.status = None;
         }
         match event {
-            AgentEvent::SessionTitle { .. } => None,
             AgentEvent::Compacted { summary } => {
                 self.end_thought();
                 self.blocks.push(Block::Compaction {
@@ -851,27 +848,6 @@ fn image_parts(parts: &[ContentPart]) -> Vec<ContentPart> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn session_metadata_does_not_change_transcript_or_running_status() {
-        let decoded = serde_json::from_value::<AgentEvent>(serde_json::json!({
-            "type": "session_title", "session_id": "one", "title": "Saved name"
-        }));
-        assert!(
-            decoded.is_ok(),
-            "host title metadata must decode: {decoded:?}"
-        );
-        let mut model = SessionModel::new();
-        model.submit("a prompt".into());
-        model.apply_event(&AgentEvent::Status {
-            message: "working".into(),
-        });
-        let before = model.blocks.clone();
-        assert_eq!(model.apply_event(&decoded.unwrap()), None);
-        assert_eq!(model.blocks, before);
-        assert_eq!(model.status.as_deref(), Some("working"));
-        assert_eq!(model.phase, Phase::Busy);
-    }
-
     #[test]
     fn compaction_live_and_reloaded_summaries_match_without_recent_context() {
         let mut live = SessionModel::default();

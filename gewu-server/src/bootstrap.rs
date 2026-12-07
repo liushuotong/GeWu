@@ -59,7 +59,7 @@ pub struct CommonArgs {
     /// Path to LLM configuration file
     #[arg(long)]
     pub llm_config: Option<String>,
-    /// One-shot session-title model (`off` disables); otherwise a unique */title alias.
+    /// Explicit one-shot session-title model; absent or `off` disables generation.
     #[arg(long)]
     pub title_model: Option<String>,
 }

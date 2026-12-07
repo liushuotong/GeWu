@@ -1124,6 +1124,15 @@ pub struct WorkflowRunState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    /// Host-owned metadata, independent of the conversation's execution events.
+    SessionTitle {
+        session_id: String,
+        title: String,
+    },
+    SessionActivity {
+        session_id: String,
+        updated_at_ms: i64,
+    },
     Workflow {
         id: Value,
         result: Value,
@@ -1442,6 +1451,8 @@ impl ServerMessage {
     /// The message's `"type"` tag, e.g. `"event"`, `"result"`, `"error"`.
     pub fn kind(&self) -> &'static str {
         match self {
+            ServerMessage::SessionTitle { .. } => "session_title",
+            ServerMessage::SessionActivity { .. } => "session_activity",
             ServerMessage::SessionSnapshot { .. } => "session_snapshot",
             ServerMessage::AgentSwitched { .. } => "agent_switched",
             ServerMessage::ModelSwitched { .. } => "model_switched",
@@ -1511,6 +1522,8 @@ impl ServerMessage {
             ServerMessage::QuestionReplied { id, .. } => Some(id),
             ServerMessage::Event { .. }
             | ServerMessage::Result { .. }
+            | ServerMessage::SessionTitle { .. }
+            | ServerMessage::SessionActivity { .. }
             | ServerMessage::SessionSnapshot { .. }
             | ServerMessage::WorkflowProgress { .. }
             | ServerMessage::WorkflowCompleted { .. } => None,
@@ -1536,6 +1549,21 @@ impl ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_metadata_frames_round_trip_without_ending_an_ask() {
+        for wire in [
+            serde_json::json!({"type":"session_title","session_id":"s","title":"Saved name"}),
+            serde_json::json!({"type":"session_activity","session_id":"s","updated_at_ms":123_000}),
+        ] {
+            let decoded = serde_json::from_value::<ServerMessage>(wire.clone());
+            assert!(decoded.is_ok(), "host metadata must decode: {decoded:?}");
+            let frame = decoded.unwrap();
+            assert_eq!(frame.correlation_id(), None);
+            assert_eq!(frame.is_ask_terminal(), None);
+            assert_eq!(serde_json::to_value(frame).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn chat_revert_requests_round_trip() {
@@ -2016,13 +2044,20 @@ mod tests {
 
     #[test]
     fn history_replies_round_trip() {
+        let legacy: SessionSummary = serde_json::from_value(serde_json::json!({
+            "session_id":"old", "message_count":1, "updated_at":"yesterday"
+        }))
+        .unwrap();
+        assert_eq!(legacy.agent, "build");
+        assert_eq!(legacy.updated_at_ms, None);
+        assert_eq!(legacy.title, None);
         let summary = SessionSummary {
             agent: "build".into(),
             session_id: "s1".into(),
             message_count: 3,
             updated_at: "now".into(),
-            updated_at_ms: None,
-            title: None,
+            updated_at_ms: Some(123_000),
+            title: Some("Saved name".into()),
         };
         let sessions = ServerMessage::Sessions {
             id: Value::Number(1.into()),

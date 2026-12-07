@@ -1356,11 +1356,22 @@ mod tests {
             .await?;
         }
 
+        let state = SqliteSessionStateStore::new(pool.clone());
+        state
+            .save("older", "gewu.session.title", "Saved name".into())
+            .await?;
+        state
+            .save("older", "gewu.plugin.session", "0".into())
+            .await?;
         let sessions = list_sessions(&pool).await?;
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].session_id, "newer");
         assert_eq!(sessions[0].message_count, 2);
+        assert_eq!(sessions[0].updated_at_ms, Some(3_000));
         assert_eq!(sessions[1].session_id, "older");
+        assert_eq!(sessions[1].message_count, 1);
+        assert_eq!(sessions[1].updated_at_ms, Some(1_000));
+        assert_eq!(sessions[1].title.as_deref(), Some("Saved name"));
 
         let stored = load_session(&pool, "newer").await?;
         assert_eq!(stored.len(), 2);

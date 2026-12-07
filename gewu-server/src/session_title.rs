@@ -3,7 +3,7 @@ use crate::bootstrap::ModelEntry;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use gewu_core::{
-    traits::LlmProvider,
+    traits::{LlmProvider, SessionStateStore},
     types::{ContentPart, Message, ProviderEvent},
 };
 use sqlx::SqlitePool;
@@ -38,16 +38,11 @@ pub fn resolve(
             selector,
         ))));
     }
-    let mut aliases = models
-        .iter()
-        .filter(|(key, _)| key.rsplit('/').next() == Some("title"));
-    let only = aliases.next();
-    Ok(only
-        .filter(|_| aliases.next().is_none())
-        .map(|(key, entry)| Arc::new(TitleModel::new(entry.provider.clone(), key))))
+    Ok(None)
 }
 
-pub async fn generate_once(
+/// Generate only for a claim made by the host under its session lifecycle lock.
+pub async fn generate_claimed(
     pool: &SqlitePool,
     model: &TitleModel,
     session_id: &str,
@@ -55,7 +50,9 @@ pub async fn generate_once(
     first_prompt: &str,
 ) -> Option<String> {
     let result = async {
-        if !gewu_storage::claim_session_title(pool, session_id, request_id).await? {
+        if gewu_storage::SqliteSessionStateStore::new(pool.clone())
+            .load(session_id, "gewu.session.title.claim").await?.as_deref() != Some(request_id)
+        {
             return Ok(None);
         }
         let text = gewu_core::redaction::redact_text(first_prompt).chars().take(2048).collect();

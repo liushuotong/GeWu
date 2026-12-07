@@ -1,5 +1,94 @@
 import {expect, test} from '@playwright/test';
-import {startFixture, openPreview} from './fixtures.mjs';
+import {DatabaseSync} from 'node:sqlite';
+import {join} from 'node:path';
+import {startFixture, openPreview, reply} from './fixtures.mjs';
+
+test('reopening either sidebar preserves room for the conversation', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  const column = () => page.locator('.workspace').evaluate(node => Number.parseFloat(getComputedStyle(node).gridTemplateColumns.split(' ')[1]));
+  const drag = async (name, x) => {
+    const box = await page.getByRole('separator', {name, exact:true}).boundingBox();
+    await page.mouse.move(box.x+4, box.y+100);
+    await page.mouse.down();
+    await page.mouse.move(x, box.y+100, {steps:8});
+    await page.mouse.up();
+  };
+  try {
+    await page.setViewportSize({width:1440,height:900});
+    await page.goto(fixture.url);
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await page.getByRole('button', {name:'Show files', exact:true}).click();
+    await expect.poll(async () => Math.round((await page.locator('#sidebar').boundingBox()).width)).toBe(240);
+    await drag('Resize panels', 10);
+    await expect.poll(column).toBe(320);
+    await page.getByRole('button', {name:'Hide files', exact:true}).click();
+    await expect(page.locator('#sidebar')).toBeHidden();
+    await drag('Resize sessions sidebar', 1000);
+    await expect.poll(async () => Math.round((await page.locator('#session-sidebar').boundingBox()).width)).toBe(560);
+    await page.getByRole('button', {name:'Show files', exact:true}).click();
+    await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {}))));
+    await expect.poll(column).toBeGreaterThanOrEqual(319);
+    expect(await page.evaluate(() => localStorage.getItem('gewu-gui-session-sidebar-width'))).toBe('560');
+    expect(await page.evaluate(() => localStorage.getItem('gewu-gui-panel-width'))).toBe('840');
+    await page.locator('[data-sessions-collapse]').click();
+    await page.getByRole('separator', {name:'Resize panels', exact:true}).focus();
+    await page.keyboard.press('ArrowLeft');
+    await page.locator('#sessions-expand').click();
+    await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {}))));
+    await expect.poll(column).toBeGreaterThanOrEqual(319);
+    await page.setViewportSize({width:1000,height:800});
+    await expect.poll(column).toBeGreaterThanOrEqual(319);
+  } finally { await fixture.close(); }
+});
+
+test('all windows reorder an accepted request before its response finishes', async ({page, context}) => {
+  let release;
+  const fixture = await startFixture({
+    disabled:true,
+    respond(_turn, response) {
+      return new Promise(resolve => {
+        release = () => {
+          release = undefined;
+          reply(response, 'Done');
+          resolve();
+        };
+      });
+    },
+  });
+  const db = new DatabaseSync(join(fixture.home, 'test.db'));
+  db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
+  const insert = db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)');
+  for (const [id, time] of [['older',100], ['newer',200]]) {
+    insert.run(id, JSON.stringify({role:'user',content:[{type:'text',text:id}]}), time);
+  }
+  db.close();
+  const other = await context.newPage();
+  const labels = browser => browser.locator('[data-session-workspace-group="cwd"] .session-label');
+  try {
+    for (const browser of [page, other]) {
+      await browser.goto(fixture.url);
+      await expect(labels(browser)).toHaveText(['newer', 'older']);
+      await expect(browser.locator('.session-row.busy')).toHaveCount(0);
+    }
+    await page.locator('.session-select').filter({hasText:'older'}).click();
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('older');
+    const prompt = page.getByRole('textbox', {name:'Message', exact:true});
+    await prompt.fill('Continue this older conversation');
+    await prompt.press('Enter');
+    await expect(other.locator('.session-row.busy')).toHaveCount(1);
+    await expect(labels(page)).toHaveText(['older', 'newer']);
+    await expect(labels(other)).toHaveText(['older', 'newer']);
+    await other.reload();
+    await expect(other.locator('.session-row.busy')).toHaveCount(1);
+    await expect(labels(other)).toHaveText(['older', 'newer']);
+    release();
+    for (const browser of [page, other]) {
+      await expect(browser.locator('#transcript')).toContainText('Done');
+      await expect(browser.locator('.session-row.busy')).toHaveCount(0);
+      await expect(labels(browser)).toHaveText(['older', 'newer']);
+    }
+  } finally { release?.(); await other.close(); await fixture.close(); }
+});
 
 test('long groups count only their workspace and keep the older active session visible', async ({page}) => {
   const fixture = await startFixture({disabled:true});

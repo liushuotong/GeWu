@@ -126,6 +126,7 @@ struct LiveTurn {
     bytes: usize,
     seq: u64,
     busy: bool,
+    updated_at_ms: Option<i64>,
     /// The model selector the turn runs on, echoed in reconnect snapshots.
     model: String,
     /// The explicit reasoning effort the turn runs on, echoed in snapshots.
@@ -140,6 +141,16 @@ struct LiveTurn {
 }
 
 impl LiveTurn {
+    fn record_activity(&mut self, session_id: &str) {
+        let updated_at_ms =
+            (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        self.updated_at_ms = Some(updated_at_ms);
+        self.publish(ServerMessage::SessionActivity {
+            session_id: session_id.into(),
+            updated_at_ms,
+        });
+    }
+
     fn publish(&mut self, message: ServerMessage) {
         self.seq += 1;
         let line = message.to_line();
@@ -156,13 +167,9 @@ impl LiveTurn {
 }
 
 fn title_message(session_id: &str, title: String) -> ServerMessage {
-    ServerMessage::Event {
-        id: Value::Null,
-        request_id: String::new(),
-        event: protocol::agent_event_to_value(&AgentEvent::SessionTitle {
-            session_id: session_id.into(),
-            title,
-        }),
+    ServerMessage::SessionTitle {
+        session_id: session_id.into(),
+        title,
     }
 }
 
@@ -219,6 +226,19 @@ async fn attach_subscriber(
         live.subscribers
             .retain(|s| !s.out.same_channel(&subscriber.out));
         replay_workflow_completions(state, session_id, &mut subscriber).await?;
+        if let Some(updated_at_ms) = live.updated_at_ms {
+            subscriber
+                .out
+                .send(
+                    ServerMessage::SessionActivity {
+                        session_id: session_id.into(),
+                        updated_at_ms,
+                    }
+                    .to_line(),
+                )
+                .await
+                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+        }
         if let Some(title) = title {
             subscriber
                 .out
@@ -240,6 +260,7 @@ async fn attach_subscriber(
         bytes: 0,
         seq: 0,
         busy: false,
+        updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
         done: Arc::new(tokio::sync::Notify::new()),
@@ -2476,6 +2497,11 @@ async fn handle_request(
                 .steering
                 .send(text.clone())
                 .map_err(|e| RequestError::Failed(format!("steering failed: {e}")))?;
+            drop(sessions);
+            let turn = state.turns.lock().await.get(&target).cloned();
+            if let Some(turn) = turn {
+                turn.lock().await.record_activity(&target);
+            }
             Ok(Handled::Reply(ServerMessage::Steered {
                 id: request.id,
                 session_id: target,
@@ -2715,6 +2741,7 @@ async fn start_session_turn(
         bytes: 0,
         seq: 0,
         busy: true,
+        updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
         done: Arc::new(tokio::sync::Notify::new()),
@@ -2737,6 +2764,7 @@ async fn start_session_turn(
         .await
         .insert(session.session_id.clone(), live.clone());
     if let Some(mut previous) = previous {
+        new_turn.updated_at_ms = previous.updated_at_ms;
         let snapshot = ServerMessage::SessionSnapshot {
             session_id: session.session_id.clone(),
             messages: new_turn.messages.clone(),
@@ -2765,6 +2793,9 @@ async fn start_session_turn(
         && subscriber.send(&ready.to_line())
     {
         new_turn.subscribers.push(subscriber);
+    }
+    if !input.prompt.is_empty() || !input.media.is_empty() {
+        new_turn.record_activity(&session.session_id);
     }
     drop(new_turn);
     let worker_pool = state.bootstrap.pool.clone();
@@ -2844,6 +2875,7 @@ async fn start_session_turn(
             // Wake any interrupt awaiting finalization (see `cancel_turn`).
             live.done.notify_waiters();
             if let Some(terminal) = terminal {
+                live.record_activity(&session.session_id);
                 live.publish(terminal);
             }
             live.frames.clear();
@@ -2854,45 +2886,77 @@ async fn start_session_turn(
             drop(busy_sessions);
             session.inbox.steering.wake();
         }
-        if title_succeeded
-            && let (Some(model), Some(prompt)) = (state.bootstrap.titles.clone(), title_prompt)
-        {
-            let owner = Arc::downgrade(&state);
-            let pool = state.bootstrap.pool.clone();
-            let session_id = session.session_id.clone();
-            tokio::spawn(async move {
-                let Some(title) = crate::session_title::generate_once(
-                    &pool,
-                    &model,
-                    &session_id,
-                    &title_request,
-                    &prompt,
-                )
-                .await
-                else {
-                    return;
-                };
-                let Some(state) = owner.upgrade() else { return };
-                let _lifecycle = state.lifecycle.lock().await;
-                let store = gewu_storage::SqliteSessionStateStore::new(pool);
-                if store
-                    .load(&session_id, "gewu.session.title.claim")
-                    .await
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    != Some(title_request.as_str())
-                {
-                    return;
-                }
-                // A later ask/auto-resume may have replaced the completed turn.
-                let turn = state.turns.lock().await.get(&session_id).cloned();
-                if let Some(turn) = turn {
-                    turn.lock().await.publish(title_message(&session_id, title));
-                }
-            });
+        if title_succeeded && let Some(prompt) = title_prompt {
+            tokio::spawn(generate_session_title(
+                Arc::downgrade(&state),
+                session.session_id.clone(),
+                Arc::downgrade(&session.inbox),
+                title_request,
+                prompt,
+            ));
         }
     });
+}
+
+async fn generate_session_title(
+    owner: Weak<ServerState>,
+    session_id: String,
+    session_owner: Weak<SessionInbox>,
+    request_id: String,
+    prompt: String,
+) {
+    let (pool, model) = {
+        let Some(state) = owner.upgrade() else { return };
+        let _lifecycle = state.lifecycle.lock().await;
+        if !state
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .is_some_and(|session| session_owner.as_ptr() == Arc::as_ptr(&session.inbox))
+        {
+            return;
+        }
+        let Some(model) = state.bootstrap.titles.clone() else {
+            return;
+        };
+        let pool = state.bootstrap.pool.clone();
+        match gewu_storage::claim_session_title(&pool, &session_id, &request_id).await {
+            Ok(true) => (pool, model),
+            Ok(false) => return,
+            Err(error) => {
+                tracing::debug!(
+                    "Session title unavailable: {}",
+                    gewu_core::redaction::redact_text(&error.to_string())
+                );
+                return;
+            }
+        }
+    };
+    let Some(title) =
+        crate::session_title::generate_claimed(&pool, &model, &session_id, &request_id, &prompt)
+            .await
+    else {
+        return;
+    };
+    let Some(state) = owner.upgrade() else { return };
+    let _lifecycle = state.lifecycle.lock().await;
+    let store = gewu_storage::SqliteSessionStateStore::new(pool);
+    if store
+        .load(&session_id, "gewu.session.title.claim")
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(request_id.as_str())
+    {
+        return;
+    }
+    // A later ask/auto-resume may have replaced the completed turn.
+    let turn = state.turns.lock().await.get(&session_id).cloned();
+    if let Some(turn) = turn {
+        turn.lock().await.publish(title_message(&session_id, title));
+    }
 }
 
 async fn watch_inbox(
@@ -3743,14 +3807,13 @@ mod tests {
         lines
     }
 
-    /// Read frames until the ask's terminal `result`, skipping streamed
-    /// events (the agent emits a `usage` snapshot at every turn boundary).
+    /// Read the terminal result after streamed events and host activity metadata.
     async fn recv_result(rx: &mut mpsc::Receiver<String>) -> serde_json::Value {
         loop {
             let msg = recv_json(rx).await;
             match msg["type"].as_str() {
                 Some("result") => return msg,
-                Some("event") => {}
+                Some("event" | "session_activity") => {}
                 other => panic!("unexpected frame while waiting for the result: {other:?} {msg}"),
             }
         }
@@ -4077,6 +4140,11 @@ mod tests {
             let snapshot = recv_json(&mut updates).await;
             assert_eq!(snapshot["type"], "session_snapshot");
             assert_eq!(snapshot["busy"], true);
+            let activity = recv_json(&mut updates).await;
+            assert_eq!(activity["type"], "session_activity");
+            assert_eq!(activity["session_id"], "observed");
+            assert!(activity["updated_at_ms"].as_i64().unwrap() > 0);
+            assert_eq!(recv_json(&mut replies).await, activity);
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     if recv_json(&mut updates).await["type"] == "result" {
@@ -6114,7 +6182,11 @@ mod tests {
         assert!(!request_id.is_empty());
         assert!(!session_id.is_empty());
 
-        // Events then result.
+        let activity = recv_json(&mut out_rx).await;
+        assert_eq!(activity["type"], "session_activity");
+        assert_eq!(activity["session_id"], session_id);
+        assert!(activity["updated_at_ms"].as_i64().unwrap() > 0);
+        // Agent events remain independent of host metadata.
         let event = recv_json(&mut out_rx).await;
         assert_eq!(event["type"], "event");
         assert_eq!(event["event"]["type"], "content_delta");
@@ -6279,6 +6351,7 @@ mod tests {
         let ready = recv_json(&mut out_rx).await;
         assert_eq!(ready["type"], "ready");
 
+        assert_eq!(recv_json(&mut out_rx).await["type"], "session_activity");
         // Wait until the first event arrives so the ask is definitely running.
         let event = recv_json(&mut out_rx).await;
         assert_eq!(event["type"], "event");
@@ -6552,7 +6625,10 @@ mod tests {
             .await
             .unwrap();
         let mut interrupted = recv_json(&mut out_rx).await;
-        if interrupted["type"] == "error" {
+        while interrupted["type"] == "session_activity" || interrupted["type"] == "error" {
+            if interrupted["type"] == "error" {
+                assert_eq!(interrupted["error"], "interrupted");
+            }
             interrupted = recv_json(&mut out_rx).await;
         }
         assert_eq!(interrupted["type"], "interrupted");
@@ -7144,7 +7220,10 @@ mod tests {
             .await
             .unwrap();
         let mut interrupted = recv_json(&mut out_rx).await;
-        if interrupted["type"] == "error" {
+        while interrupted["type"] == "session_activity" || interrupted["type"] == "error" {
+            if interrupted["type"] == "error" {
+                assert_eq!(interrupted["error"], "interrupted");
+            }
             interrupted = recv_json(&mut out_rx).await;
         }
         assert_eq!(interrupted["type"], "interrupted");

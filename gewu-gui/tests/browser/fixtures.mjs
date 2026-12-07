@@ -186,6 +186,12 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   return {url,close,restart,root,other,home:temp,start,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
+export function reply(response, text) {
+  response.writeHead(200, {'content-type':'text/event-stream'});
+  response.write(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{role:'assistant',content:text},finish_reason:null}]})}\n\n`);
+  response.end(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{},finish_reason:'stop'}]})}\n\ndata: [DONE]\n\n`);
+}
+
 /// The files sidebar starts closed and remembers being opened, so a reload
 /// leaves it open. Tests only need the Preview tab visible either way.
 export async function openPreview(page) {

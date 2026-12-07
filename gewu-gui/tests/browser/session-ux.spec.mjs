@@ -1,13 +1,7 @@
 import {expect, test} from '@playwright/test';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
-import {startFixture} from './fixtures.mjs';
-
-function reply(response, text) {
-  response.writeHead(200, {'content-type':'text/event-stream'});
-  response.write(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{role:'assistant',content:text},finish_reason:null}]})}\n\n`);
-  response.end(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{},finish_reason:'stop'}]})}\n\ndata: [DONE]\n\n`);
-}
+import {startFixture, reply} from './fixtures.mjs';
 
 function savedMessages(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
@@ -69,7 +63,7 @@ test('a late title survives a newer turn without replacing the transcript or dra
   } finally { releaseTitle?.(); await fixture.close(); }
 });
 
-test('off keeps prompt labels and never calls the configured title alias', async ({page}) => {
+test('off keeps prompt labels and makes no title calls', async ({page}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off'});
   try {
     await page.goto(fixture.url);

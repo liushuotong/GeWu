@@ -114,8 +114,7 @@ Conversations sort by recent activity within each workspace. Long groups fold
 behind **Show more**, and the session sidebar can be resized with the mouse or
 keyboard and remembers its width. Optional short titles are generated once,
 after the initial request succeeds, using an explicitly selected title model.
-See [session navigation and title settings](docs/session-ux.md) for privacy,
-cost, persistence and the credential-free browser case.
+See [session settings](gewu-gui/README.md#sessions) for configuration and privacy.
 
 ### YAML workflows
 
