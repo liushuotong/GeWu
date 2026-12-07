@@ -1030,6 +1030,12 @@ pub struct SessionSummary {
     pub message_count: i64,
     /// Human-readable time of the most recent message.
     pub updated_at: String,
+    /// Numeric activity time; absent on older servers.
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+    /// Optional generated label, separate from message history.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 fn default_agent_name() -> String {
@@ -2015,6 +2021,8 @@ mod tests {
             session_id: "s1".into(),
             message_count: 3,
             updated_at: "now".into(),
+            updated_at_ms: None,
+            title: None,
         };
         let sessions = ServerMessage::Sessions {
             id: Value::Number(1.into()),

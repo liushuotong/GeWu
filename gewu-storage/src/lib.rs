@@ -560,7 +560,11 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
         SELECT activity.session_id,
             COALESCE((SELECT agent FROM session_agents WHERE session_agents.session_id = activity.session_id), 'build') AS agent,
             SUM(activity.message_count) AS message_count,
-            datetime(MAX(activity.time), 'unixepoch', 'localtime') AS updated_at
+            datetime(MAX(activity.time), 'unixepoch', 'localtime') AS updated_at,
+            CAST(MAX(activity.time) AS INTEGER) * 1000 AS updated_at_ms,
+            (SELECT value FROM session_state
+             WHERE session_state.session_id = activity.session_id
+               AND key = 'gewu.session.title') AS title
         FROM activity
         LEFT JOIN subagent_sessions ON subagent_sessions.session_id = activity.session_id
         WHERE subagent_sessions.session_id IS NULL
@@ -581,6 +585,8 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                 updated_at: row
                     .try_get::<Option<String>, _>("updated_at")?
                     .unwrap_or_else(|| "unknown".to_string()),
+                updated_at_ms: row.try_get("updated_at_ms")?,
+                title: row.try_get("title")?,
             })
         })
         .collect()
