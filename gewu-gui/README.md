@@ -80,40 +80,26 @@ credential when one is configured.
 Running turns belong to the upstream server, not the browser connection.
 Closing or refreshing the browser detaches without interrupting work; opening
 the GUI again restores the saved transcript and subscribes to active turns.
-Stop explicitly cancels a turn. Closing a session stops its current turn and
-closes its view, **keeping its saved history**. Turns do not survive an
-agent-server restart.
+Stop explicitly cancels a turn; closing a session cancels and deletes
+that session. Turns do not survive an agent-server restart.
 
 Active-turn reconnect history is limited to 16 MiB; exceeding it cancels the
 turn. Turns also have a one-hour execution limit. These are currently fixed
 server safeguards, not configurable options.
 
-Reload restores this browser tab's open views and selected conversation, not
-every saved session. A fresh browser tab opens the newest conversation; the
-history icon beside **Open workspace** lists only closed conversations, with the
-workspace each belongs to, and reopens them there. History is loaded on focus,
-not for every sidebar row. Open views use endpoint-keyed
-`sessionStorage`; this is not cross-device or guaranteed browser-restart restore.
-Name an empty conversation to keep it in saved history; an unnamed view with
-only a transient plugin-inventory binding may be omitted on reload.
-
-Groups sort by server-recorded activity, not viewing or renaming. They show five
-recent open views plus an older selected session. **Show more** reveals five more
-at a time; **Show less**, or clicking the already selected session again, returns
-to the compact list. Saved timestamps retain second precision and stable
-session-ID ties. Labels use a saved title, the first user prompt, the short
-session id, or `new`. A running turn can keep streaming while you work elsewhere.
+On startup the GUI opens **every stored session** in the left sidebar, grouped
+by workspace, and focuses the newest. Groups sort by actual activity, not viewing
+or title updates, and show eight recent sessions plus an older selected session;
+**Show more / Show less** reveals the rest. Saved timestamps retain second
+precision, with stable session-ID ties. Labels use a saved title, the first user
+prompt, the short session id, or `new`. Each session has its own upstream
+connection, so an ask can keep streaming while you work in another.
 **Open workspace** at the top of the left sidebar opens the workspace picker;
-choosing a directory starts a fresh session there. Each workspace header also
-has a compose icon for a new session in that workspace. `×` closes a view without
-deleting it, and it stays closed after reload.
-
-Right-click a workspace/session, use its `⋯` button, or press Shift+F10 to open
-the same actions. **Rename** saves a display name on the server; it never changes
-a workspace ID, moves a directory or modifies the transcript. Names accept
-1–80 Unicode characters without control characters. Even an empty named session
-can be restored. A manual name always wins over a pending automatic title.
-Subagent sessions are not listed independently; they belong to their parent.
+choosing a directory starts a fresh session there. `×` next to a session closes
+it **and permanently deletes that session from the server's store**, with no
+confirmation. Subagent sessions spawned by the `task` tool are not listed:
+they belong to the conversation that launched them and are deleted together
+with it. Subagents cannot spawn further subagents.
 
 The left sessions sidebar and the right files sidebar collapse independently
 with an animated transition. When the sessions sidebar is collapsed, the brand
@@ -126,16 +112,17 @@ Drag the sessions divider or use its Left/Right keys (24px steps) to resize it
 from the default 280px within 200–560px and the available space. Width and group
 expansion are remembered in this browser, not synchronized across devices.
 
-Automatic titles use the **server's default model**, without configuring a
-separate small model. Disable them with `"title_model": "off"` or
-`gewu serve --title-model off`; the CLI overrides the file. Legacy model
-selectors remain loadable but warn and use the default model.
-After the initial text request succeeds, one additional provider call sends only
-its first 2,048 characters after registered-credential redaction, never history
-or attachments. This is not general sensitive-text detection. The one attempt
-has a 30-second deadline, no later-turn retry or historical backfill, and produces
-at most 80 characters of metadata. Pending, unavailable or failed generation
-keeps the prompt label. Its cost is outside the conversation token meter.
+Automatic titles are **off by default**. Opt in with
+`"title_model": "my-endpoint/small-model"` in `config.jsonc`, or
+`gewu serve --title-model my-endpoint/small-model`; the CLI overrides the file.
+`off` disables generation; catalog aliases do not enable it. After the initial
+text request succeeds, one additional provider call sends only its first 2,048
+characters after registered-credential redaction, never history or attachments.
+This is not general sensitive-text detection: leave titles off if the prompt
+must not reach another model. The one attempt per session has a 30-second
+deadline, no later-turn retry or historical backfill, and produces at most 80
+characters of metadata, not a chat message. Its cost is outside the conversation
+token meter.
 
 ## Interaction
 
@@ -155,11 +142,8 @@ and dock preference are remembered locally; refresh starts in the normal layout.
 | `Ctrl+B` | Show or hide the files sidebar (available tools, working directory) |
 | Workspace header | Expand or collapse its session list |
 | Send / Stop | Send the composer / interrupt (buttons) |
-| Session click | Switch sessions; clicking the current session again compacts an expanded group |
-| Workspace compose icon | New session in that workspace |
-| Right-click / `⋯` / Shift+F10 on navigation | Workspace/session actions, including Rename |
-| `×` on a session | Stop the current turn and close its view; keep history |
-| History icon (beside Open workspace) | Reopen a closed conversation; open views are not listed |
+| Session click | Switch sessions |
+| `×` on a session | Close the session |
 | Tool row / `… +N lines` | Expand or collapse tool output |
 | `+ Explored: …` | Expand or collapse a run of tool calls |
 | Question card tabs | Switch between the agent's questions; Submit answers them all, Dismiss returns "dismissed" |
