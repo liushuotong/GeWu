@@ -16,6 +16,7 @@ use crate::workflow::WfSnapshot;
 /// to its actual width in CSS, so this only guards against pathologically
 /// large first prompts.
 const MAX_LABEL: usize = 200;
+pub const MAX_OPEN_VIEWS: usize = 256;
 
 /// Blocks rendered on first load and after eviction.
 pub const TRANSCRIPT_WINDOW_BLOCKS: usize = 100;
@@ -65,6 +66,7 @@ pub struct Tab {
     pub follow: bool,
     pub updated_at_ms: i64,
     pub title: Option<String>,
+    pub pending_history: bool,
 }
 
 impl Tab {
@@ -89,6 +91,7 @@ impl Tab {
             follow: true,
             updated_at_ms: now_ms(),
             title: None,
+            pending_history: false,
         }
     }
 
@@ -199,6 +202,21 @@ impl Workspace {
     pub fn open_blank_in_workspace(&mut self, workspace: impl Into<String>) -> u64 {
         let id = self.open_blank();
         self.tab_mut(id).expect("just added").workspace = workspace.into();
+        id
+    }
+
+    /// Restore a view without reading its transcript.
+    pub fn open_pending(&mut self, summary: &gewu_protocol::SessionSummary) -> u64 {
+        let id = self.open_blank_in_workspace(summary.workspace.as_deref().unwrap_or("cwd"));
+        let tab = self.tab_mut(id).expect("just added");
+        tab.model.set_session(Some(summary.session_id.clone()));
+        tab.agent = summary.agent.clone();
+        tab.title = summary
+            .title
+            .clone()
+            .or_else(|| summary.first_prompt.clone());
+        tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
+        tab.pending_history = true;
         id
     }
 

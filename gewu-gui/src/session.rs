@@ -40,6 +40,26 @@ struct Conn {
     last_stream_render: Option<Instant>,
 }
 
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct OpenViews {
+    pub tabs: Vec<OpenView>,
+    pub active: usize,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct OpenView {
+    pub session_id: Option<String>,
+    pub workspace: String,
+}
+
 /// Minimum time between full Markdown re-renders of a streaming block.
 const STREAM_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -253,6 +273,7 @@ impl GuiSession {
         updates: watch::Receiver<Option<gewu_update::Update>>,
         downloads: Arc<DownloadTickets>,
         apps: Arc<crate::plugin_apps::AppGateway>,
+        views: Option<OpenViews>,
     ) -> Result<Self> {
         let admin = endpoint
             .connect_with_token(server_token)
@@ -298,31 +319,52 @@ impl GuiSession {
 
         let mut workspace = Workspace::new();
 
-        // `list_sessions` is newest-first; opening in reverse puts the oldest
-        // tab on the left and focuses the newest.
         match admin.list_sessions().await {
             Ok(sessions) => {
-                for summary in sessions.into_iter().rev() {
-                    match admin.get_session(&summary.session_id).await {
-                        Ok(messages) => {
-                            let id = workspace.open_session(&summary.session_id, &messages);
-                            let tab = workspace.tab_mut(id).expect("opened");
-                            tab.agent = summary.agent.clone();
-                            tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
-                            tab.title = summary.title.clone();
+                let views = views.unwrap_or_else(|| OpenViews {
+                    tabs: sessions
+                        .first()
+                        .map(|summary| OpenView {
+                            session_id: Some(summary.session_id.clone()),
+                            workspace: "cwd".into(),
+                        })
+                        .into_iter()
+                        .collect(),
+                    active: 0,
+                });
+                let mut selected = None;
+                for (index, view) in views.tabs.into_iter().enumerate() {
+                    let id = if let Some(session_id) = view.session_id {
+                        if workspace
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.model.session_id.as_deref() == Some(&session_id))
+                        {
+                            continue;
                         }
-                        Err(e) => {
-                            let id = workspace.open_blank();
-                            workspace
-                                .tab_mut(id)
-                                .expect("just added")
-                                .model
-                                .note(format!(
-                                    "could not load session {}: {e}",
-                                    short_id(&summary.session_id)
-                                ));
-                        }
+                        let Some(summary) = sessions
+                            .iter()
+                            .find(|summary| summary.session_id == session_id)
+                        else {
+                            continue;
+                        };
+                        workspace.open_pending(summary)
+                    } else {
+                        let root = if workspaces.iter().any(|root| root.id == view.workspace)
+                            || view.workspace.starts_with("runtime:")
+                        {
+                            view.workspace
+                        } else {
+                            "cwd".into()
+                        };
+                        workspace.open_blank_in_workspace(root)
+                    };
+                    if index == views.active {
+                        selected = Some(id);
                     }
+                }
+                if let Some(id) = selected {
+                    workspace.switch_to_id(id);
                 }
             }
             Err(e) => {
@@ -383,10 +425,12 @@ impl GuiSession {
             Err(e) => self.fail_active(format!("server not responding: {e}")),
         }
 
+        self.ensure_history(self.workspace.active_id()).await?;
         let ids: Vec<_> = self
             .workspace
             .tabs
             .iter()
+            .filter(|tab| !tab.pending_history)
             .filter_map(|tab| tab.model.session_id.clone().map(|s| (tab.id, s)))
             .collect();
         for (id, session_id) in ids {
@@ -809,6 +853,7 @@ impl GuiSession {
     }
 
     async fn ensure_session(&mut self, tab_id: u64) -> Result<(), ClientError> {
+        self.ensure_history(tab_id).await?;
         let tab = self
             .workspace
             .tab(tab_id)
@@ -826,13 +871,45 @@ impl GuiSession {
                 .iter_mut()
                 .find(|root| root.id == workspace.id)
             {
+                let name = root.name.clone();
                 *root = workspace.clone();
+                if root.name.is_none() {
+                    root.name = name;
+                }
             } else {
                 self.workspaces.push(workspace.clone());
             }
             let tab = self.workspace.tab_mut(tab_id).expect("known tab");
             tab.model.set_session(Some(session_id));
             tab.workspace = workspace.id;
+        }
+        Ok(())
+    }
+
+    async fn ensure_history(&mut self, tab_id: u64) -> Result<(), ClientError> {
+        let Some(tab) = self.workspace.tab_mut(tab_id) else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut tab.pending_history) {
+            return Ok(());
+        }
+        let Some(session_id) = tab.model.session_id.clone() else {
+            return Ok(());
+        };
+        let loaded = match self.admin_client().await {
+            Ok(admin) => admin.get_session(&session_id).await,
+            Err(error) => Err(error),
+        };
+        let tab = self.workspace.tab_mut(tab_id).expect("known tab");
+        match loaded {
+            Ok(messages) => {
+                tab.model.load_history(&messages);
+                tab.reset_transcript_window();
+            }
+            Err(error) => tab.model.note(format!(
+                "could not load session {}: {error}",
+                short_id(&session_id)
+            )),
         }
         Ok(())
     }
@@ -905,6 +982,15 @@ impl GuiSession {
             return Ok(());
         }
 
+        if !self.conns.get(&tab_id).is_some_and(|conn| conn.observing) {
+            if let Err(error) = self.observe(tab_id, session_id.clone(), true).await {
+                self.workspace
+                    .tab_mut(tab_id)
+                    .expect("active tab")
+                    .model
+                    .note(format!("could not observe session: {error}"));
+            }
+        }
         let client = self.client(tab_id).expect("just ensured");
         match client.usage(Some(&session_id)).await {
             Ok(usage) if usage.used_tokens > 0 && usage.context_limit > 0 => {
@@ -1317,6 +1403,14 @@ impl GuiSession {
                 }
             },
             ClientMsg::CreateTab { workspace, path } => {
+                if self.workspace.tabs.len() >= crate::workspace::MAX_OPEN_VIEWS {
+                    return self
+                        .send_error(
+                            sender,
+                            "Close an open view before opening more (maximum 256)",
+                        )
+                        .await;
+                }
                 let known = self.workspaces.iter().any(|root| root.id == workspace)
                     || workspace.starts_with("runtime:");
                 if !known || path.trim().is_empty() {
@@ -1326,6 +1420,7 @@ impl GuiSession {
                     self.workspaces.push(WorkspaceSummary {
                         id: workspace.clone(),
                         path,
+                        name: None,
                     });
                 }
                 self.closed_workspaces.remove(&workspace);
@@ -1434,11 +1529,141 @@ impl GuiSession {
             }
             ClientMsg::CloseTab { tab } => {
                 self.close_zoom_for_tab(tab, sender).await?;
-                self.close_tab(tab).await;
+                if let Err(error) = self.close_tab(tab).await {
+                    return self
+                        .send_error(sender, format!("could not close session: {error}"))
+                        .await;
+                }
+                self.ensure_history(self.workspace.active_id()).await?;
+                self.refresh_tree_cache().await?;
                 self.send_active_full(sender).await?;
+                self.activate_active(sender).await?;
+            }
+            ClientMsg::OpenSessionHistory => match self.admin_client().await {
+                Ok(admin) => match admin.list_sessions().await {
+                    Ok(sessions) => {
+                        let open: Vec<_> = self
+                            .workspace
+                            .tabs
+                            .iter()
+                            .filter_map(|tab| tab.model.session_id.clone())
+                            .collect();
+                        send_msg(
+                            sender,
+                            &ServerMsg::SessionHistory {
+                                html: view::session_history_html(
+                                    &sessions,
+                                    &open,
+                                    &self.workspaces,
+                                ),
+                            },
+                        )
+                        .await?;
+                    }
+                    Err(error) => self.send_error(sender, error.to_string()).await?,
+                },
+                Err(error) => self.send_error(sender, error.to_string()).await?,
+            },
+            ClientMsg::RenameSession { tab, name } => {
+                if let Err(error) = self.ensure_session(tab).await {
+                    return self.send_error(sender, error.to_string()).await;
+                }
+                let session_id = self
+                    .workspace
+                    .tab(tab)
+                    .and_then(|tab| tab.model.session_id.clone())
+                    .expect("ensured");
+                match self
+                    .admin_client()
+                    .await?
+                    .rename_session(&session_id, name)
+                    .await
+                {
+                    Ok(title) => {
+                        self.workspace.tab_mut(tab).expect("known").title = Some(title);
+                        self.send_tabs(sender).await?;
+                        send_msg(sender, &ServerMsg::RenameSaved).await?;
+                    }
+                    Err(error) => self.send_error(sender, error.to_string()).await?,
+                }
+            }
+            ClientMsg::RenameWorkspace { workspace, name } => {
+                match self
+                    .admin_client()
+                    .await?
+                    .rename_workspace(&workspace, name)
+                    .await
+                {
+                    Ok(updated) => {
+                        if let Some(root) =
+                            self.workspaces.iter_mut().find(|root| root.id == workspace)
+                        {
+                            *root = updated;
+                        }
+                        self.send_tabs(sender).await?;
+                        send_msg(sender, &ServerMsg::RenameSaved).await?;
+                    }
+                    Err(error) => self.send_error(sender, error.to_string()).await?,
+                }
+            }
+            ClientMsg::ReopenSession { session_id } => {
+                let existing = self
+                    .workspace
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.model.session_id.as_deref() == Some(&session_id))
+                    .map(|tab| tab.id);
+                let id = if let Some(id) = existing {
+                    id
+                } else {
+                    if self.workspace.tabs.len() >= crate::workspace::MAX_OPEN_VIEWS {
+                        return self
+                            .send_error(
+                                sender,
+                                "Close an open view before opening more (maximum 256)",
+                            )
+                            .await;
+                    }
+                    let sessions = self.admin_client().await?.list_sessions().await?;
+                    let Some(summary) = sessions
+                        .iter()
+                        .find(|summary| summary.session_id == session_id)
+                    else {
+                        return self.send_error(sender, "session no longer exists").await;
+                    };
+                    let messages = self.admin_client().await?.get_session(&session_id).await?;
+                    let id = self.workspace.open_session(&session_id, &messages);
+                    let tab = self.workspace.tab_mut(id).expect("just opened");
+                    tab.workspace = summary.workspace.clone().unwrap_or_else(|| "cwd".into());
+                    tab.agent = summary.agent.clone();
+                    tab.title = summary.title.clone();
+                    tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
+                    id
+                };
+                self.workspace.switch_to_id(id);
+                self.ensure_history(id).await?;
+                self.closed_workspaces
+                    .remove(&self.workspace.tab(id).expect("known").workspace);
+                self.refresh_tree_cache().await?;
+                self.send_active_full(sender).await?;
+                self.activate_active(sender).await?;
             }
             ClientMsg::CloseWorkspace { workspace } => {
                 let active = self.workspace.active_id();
+                let ids: Vec<_> = self
+                    .workspace
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.workspace == workspace)
+                    .map(|tab| tab.id)
+                    .collect();
+                for id in ids {
+                    if let Err(error) = self.stop_tab(id).await {
+                        return self
+                            .send_error(sender, format!("could not close workspace: {error}"))
+                            .await;
+                    }
+                }
                 let tabs = self.workspace.close_workspace(&workspace);
                 let closed: Vec<u64> = tabs.iter().map(|tab| tab.id).collect();
                 if self
@@ -1447,9 +1672,6 @@ impl GuiSession {
                     .is_some_and(|zoom| closed.contains(&zoom.tab))
                 {
                     self.close_zoom(sender).await?;
-                }
-                for tab in tabs {
-                    self.stop_tab(tab.id).await;
                 }
                 self.closed_workspaces.insert(workspace);
                 self.ensure_blank_tab();
@@ -1466,6 +1688,7 @@ impl GuiSession {
             ClientMsg::SwitchTab { tab } => {
                 let previous = self.workspace.active_id();
                 if self.workspace.switch_to_id(tab) {
+                    self.ensure_history(tab).await?;
                     if previous != tab {
                         self.close_zoom(sender).await?;
                     }
@@ -1927,31 +2150,13 @@ impl GuiSession {
         }
     }
 
-    /// Close a tab: stop any running ask, release its connection, delete the
-    /// session from the store, then remove the tab. If deletion fails the tab
-    /// stays open with an error note.
-    async fn close_tab(&mut self, tab_id: u64) {
-        self.stop_tab(tab_id).await;
-
-        let session_id = self
-            .workspace
-            .tab(tab_id)
-            .and_then(|tab| tab.model.session_id.clone());
-        if let Some(session_id) = session_id {
-            let deleted = match self.admin_client().await {
-                Ok(admin) => admin.delete_session(&session_id).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = deleted {
-                if let Some(tab) = self.workspace.tab_mut(tab_id) {
-                    tab.model.note(format!("could not delete session: {e}"));
-                }
-                return;
-            }
-        }
+    /// Close the view, not the saved conversation.
+    async fn close_tab(&mut self, tab_id: u64) -> Result<()> {
+        self.stop_tab(tab_id).await?;
 
         self.workspace.close(tab_id);
         self.ensure_blank_tab();
+        Ok(())
     }
 
     fn ensure_blank_tab(&mut self) {
@@ -1962,13 +2167,20 @@ impl GuiSession {
         }
     }
 
-    async fn stop_tab(&mut self, tab_id: u64) {
+    async fn stop_tab(&mut self, tab_id: u64) -> Result<()> {
+        if let Some(session_id) = self
+            .workspace
+            .tab(tab_id)
+            .and_then(|tab| tab.model.session_id.clone())
+        {
+            self.admin_client()
+                .await?
+                .interrupt_session(&session_id)
+                .await?;
+        }
         if let Some(mut conn) = self.conns.remove(&tab_id) {
             detach_views(&mut conn).await;
             if let Some(task) = conn.task.take() {
-                if let Some(client) = &conn.client {
-                    let _ = client.interrupt().await;
-                }
                 if conn.observing {
                     task.abort();
                 }
@@ -1981,6 +2193,7 @@ impl GuiSession {
                 observer.close().await;
             }
         }
+        Ok(())
     }
 
     /// Whether enough time has passed since the tab's last streaming render

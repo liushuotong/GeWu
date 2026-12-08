@@ -1444,7 +1444,7 @@ pub fn session_sidebar_html_with_update(
         .unwrap_or_default();
 
     let mut out = format!(
-        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
+        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<div class=\"session-primary-actions\"><button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><button type=\"button\" class=\"icon-button session-history\" data-session-history title=\"Session history\" aria-label=\"Session history\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 1 0 3-6.7\"/><path d=\"M3 4v5h5\"/><path d=\"M12 7v5l3 2\"/></svg></button></div><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
         escape(version)
     );
     for (group_index, workspace_id) in workspace_ids.into_iter().enumerate() {
@@ -1459,22 +1459,32 @@ pub fn session_sidebar_html_with_update(
                     .unwrap_or(&workspace_id)
                     .to_string()
             });
-        let label = summary
-            .map(workspace_label)
-            .unwrap_or_else(|| workspace_id.clone());
+        let label = summary.map(workspace_label).unwrap_or_else(|| {
+            if workspace_id.starts_with("runtime:") {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&workspace_id)
+                    .to_string()
+            } else {
+                workspace_id.clone()
+            }
+        });
         let list_id = format!("session-list-{group_index}");
-        let menu_id = format!("session-workspace-menu-{group_index}");
         let _ = write!(
             out,
-            "<section class=\"session-workspace-group\" data-session-workspace-group=\"{}\"><header class=\"session-workspace-header\"><button type=\"button\" class=\"session-workspace-toggle\" data-session-workspace-toggle=\"{}\" aria-expanded=\"true\" aria-controls=\"{list_id}\"><span class=\"session-workspace-caret\" aria-hidden=\"true\"></span><span class=\"session-workspace-heading\"><strong>{}</strong><code title=\"{}\">{}</code></span></button><button type=\"button\" class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"{}\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"{menu_id}\" title=\"Workspace actions\" aria-label=\"Workspace actions for {}\">⋯</button><div id=\"{menu_id}\" class=\"session-workspace-menu\" role=\"menu\" hidden><button type=\"button\" role=\"menuitem\" class=\"session-workspace-close\" data-session-workspace-close=\"{}\" title=\"Close workspace; sessions are kept\" aria-label=\"Close workspace {}\">Close workspace</button></div></header><div class=\"session-list\" id=\"{list_id}\">",
+            "<section class=\"session-workspace-group\" data-session-workspace-group=\"{}\" data-workspace-path=\"{}\"><header class=\"session-workspace-header\"><button type=\"button\" class=\"session-workspace-toggle\" data-session-workspace-toggle=\"{}\" aria-expanded=\"true\" aria-controls=\"{list_id}\" title=\"{}\"><span class=\"session-workspace-caret\" aria-hidden=\"true\"></span><span class=\"session-workspace-heading\"><strong>{}</strong><code>{}</code></span></button><button type=\"button\" class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"{}\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-menu\" title=\"Workspace actions\" aria-label=\"Workspace actions for {}\">⋯</button><button type=\"button\" class=\"session-compose\" data-session-new-workspace=\"{}\" data-session-new-path=\"{}\" title=\"New session in {}\" aria-label=\"New session in {}\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-8\"/><path d=\"m14 4 3-2 5 5-2 3-8 5-3 1 1-3Z\"/></svg></button></header><div class=\"session-list\" id=\"{list_id}\">",
             escape(&workspace_id),
-            escape(&workspace_id),
-            escape(&label),
-            escape(&path),
             escape(&path),
             escape(&workspace_id),
+            escape(&path),
+            escape(&label),
+            escape(&path),
+            escape(&workspace_id),
             escape(&label),
             escape(&workspace_id),
+            escape(&path),
+            escape(&label),
             escape(&label),
         );
         let mut group_tabs: Vec<&TabInfo> = tabs
@@ -1487,17 +1497,7 @@ pub fn session_sidebar_html_with_update(
                 .then_with(|| a.session_id.cmp(&b.session_id))
                 .then_with(|| b.id.cmp(&a.id))
         });
-        let hidden = group_tabs
-            .iter()
-            .skip(8)
-            .filter(|tab| tab.id != active)
-            .count();
-        for (index, tab) in group_tabs.into_iter().enumerate() {
-            let extra = if index >= 8 && tab.id != active {
-                " session-extra"
-            } else {
-                ""
-            };
+        for tab in group_tabs {
             let active_class = if tab.id == active { " active" } else { "" };
             let busy = if tab.busy { " busy" } else { "" };
             let waiting = if tab.waiting { " waiting" } else { "" };
@@ -1515,33 +1515,74 @@ pub fn session_sidebar_html_with_update(
             };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}{extra}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session\" aria-label=\"Close {}\">×</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session; history is kept\" aria-label=\"Close {}\">×</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
                 spinner,
                 tab.id,
                 escape(&tab.label),
-            );
-        }
-        if hidden > 0 {
-            let _ = write!(
-                out,
-                "<button type=\"button\" class=\"session-more\" data-session-more=\"{}\" data-more-label=\"Show {hidden} more\" data-less-label=\"Show less\" aria-expanded=\"false\">Show {hidden} more</button>",
-                escape(&workspace_id)
+                tab.id,
+                escape(&tab.label),
             );
         }
         let _ = write!(
             out,
-            "<button type=\"button\" class=\"session-add\" data-session-new-workspace=\"{}\" data-session-new-path=\"{}\" title=\"New session in {}\" aria-label=\"New session in {}\"><span class=\"session-add-glyph\" aria-hidden=\"true\">＋</span><span>New session</span></button>",
+            "<div class=\"session-list-actions\"><button type=\"button\" class=\"session-more\" data-session-more=\"{}\" aria-controls=\"{list_id}\" hidden>Show more</button><button type=\"button\" class=\"session-more\" data-session-less=\"{}\" aria-controls=\"{list_id}\" hidden>Show less</button></div>",
             escape(&workspace_id),
-            escape(&path),
-            escape(&label),
-            escape(&label),
+            escape(&workspace_id),
         );
         out.push_str("</div></section>");
     }
     out.push_str("</div></aside>");
+    out
+}
+
+pub fn session_history_html(
+    sessions: &[gewu_protocol::SessionSummary],
+    open: &[String],
+    workspaces: &[gewu_protocol::WorkspaceSummary],
+) -> String {
+    let mut out = String::from(
+        "<section id=\"session-history\" class=\"workspace-browser\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Session history\"><div class=\"workspace-browser-card\"><header><strong>Session history</strong><button type=\"button\" data-session-history-close aria-label=\"Close session history\">×</button></header><p class=\"workspace-picker-note\">Closed sessions appear here, with their workspace.</p><ul class=\"workspace-browser-list\">",
+    );
+    let archived: Vec<_> = sessions
+        .iter()
+        .filter(|session| !open.contains(&session.session_id))
+        .collect();
+    for session in archived.iter().copied() {
+        let label = session
+            .title
+            .as_deref()
+            .or(session.first_prompt.as_deref())
+            .unwrap_or(&session.session_id);
+        let workspace_id = session.workspace.as_deref().unwrap_or("cwd");
+        let workspace = workspaces
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .map(workspace_label)
+            .unwrap_or_else(|| {
+                workspace_id
+                    .strip_prefix("runtime:")
+                    .and_then(|path| std::path::Path::new(path).file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(workspace_id)
+                    .to_string()
+            });
+        let _ = write!(
+            out,
+            "<li><button type=\"button\" class=\"session-history-entry\" data-session-reopen=\"{}\"><span>{}</span><small><span class=\"session-history-workspace\">{}</span> · {} · {} messages</small></button></li>",
+            escape(&session.session_id),
+            escape(label),
+            escape(&workspace),
+            escape(&session.updated_at),
+            session.message_count
+        );
+    }
+    if archived.is_empty() {
+        out.push_str("<li class=\"workspace-browser-empty\">No closed sessions.</li>");
+    }
+    out.push_str("</ul></div></section>");
     out
 }
 
@@ -1582,6 +1623,9 @@ pub fn file_tree_with_workspaces_html(
 }
 
 fn workspace_label(workspace: &WorkspaceSummary) -> String {
+    if let Some(name) = &workspace.name {
+        return name.clone();
+    }
     if workspace.id.starts_with("runtime:") {
         std::path::Path::new(&workspace.path)
             .file_name()
@@ -1775,7 +1819,76 @@ mod tests {
     }
 
     #[test]
-    fn session_navigation_orders_activity_and_counts_only_hidden_members() {
+    fn session_history_is_a_secondary_icon_in_the_open_workspace_row() {
+        let html = session_sidebar_html_with_update(&[], &[], 0, "test", None);
+        let row = html
+            .find("class=\"session-primary-actions\"")
+            .expect("primary action row");
+        let open = html.find("data-session-new ").expect("open workspace");
+        let history = html.find("data-session-history ").expect("history action");
+        let label = html.find("session-section-label").expect("workspace label");
+        assert!(row < open && open < history && history < label, "{html}");
+        let start = html[..history].rfind("<button").unwrap();
+        let button = &html[start..history + html[history..].find("</button>").unwrap()];
+        assert!(
+            button.contains("class=\"icon-button session-history\""),
+            "{button}"
+        );
+        assert!(
+            button.contains("aria-label=\"Session history\""),
+            "{button}"
+        );
+        assert!(!button.contains(">Session history<"), "{button}");
+        assert!(!html.contains(">Session history</button>"), "{html}");
+    }
+
+    #[test]
+    fn session_history_lists_only_closed_sessions_with_their_workspace() {
+        let summary =
+            |id: &str, title: &str, workspace: Option<&str>| gewu_protocol::SessionSummary {
+                agent: "build".into(),
+                session_id: id.into(),
+                message_count: 2,
+                updated_at: "2026-01-01 00:00:00".into(),
+                updated_at_ms: Some(1),
+                title: Some(title.into()),
+                workspace: workspace.map(str::to_string),
+                first_prompt: None,
+            };
+        let workspaces = vec![
+            WorkspaceSummary {
+                id: "cwd".into(),
+                path: "/tmp/project".into(),
+                name: None,
+            },
+            WorkspaceSummary {
+                id: "wiki".into(),
+                path: "/data/wiki".into(),
+                name: Some("Research <notes>".into()),
+            },
+        ];
+        let sessions = vec![
+            summary("open", "Still open", Some("cwd")),
+            summary("closed", "Archived", Some("wiki")),
+        ];
+        let html = session_history_html(&sessions, &["open".into()], &workspaces);
+        assert!(!html.contains("data-session-reopen=\"open\""), "{html}");
+        assert!(html.contains("data-session-reopen=\"closed\""), "{html}");
+        assert!(
+            html.contains("session-history-workspace\">Research &lt;notes&gt;</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Closed sessions appear here, with their workspace."),
+            "{html}"
+        );
+        let empty = session_history_html(&sessions, &["open".into(), "closed".into()], &workspaces);
+        assert!(empty.contains("No closed sessions."), "{empty}");
+        assert!(!empty.contains("data-session-reopen="), "{empty}");
+    }
+
+    #[test]
+    fn session_navigation_orders_activity_and_keeps_rows_for_browser_paging() {
         let mut tabs: Vec<_> = (1..=10)
             .map(|id| navigation_tab(id, "cwd", id as i64))
             .collect();
@@ -1785,21 +1898,11 @@ mod tests {
             html.find("data-session-tab=\"10\"").unwrap()
                 < html.find("data-session-tab=\"1\"").unwrap()
         );
-        assert!(html.contains("Show 2 more"), "{html}");
-        assert_eq!(html.matches("session-extra").count(), 2);
+        assert_eq!(html.matches("data-session-tab=").count(), 11);
         let own = session_sidebar_html_with_update(&tabs, &[], 1, "test", None);
-        assert!(own.contains("Show 1 more"), "{own}");
-        assert_eq!(own.matches("session-extra").count(), 1);
         assert!(own.contains("session-row active\""), "{own}");
-        for count in [0, 8] {
-            let short = session_sidebar_html_with_update(&tabs[..count], &[], 1, "test", None);
-            assert!(!short.contains("data-session-more="));
-        }
-        let nine = session_sidebar_html_with_update(&tabs[..9], &[], 1, "test", None);
-        assert!(
-            !nine.contains("data-session-more="),
-            "the ninth row is already active"
-        );
+        assert!(own.contains("data-session-more=\"cwd\""));
+        assert!(own.contains("data-session-less=\"cwd\""));
         let ties = session_sidebar_html_with_update(
             &[navigation_tab(9, "cwd", 1), navigation_tab(7, "cwd", 1)],
             &[],
@@ -2036,10 +2139,12 @@ mod tests {
                 WorkspaceSummary {
                     id: "cwd".into(),
                     path: "/tmp/project".into(),
+                    name: None,
                 },
                 WorkspaceSummary {
                     id: "frontend".into(),
                     path: "/tmp/frontend".into(),
+                    name: None,
                 },
             ],
             "frontend",
@@ -2090,10 +2195,12 @@ mod tests {
                 WorkspaceSummary {
                     id: "cwd".into(),
                     path: "/data3/litian/projects/GeWu".into(),
+                    name: None,
                 },
                 WorkspaceSummary {
                     id: "tachyon".into(),
                     path: "/data3/litian/projects/tachyon_project".into(),
+                    name: None,
                 },
             ],
             "/data3/litian/projects/GeWu",
@@ -2159,10 +2266,12 @@ mod tests {
                 WorkspaceSummary {
                     id: "tachyon".into(),
                     path: "/data3/litian/projects/tachyon_project".into(),
+                    name: None,
                 },
                 WorkspaceSummary {
                     id: "wiki".into(),
                     path: "/data/litian/my-wiki".into(),
+                    name: None,
                 },
             ],
             2,
@@ -2235,36 +2344,21 @@ mod tests {
         );
         assert!(html.contains("data-session-close=\"2\""), "{html}");
         assert!(
-            html.contains("class=\"session-add\" data-session-new-workspace=\"tachyon\""),
+            html.contains("class=\"session-compose\" data-session-new-workspace=\"tachyon\""),
             "{html}"
         );
         assert!(
             html.contains(
-                "class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"tachyon\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-workspace-menu-0\""
+                "class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"tachyon\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-menu\""
             ),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "id=\"session-workspace-menu-0\" class=\"session-workspace-menu\" role=\"menu\" hidden"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains("data-session-workspace-close=\"tachyon\""),
-            "{html}"
-        );
-        assert!(html.contains(">Close workspace</button>"), "{html}");
-        assert!(
-            html.contains("aria-controls=\"session-workspace-menu-1\""),
             "{html}"
         );
         assert!(!html.contains("class=\"session-new\""), "{html}");
         let list = html.find("id=\"session-list-0\"").expect("list rendered");
         let add = html
-            .find("class=\"session-add\"")
-            .expect("add row rendered");
-        assert!(list < add, "{html}");
+            .find("class=\"session-compose\"")
+            .expect("header action rendered");
+        assert!(add < list, "{html}");
     }
 
     #[test]
@@ -2289,13 +2383,14 @@ mod tests {
             &[WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/project".into(),
+                name: None,
             }],
             0,
             "test",
             None,
         );
         assert!(
-            html.contains("class=\"session-add\" data-session-new-workspace=\"cwd\""),
+            html.contains("class=\"session-compose\" data-session-new-workspace=\"cwd\""),
             "{html}"
         );
         assert!(!html.contains("No sessions"), "{html}");
@@ -2314,6 +2409,7 @@ mod tests {
             &[WorkspaceSummary {
                 id: "project\"<&".into(),
                 path: "/tmp/project".into(),
+                name: None,
             }],
             0,
             "test",
@@ -2327,13 +2423,8 @@ mod tests {
             html.contains("aria-label=\"Workspace actions for project&quot;&lt;&amp;\""),
             "{html}"
         );
-        assert!(
-            html.contains("class=\"session-workspace-menu\" role=\"menu\" hidden"),
-            "{html}"
-        );
-        assert!(html.contains("data-session-workspace-close=\"project&quot;&lt;&amp;\""));
-        assert!(html.contains("aria-label=\"Close workspace project&quot;&lt;&amp;\""));
-        assert!(html.contains("title=\"Close workspace; sessions are kept\""));
+        assert!(html.contains("aria-controls=\"session-menu\""));
+        assert!(html.contains("data-session-new-workspace=\"project&quot;&lt;&amp;\""));
     }
 
     #[test]

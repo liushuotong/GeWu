@@ -162,6 +162,12 @@ pub enum Op {
     /// Delete one persisted session's messages. The session id is carried in
     /// [`ClientRequest::session_id`].
     DeleteSession,
+    RenameSession {
+        name: String,
+    },
+    RenameWorkspace {
+        name: String,
+    },
     /// Report the model and provider the server was started with.
     Info,
     /// Report the current session's context usage (estimated tokens vs the
@@ -239,6 +245,8 @@ impl Serialize for ClientRequest {
                     | Op::SwitchWorkspace { .. }
                     | Op::BrowseWorkspace { .. }
                     | Op::AddWorkspace { .. }
+                    | Op::RenameSession { .. }
+                    | Op::RenameWorkspace { .. }
             )) as usize
             + self.agent.is_some() as usize
             + self.workspace.is_some() as usize
@@ -294,6 +302,17 @@ impl Serialize for ClientRequest {
             Op::SwitchWorkspace { workspace } => {
                 map.serialize_entry("op", "switch_workspace")?;
                 map.serialize_entry("workspace", workspace)?;
+            }
+            Op::RenameSession { name } | Op::RenameWorkspace { name } => {
+                map.serialize_entry(
+                    "op",
+                    if matches!(self.op, Op::RenameSession { .. }) {
+                        "rename_session"
+                    } else {
+                        "rename_workspace"
+                    },
+                )?;
+                map.serialize_entry("name", name)?;
             }
             Op::BrowseWorkspace { path } => {
                 map.serialize_entry("op", "browse_workspace")?;
@@ -799,6 +818,28 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             };
             Op::SwitchReasoningEffort { effort }
         }
+        "rename_session" | "rename_workspace" => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RequestError::Invalid("rename requires a name string".into()))?
+                .to_string();
+            if op_str == "rename_session" {
+                if obj.get("session_id").and_then(Value::as_str).is_none() {
+                    return Err(RequestError::Invalid(
+                        "rename_session requires session_id".into(),
+                    ));
+                }
+                Op::RenameSession { name }
+            } else {
+                if obj.get("workspace").and_then(Value::as_str).is_none() {
+                    return Err(RequestError::Invalid(
+                        "rename_workspace requires workspace".into(),
+                    ));
+                }
+                Op::RenameWorkspace { name }
+            }
+        }
         "switch_workspace" => Op::SwitchWorkspace {
             workspace: obj
                 .get("workspace")
@@ -1036,6 +1077,11 @@ pub struct SessionSummary {
     /// Optional generated label, separate from message history.
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Bounded opening-text label for clients that load transcripts lazily.
+    #[serde(default)]
+    pub first_prompt: Option<String>,
 }
 
 fn default_agent_name() -> String {
@@ -1057,6 +1103,8 @@ pub struct FileEntry {
 pub struct WorkspaceSummary {
     pub id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One direct child directory on the GeWu server host.
@@ -1124,6 +1172,15 @@ pub struct WorkflowRunState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    SessionRenamed {
+        id: Value,
+        session_id: String,
+        title: String,
+    },
+    WorkspaceRenamed {
+        id: Value,
+        workspace: WorkspaceSummary,
+    },
     /// Host-owned metadata, independent of the conversation's execution events.
     SessionTitle {
         session_id: String,
@@ -1451,6 +1508,8 @@ impl ServerMessage {
     /// The message's `"type"` tag, e.g. `"event"`, `"result"`, `"error"`.
     pub fn kind(&self) -> &'static str {
         match self {
+            ServerMessage::SessionRenamed { .. } => "session_renamed",
+            ServerMessage::WorkspaceRenamed { .. } => "workspace_renamed",
             ServerMessage::SessionTitle { .. } => "session_title",
             ServerMessage::SessionActivity { .. } => "session_activity",
             ServerMessage::SessionSnapshot { .. } => "session_snapshot",
@@ -1494,6 +1553,8 @@ impl ServerMessage {
     /// are emitted by the background ask task; those return `None` here.
     pub fn correlation_id(&self) -> Option<&Value> {
         match self {
+            ServerMessage::SessionRenamed { id, .. }
+            | ServerMessage::WorkspaceRenamed { id, .. } => Some(id),
             ServerMessage::AgentSwitched { id, .. } => Some(id),
             ServerMessage::ModelSwitched { id, .. } => Some(id),
             ServerMessage::ReasoningEffortSwitched { id, .. } => Some(id),
@@ -2058,6 +2119,8 @@ mod tests {
             updated_at: "now".into(),
             updated_at_ms: Some(123_000),
             title: Some("Saved name".into()),
+            workspace: Some("cwd".into()),
+            first_prompt: Some("Opening prompt".into()),
         };
         let sessions = ServerMessage::Sessions {
             id: Value::Number(1.into()),
@@ -2412,6 +2475,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "frontend".into(),
                 path: "/work/frontend".into(),
+                name: None,
             },
         };
         assert_eq!(switched.kind(), "workspace_switched");
@@ -2423,6 +2487,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "runtime:/work/other".into(),
                 path: "/work/other".into(),
+                name: None,
             },
         };
         assert_eq!(added.kind(), "workspace_added");

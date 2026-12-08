@@ -67,6 +67,14 @@ test('all windows reorder an accepted request before its response finishes', asy
   try {
     for (const browser of [page, other]) {
       await browser.goto(fixture.url);
+      await expect(browser.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+      await browser.getByRole('button', {name:'Session history', exact:true}).click();
+      const dialog = browser.getByRole('dialog', {name:'Session history', exact:true});
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator('[data-session-reopen="older"]')).toHaveCount(1);
+      await expect(dialog.locator('[data-session-reopen="newer"]')).toHaveCount(0);
+      await expect(dialog.locator('[data-session-reopen="older"]')).toContainText('cwd');
+      await browser.locator('[data-session-reopen="older"]').click();
       await expect(labels(browser)).toHaveText(['newer', 'older']);
       await expect(browser.locator('.session-row.busy')).toHaveCount(0);
     }
@@ -88,6 +96,26 @@ test('all windows reorder an accepted request before its response finishes', asy
       await expect(labels(browser)).toHaveText(['older', 'newer']);
     }
   } finally { release?.(); await other.close(); await fixture.close(); }
+});
+
+test('session history is a secondary icon beside Open workspace', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.locator('#transcript')).toContainText('connected');
+    const open = page.getByRole('button', {name:'Open workspace', exact:true});
+    const history = page.getByRole('button', {name:'Session history', exact:true});
+    await expect(open).toBeVisible();
+    await expect(history).toBeVisible();
+    await expect(history.locator('..')).toHaveClass(/\bsession-primary-actions\b/);
+    const openBox = await open.boundingBox();
+    const historyBox = await history.boundingBox();
+    expect(Math.abs((openBox.y+openBox.height/2)-(historyBox.y+historyBox.height/2))).toBeLessThan(2);
+    expect(historyBox.x).toBeGreaterThan(openBox.x+openBox.width-1);
+    expect((await history.innerText()).trim()).toBe('');
+    await history.click();
+    await expect(page.getByRole('dialog', {name:'Session history', exact:true})).toBeVisible();
+  } finally { await fixture.close(); }
 });
 
 test('long groups count only their workspace and keep the older active session visible', async ({page}) => {
@@ -114,7 +142,7 @@ test('long groups count only their workspace and keep the older active session v
     }
     const cwd = page.locator('[data-session-workspace-group="cwd"]');
     const more = cwd.locator('[data-session-more]');
-    await expect(more).toHaveText('Show 2 more');
+    await expect(more).toHaveText('Show 5 more');
     const contrast = await more.evaluate(button => {
       const luminance = color => color.match(/\d+/g).slice(0,3).map(Number).reduce((sum, channel, index) => {
         const value = channel/255;
@@ -126,23 +154,23 @@ test('long groups count only their workspace and keep the older active session v
     expect(contrast).toBeGreaterThanOrEqual(4.5);
     await more.click();
     await cwd.locator(`[data-session-tab="${oldest}"]`).click();
-    await more.click();
-    await expect(more).toHaveText('Show 1 more');
-    await expect(cwd.locator('.session-row:visible')).toHaveCount(9);
+    await cwd.locator('[data-session-less]').click();
+    await expect(more).toHaveText('Show 4 more');
+    await expect(cwd.locator('.session-row:visible')).toHaveCount(6);
     await expect(cwd.locator(`.session-row.active [data-session-tab="${oldest}"]`)).toBeVisible();
     for (let i=0; i<9; i++) {
       await page.locator('[data-session-new-workspace="other"]').click();
       await expect(page.locator('[data-session-tab]')).toHaveCount(11+i);
       await saveConversation();
     }
-    await expect(more).toHaveText('Show 2 more');
+    await expect(more).toHaveText('Show 5 more');
     const other = page.locator('[data-session-workspace-group="other"]');
-    await expect(other.locator('[data-session-more]')).toHaveText('Show 1 more');
-    await expect(cwd.locator('.session-row:visible')).toHaveCount(8);
+    await expect(other.locator('[data-session-more]')).toHaveText('Show 4 more');
+    await expect(cwd.locator('.session-row:visible')).toHaveCount(5);
     await more.click();
     await page.reload();
     await expect(cwd.locator('.session-row:visible')).toHaveCount(10);
-    await expect(other.locator('.session-row:visible')).toHaveCount(8);
+    await expect(other.locator('.session-row:visible')).toHaveCount(5);
     expect(fixture.requests).toHaveLength(19);
   } finally { await fixture.close(); }
 });
@@ -153,7 +181,7 @@ test('session width survives drag, keyboard, reload and collapsed window resize'
     await page.addInitScript(() => {
       if (!localStorage.getItem('sidebar-fixture-initialized')) {
         localStorage.setItem('gewu-gui-session-sidebar-width', 'NaN');
-        localStorage.setItem('gewu-gui-expanded-sessions', '{"invalid":true}');
+        localStorage.setItem('gewu-gui-session-visible-counts', '{"invalid":true}');
         localStorage.setItem('sidebar-fixture-initialized', 'yes');
       }
     });

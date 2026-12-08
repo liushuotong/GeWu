@@ -1,5 +1,4 @@
 //! Optional, one-shot session labels; never part of the agent's conversation.
-use crate::bootstrap::ModelEntry;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use gewu_core::{
@@ -7,7 +6,7 @@ use gewu_core::{
     types::{ContentPart, Message, ProviderEvent},
 };
 use sqlx::SqlitePool;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 pub struct TitleModel {
     provider: Arc<dyn LlmProvider>,
@@ -24,21 +23,18 @@ impl TitleModel {
 
 pub fn resolve(
     configured: Option<&str>,
-    models: &BTreeMap<String, ModelEntry>,
+    provider: Arc<dyn LlmProvider>,
+    label: &str,
 ) -> Result<Option<Arc<TitleModel>>> {
     if let Some(selector) = configured.map(str::trim).filter(|value| !value.is_empty()) {
         if selector == "off" {
             return Ok(None);
         }
-        let entry = models.get(selector).with_context(|| {
-            format!("unknown title model `{selector}`; configure it or set `off`")
-        })?;
-        return Ok(Some(Arc::new(TitleModel::new(
-            entry.provider.clone(),
-            selector,
-        ))));
+        tracing::warn!(
+            "title_model selectors are deprecated; using the default model (use off to disable titles)"
+        );
     }
-    Ok(None)
+    Ok(Some(Arc::new(TitleModel::new(provider, label))))
 }
 
 /// Generate only for a claim made by the host under its session lifecycle lock.

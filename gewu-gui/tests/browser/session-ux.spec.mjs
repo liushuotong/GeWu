@@ -2,6 +2,7 @@ import {expect, test} from '@playwright/test';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {startFixture, reply} from './fixtures.mjs';
+const isTitle = turn => turn.messages.some(m => m.role==='system' && String(m.content).startsWith('Name this conversation'));
 
 function savedMessages(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
@@ -14,7 +15,7 @@ test('a late title survives a newer turn without replacing the transcript or dra
   const fixture = await startFixture({
     disabled:true, titleModel:true,
     respond(turn, response) {
-      if (turn.model === 'title') return new Promise(resolve => {
+      if (isTitle(turn)) return new Promise(resolve => {
         releaseTitle = () => { releaseTitle = undefined; reply(response, '**Session navigation**'); resolve(); };
       });
       reply(response, 'Normal answer');
@@ -29,7 +30,7 @@ test('a late title survives a newer turn without replacing the transcript or dra
     await prompt.fill('Improve my daily conversation navigation');
     await prompt.press('Enter');
     await expect(page.locator('#transcript')).toContainText('Normal answer');
-    await expect.poll(() => fixture.requests.filter(turn => turn.model === 'title').length).toBe(1);
+    await expect.poll(() => fixture.requests.filter(isTitle).length).toBe(1);
     await expect(prompt).toBeEnabled();
     await prompt.fill('Continue with a second request');
     await prompt.press('Enter');
@@ -42,21 +43,24 @@ test('a late title survives a newer turn without replacing the transcript or dra
     await page.locator('#transcript').evaluate(node => {
       const marker = document.createElement('span'); marker.id='transcript-preservation-marker'; node.append(marker);
     });
+    await page.locator('.session-row.active [data-session-menu]').click();
+    await expect(page.locator('#session-menu')).toBeVisible();
     releaseTitle();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Session navigation');
+    await expect(page.locator('#session-menu')).toBeVisible();
+    await page.keyboard.press('Escape');
     await expect(page.locator('#transcript-preservation-marker')).toBeAttached();
     await expect(prompt).toHaveValue('An unfinished draft must stay here');
     await expect(page.locator('.session-row.active [data-session-tab]')).toHaveAttribute('data-session-tab', selected);
     expect(savedMessages(fixture.home)).toEqual(before);
-    expect(fixture.requests.filter(turn => turn.model === 'title')).toHaveLength(1);
+    expect(fixture.requests.filter(isTitle)).toHaveLength(1);
     await page.screenshot({path:test.info().outputPath('session-ux-1440.png')});
     await page.reload();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Session navigation');
     expect(savedMessages(fixture.home)).toEqual(before);
-    // Main's existing Close deletes the conversation; this port does not change it.
     await page.locator('.session-row.active [data-session-close]').click();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('new');
-    expect(savedMessages(fixture.home)).toEqual([]);
+    expect(savedMessages(fixture.home)).toEqual(before);
     await page.reload();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('new');
     expect(fixture.requests).toHaveLength(3);
@@ -76,6 +80,6 @@ test('off keeps prompt labels and makes no title calls', async ({page}) => {
     await expect(page.locator('.session-row.active')).not.toHaveClass(/\bbusy\b/);
     await page.reload();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Keep the existing prompt label');
-    expect(fixture.requests.filter(turn => turn.model === 'title')).toHaveLength(0);
+    expect(fixture.requests.filter(isTitle)).toHaveLength(0);
   } finally { await fixture.close(); }
 });

@@ -720,6 +720,7 @@ impl ServerState {
             .map(|(id, path)| WorkspaceSummary {
                 id: id.clone(),
                 path: path.to_string_lossy().to_string(),
+                name: None,
             })
             .collect()
     }
@@ -729,6 +730,7 @@ impl ServerState {
             return Ok(WorkspaceSummary {
                 id: id.to_string(),
                 path: path.to_string_lossy().to_string(),
+                name: None,
             });
         }
         let Some(path) = id.strip_prefix("runtime:") else {
@@ -744,6 +746,7 @@ impl ServerState {
         Ok(WorkspaceSummary {
             id: id.to_string(),
             path: path.to_string_lossy().to_string(),
+            name: None,
         })
     }
 
@@ -762,6 +765,7 @@ impl ServerState {
         Ok(WorkspaceSummary {
             id: format!("runtime:{}", path.display()),
             path: path.to_string_lossy().to_string(),
+            name: None,
         })
     }
 
@@ -1411,6 +1415,46 @@ async fn handle_request(
             .map_err(|e| RequestError::Failed(e.to_string()))?;
     }
     match request.op {
+        Op::RenameSession { name } => {
+            let name = gewu_storage::validate_name(&name)
+                .map_err(|e| RequestError::Invalid(e.to_string()))?;
+            let session_id = request
+                .session_id
+                .ok_or_else(|| RequestError::Invalid("rename requires session_id".into()))?;
+            let title = gewu_storage::rename_session(&state.bootstrap.pool, &session_id, name)
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if let Some(turn) = state.turns.lock().await.get(&session_id).cloned() {
+                turn.lock()
+                    .await
+                    .publish(title_message(&session_id, title.clone()));
+            }
+            Ok(Handled::Reply(ServerMessage::SessionRenamed {
+                id: request.id,
+                session_id,
+                title,
+            }))
+        }
+        Op::RenameWorkspace { name } => {
+            let name = gewu_storage::validate_name(&name)
+                .map_err(|e| RequestError::Invalid(e.to_string()))?;
+            let target = request
+                .workspace
+                .as_deref()
+                .ok_or_else(|| RequestError::Invalid("rename requires workspace".into()))?;
+            let mut workspace = state
+                .workspace(target)
+                .map_err(|e| RequestError::Invalid(e.to_string()))?;
+            workspace.name = Some(
+                gewu_storage::rename_workspace(&state.bootstrap.pool, target, name)
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?,
+            );
+            Ok(Handled::Reply(ServerMessage::WorkspaceRenamed {
+                id: request.id,
+                workspace,
+            }))
+        }
         Op::Workflow(action) => {
             let workspace = if session.is_some() || request.session_id.is_some() {
                 state
@@ -2077,6 +2121,21 @@ async fn handle_request(
             let mut workspaces = state.workspace_summaries();
             if !workspaces.iter().any(|workspace| workspace.id == active.id) {
                 workspaces.push(active.clone());
+            }
+            let names = gewu_storage::workspace_labels(&state.bootstrap.pool)
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            for (id, name) in names {
+                if let Some(workspace) = workspaces.iter_mut().find(|workspace| workspace.id == id)
+                {
+                    workspace.name = Some(name);
+                } else if let Some(path) = id.strip_prefix("runtime:") {
+                    workspaces.push(WorkspaceSummary {
+                        path: path.into(),
+                        id,
+                        name: Some(name),
+                    });
+                }
             }
             Ok(Handled::Reply(ServerMessage::Info {
                 id: request.id,
@@ -3752,6 +3811,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/gewu-test".into(),
+                name: None,
             },
         }
     }
@@ -3778,6 +3838,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/gewu-test".into(),
+                name: None,
             },
         }
     }
@@ -6750,6 +6811,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/gewu-test".into(),
+                name: None,
             },
         };
 

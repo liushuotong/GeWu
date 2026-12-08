@@ -112,8 +112,12 @@ Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 
 Conversations sort by recent activity within each workspace. Long groups fold
 behind **Show more**, and the session sidebar can be resized with the mouse or
-keyboard and remembers its width. Optional short titles are generated once,
-after the initial request succeeds, using an explicitly selected title model.
+keyboard and remembers its width. Show more reveals five rows at a time.
+Closing a view keeps history and stays closed on reload. The history icon beside
+**Open workspace** lists only closed conversations, each with its workspace, so
+they can be reopened. Workspace/session menus support Rename.
+Short titles are generated once after the initial request succeeds using the
+default model, with the prompt as fallback; `title_model: "off"` disables them.
 See [session settings](gewu-gui/README.md#sessions) for configuration and privacy.
 
 ### YAML workflows

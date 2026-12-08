@@ -1,5 +1,6 @@
 use super::*;
 use crate::session_title::TitleModel;
+use serde_json::json;
 use std::time::Duration;
 
 fn titled_state(
@@ -70,6 +71,122 @@ async fn ask(input: &mpsc::Sender<String>, output: &mut mpsc::Receiver<String>, 
         .await
         .unwrap();
     until(output, "result").await;
+}
+
+#[tokio::test]
+async fn manual_rename_fences_a_pending_title_without_changing_history_or_activity() {
+    let title = RecordingLlm::gated();
+    let state = titled_state(TestLlm::plain(), &title);
+    let (id, input, mut output, connection) = connect(&state, None).await;
+    ask(&input, &mut output, "first prompt").await;
+    tokio::time::timeout(Duration::from_secs(30), title.wait_for_first_send())
+        .await
+        .unwrap();
+    let before = history(&state, &id).await;
+    let activity = state.turns.lock().await[&id].lock().await.updated_at_ms;
+    input
+        .send(json!({"id":2,"op":"rename_session","session_id":id,"name":"Manual 🧬"}).to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        until(&mut output, "session_renamed").await["title"],
+        "Manual 🧬"
+    );
+    title.release_first_send();
+    assert!(
+        !gewu_storage::claim_session_title(&state.bootstrap.pool, &id, "another")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        gewu_storage::SqliteSessionStateStore::new(state.bootstrap.pool.clone())
+            .load(&id, "gewu.session.title.claim")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        gewu_storage::session_title(&state.bootstrap.pool, &id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Manual 🧬")
+    );
+    assert_eq!(history(&state, &id).await, before);
+    assert_eq!(
+        state.turns.lock().await[&id].lock().await.updated_at_ms,
+        activity
+    );
+    drop(input);
+    connection.await.unwrap().unwrap();
+    state.shutdown_turns().await;
+}
+
+#[tokio::test]
+async fn workspace_rename_preserves_root_and_is_returned_to_another_connection() {
+    let state = server_state_with(TestLlm::plain());
+    let (_id, input, mut output, connection) = connect(&state, None).await;
+    input
+        .send(
+            json!({"id":2,"op":"rename_workspace","workspace":"cwd","name":"Lab <🧬>"}).to_string(),
+        )
+        .await
+        .unwrap();
+    let renamed = until(&mut output, "workspace_renamed").await;
+    assert_eq!(renamed["workspace"]["id"], "cwd");
+    assert_eq!(renamed["workspace"]["name"], "Lab <🧬>");
+    let (other, mut frames, task) = spawn_connection(state.clone()).await;
+    other
+        .send(json!({"id":3,"op":"info"}).to_string())
+        .await
+        .unwrap();
+    let info = until(&mut frames, "info").await;
+    assert_eq!(info["workspaces"][0]["path"], renamed["workspace"]["path"]);
+    assert_eq!(info["workspaces"][0]["name"], "Lab <🧬>");
+    drop(other);
+    task.await.unwrap().unwrap();
+    drop(input);
+    connection.await.unwrap().unwrap();
+    state.shutdown_turns().await;
+}
+
+#[tokio::test]
+async fn rename_rejects_invalid_names_and_keeps_an_empty_named_session() {
+    let state = server_state_with(TestLlm::plain());
+    let (id, input, mut output, connection) = connect(&state, None).await;
+    for name in [
+        "".to_string(),
+        " \n ".into(),
+        "bad\u{0}name".into(),
+        "界".repeat(81),
+    ] {
+        input
+            .send(json!({"id":2,"op":"rename_session","session_id":id,"name":name}).to_string())
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut output).await["type"], "error");
+    }
+    input
+        .send(
+            json!({"id":3,"op":"rename_session","session_id":id,"name":"  Named empty  "})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        until(&mut output, "session_renamed").await["title"],
+        "Named empty"
+    );
+    let summaries = gewu_storage::list_sessions(&state.bootstrap.pool)
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].message_count, 0);
+    assert_eq!(summaries[0].title.as_deref(), Some("Named empty"));
+    assert_eq!(history(&state, &id).await, json!([]));
+    drop(input);
+    connection.await.unwrap().unwrap();
+    state.shutdown_turns().await;
 }
 
 #[tokio::test]

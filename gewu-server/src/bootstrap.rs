@@ -59,7 +59,7 @@ pub struct CommonArgs {
     /// Path to LLM configuration file
     #[arg(long)]
     pub llm_config: Option<String>,
-    /// Explicit one-shot session-title model; absent or `off` disables generation.
+    /// Session titles use the default model; `off` disables them (legacy selectors are accepted).
     #[arg(long)]
     pub title_model: Option<String>,
 }
@@ -623,7 +623,8 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         args.title_model
             .as_deref()
             .or(file_config.title_model.as_deref()),
-        &models,
+        provider.clone(),
+        &model_selector,
     )?;
     if let Some(model) = &titles {
         info!(

@@ -14,11 +14,11 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::protocol::{ClientMsg, ServerMsg};
-use crate::session::GuiSession;
+use crate::session::{GuiSession, OpenViews};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -345,11 +345,38 @@ async fn preview(State(state): State<AppState>, Path(ticket): Path<String>) -> R
         })
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+#[derive(Deserialize)]
+struct SocketQuery {
+    views: Option<String>,
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(query): Query<SocketQuery>,
+) -> Response {
+    let views = match query
+        .views
+        .map(|json| {
+            anyhow::ensure!(json.len() <= 65536, "open views too large");
+            let views: OpenViews = serde_json::from_str(&json)?;
+            anyhow::ensure!(
+                views.tabs.len() <= crate::workspace::MAX_OPEN_VIEWS
+                    && views.tabs.iter().all(|view| view.workspace.len() <= 4096
+                        && view.session_id.as_ref().is_none_or(|id| id.len() <= 256)),
+                "invalid open views"
+            );
+            Ok::<_, anyhow::Error>(views)
+        })
+        .transpose()
+    {
+        Ok(views) => views,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid open views").into_response(),
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, state, views))
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState, views: Option<OpenViews>) {
     match authenticate(&mut socket, state.token.as_deref()).await {
         Ok(true) => {}
         Ok(false) => return,
@@ -366,6 +393,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         state.updates.clone(),
         state.downloads.clone(),
         state.apps.clone(),
+        views,
     )
     .await
     {
@@ -1423,6 +1451,145 @@ mod tests {
         })
         .await
         .expect("workspace close must not use the forbidden delete_session operation");
+    }
+
+    #[tokio::test]
+    async fn remembered_views_load_history_only_when_focused_and_skip_stale_ids() {
+        timeout(Duration::from_secs(5), async {
+            let (records, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let (ops, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_fake_connection(
+                        stream,
+                        ops.clone(),
+                        Some(records.clone()),
+                        true,
+                    ));
+                }
+            });
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            })
+            .await;
+            let mut url = reqwest::Url::parse(&format!("ws://{addr}/ws")).unwrap();
+            url.query_pairs_mut().append_pair(
+                "views",
+                &json!({
+                    "tabs":[
+                        {"session_id":"gone","workspace":"cwd"},
+                        {"session_id":"sess-1","workspace":"cwd"},
+                        {"session_id":"sess-1","workspace":"cwd"},
+                        {"session_id":null,"workspace":"cwd"}
+                    ],
+                    "active":3
+                })
+                .to_string(),
+            );
+            let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str())
+                .await
+                .unwrap();
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 2);
+            assert_eq!(snapshot["tabs"][0]["session_id"], "sess-1");
+            assert!(snapshot["tabs"][1]["session_id"].is_null());
+            let blank = snapshot["tabs"][1]["id"].as_u64().unwrap();
+            let saved = snapshot["tabs"][0]["id"].as_u64().unwrap();
+            assert_eq!(snapshot["active"], blank);
+            while let Ok(record) = requests.try_recv() {
+                assert!(!matches!(
+                    record["request"]["op"].as_str(),
+                    Some("get_session" | "subscribe_session")
+                ));
+            }
+            for tab in [saved, blank, saved] {
+                socket
+                    .send(WsMessage::text(
+                        json!({"op":"switch_tab","tab":tab}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                loop {
+                    let message = next_json(&mut socket).await;
+                    assert_ne!(message["type"], "error", "{message}");
+                    if message["type"] == "file_tree" {
+                        break;
+                    }
+                }
+            }
+            let mut histories = Vec::new();
+            while let Ok(record) = requests.try_recv() {
+                if record["request"]["op"] == "get_session" {
+                    histories.push(record["request"]["session_id"].clone());
+                }
+            }
+            assert_eq!(histories, vec![json!("sess-1")]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remembered_views_reject_malformed_and_oversized_input_before_connecting() {
+        let addr = spawn_gui(test_state(None)).await;
+        for views in [
+            "not json".into(),
+            json!({"tabs":vec![json!({"session_id":null,"workspace":"cwd"});257],"active":0})
+                .to_string(),
+            json!({"tabs":[{"session_id":"s".repeat(257),"workspace":"cwd"}],"active":0})
+                .to_string(),
+            json!({"tabs":[{"session_id":null,"workspace":"w".repeat(4097)}],"active":0})
+                .to_string(),
+        ] {
+            let mut url = reqwest::Url::parse(&format!("ws://{addr}/ws")).unwrap();
+            url.query_pairs_mut().append_pair("views", &views);
+            let error = tokio_tungstenite::connect_async(url.as_str())
+                .await
+                .unwrap_err();
+            let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+                panic!("expected HTTP validation error, got {error}");
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn creating_a_view_cannot_exceed_the_restoration_limit() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (upstream, _ops) = spawn_recorded_fake_upstream().await;
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port: upstream.port() },
+                ..test_state(None)
+            }).await;
+            let mut url = reqwest::Url::parse(&format!("ws://{addr}/ws")).unwrap();
+            url.query_pairs_mut().append_pair("views", &json!({
+                "tabs": (0..256).map(|_| json!({"session_id":null,"workspace":"cwd"})).collect::<Vec<_>>(),
+                "active":0
+            }).to_string());
+            let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 256);
+            for request in [
+                json!({"op":"create_tab","workspace":"cwd","path":"/tmp/fake-project"}),
+                json!({"op":"reopen_session","session_id":"sess-1"}),
+            ] {
+                socket.send(WsMessage::text(request.to_string())).await.unwrap();
+                loop {
+                    let message = next_json(&mut socket).await;
+                    if message["type"] != "error" && message["type"] != "tabs" { continue; }
+                    assert_eq!(message["type"], "error", "{message}");
+                    assert!(message["message"].as_str().unwrap().contains("256"));
+                    break;
+                }
+            }
+        }).await.unwrap();
     }
 
     #[tokio::test]

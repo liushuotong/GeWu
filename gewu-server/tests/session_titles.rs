@@ -4,15 +4,11 @@ use gewu_core::{
     traits::{LlmProvider, Memory, Tool},
     types::{ContentPart, Message, ProviderEvent},
 };
-use gewu_server::{
-    bootstrap::ModelEntry,
-    session_title::{TitleModel, generate_claimed, resolve, sanitize},
-};
+use gewu_server::session_title::{TitleModel, generate_claimed, resolve, sanitize};
 use gewu_storage::{SqliteMemory, claim_session_title, save_session_title, session_title};
 use serde_json::{Value, json};
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
 use std::{
-    collections::BTreeMap,
     error::Error,
     sync::{
         Arc, Mutex,
@@ -220,33 +216,28 @@ async fn the_deadline_bounds_stream_setup_as_well_as_stream_consumption() {
 }
 
 #[test]
-fn titles_are_plain_bounded_lines_and_models_require_explicit_selection() {
+fn titles_are_plain_bounded_lines_and_default_to_the_main_provider() {
     assert_eq!(sanitize("## **A title**.\nOther text"), "A title");
     assert_eq!(sanitize(&"界🙂".repeat(100)).chars().count(), 80);
     assert_eq!(sanitize("a\u{0}b"), "a b");
-    let entry = || ModelEntry {
-        configuration_id: "fixture".into(),
-        provider: Provider::new("text"),
-        provider_name: "fake".into(),
-        label: "title".into(),
-        context_limit: 8000,
-        default_effort: None,
-        effort_providers: BTreeMap::new(),
-        supports_reasoning_effort: false,
-    };
-    let mut models = BTreeMap::new();
-    assert!(resolve(None, &models).unwrap().is_none());
-    models.insert("local/title".into(), entry());
-    assert!(resolve(None, &models).unwrap().is_none());
-    models.insert("other/title".into(), entry());
-    assert!(resolve(None, &models).unwrap().is_none());
-    assert!(resolve(Some("off"), &models).unwrap().is_none());
-    assert!(resolve(Some("missing/title"), &models).is_err());
+    let provider = Provider::new("text");
     assert_eq!(
-        resolve(Some("other/title"), &models)
+        resolve(None, provider.clone(), "default")
             .unwrap()
             .unwrap()
             .label,
-        "other/title"
+        "default"
+    );
+    assert!(
+        resolve(Some("off"), provider.clone(), "default")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        resolve(Some("missing/title"), provider, "default")
+            .unwrap()
+            .unwrap()
+            .label,
+        "default"
     );
 }
