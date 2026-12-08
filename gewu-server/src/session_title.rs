@@ -8,39 +8,23 @@ use gewu_core::{
 use sqlx::SqlitePool;
 use std::{sync::Arc, time::Duration};
 
-pub struct TitleModel {
-    provider: Arc<dyn LlmProvider>,
-    pub label: String,
-}
-impl TitleModel {
-    pub fn new(provider: Arc<dyn LlmProvider>, label: impl Into<String>) -> Self {
-        Self {
-            provider,
-            label: label.into(),
-        }
-    }
-}
-
 pub fn resolve(
     configured: Option<&str>,
     provider: Arc<dyn LlmProvider>,
-    label: &str,
-) -> Result<Option<Arc<TitleModel>>> {
-    if let Some(selector) = configured.map(str::trim).filter(|value| !value.is_empty()) {
-        if selector == "off" {
-            return Ok(None);
+) -> Result<Option<Arc<dyn LlmProvider>>> {
+    match configured.map(str::trim) {
+        None | Some("") => Ok(Some(provider)),
+        Some("off") => Ok(None),
+        Some(_) => {
+            anyhow::bail!("title_model only supports \"off\"; omit it to use the default model")
         }
-        tracing::warn!(
-            "title_model selectors are deprecated; using the default model (use off to disable titles)"
-        );
     }
-    Ok(Some(Arc::new(TitleModel::new(provider, label))))
 }
 
 /// Generate only for a claim made by the host under its session lifecycle lock.
 pub async fn generate_claimed(
     pool: &SqlitePool,
-    model: &TitleModel,
+    provider: &dyn LlmProvider,
     session_id: &str,
     request_id: &str,
     first_prompt: &str,
@@ -58,7 +42,7 @@ pub async fn generate_claimed(
         ];
         // The deadline includes opening the stream, not just consuming it.
         let reply = tokio::time::timeout(Duration::from_secs(30), async {
-            let mut stream = model.provider.stream_response(&messages, &[], None).await
+            let mut stream = provider.stream_response(&messages, &[], None).await
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             let mut reply = String::new();
             while let Some(event) = stream.next().await {

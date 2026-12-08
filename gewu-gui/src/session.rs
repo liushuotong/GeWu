@@ -21,7 +21,7 @@ use tracing::{debug, warn};
 
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
-use crate::protocol::{ClientMsg, ServerMsg};
+use crate::protocol::{ClientMsg, OpenView, OpenViews, ServerMsg};
 use crate::view;
 use crate::workspace::{Workspace, short_id};
 
@@ -46,18 +46,6 @@ impl Drop for Conn {
             task.abort();
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct OpenViews {
-    pub tabs: Vec<OpenView>,
-    pub active: usize,
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct OpenView {
-    pub session_id: Option<String>,
-    pub workspace: String,
 }
 
 /// Minimum time between full Markdown re-renders of a streaming block.
@@ -901,15 +889,21 @@ impl GuiSession {
             Err(error) => Err(error),
         };
         let tab = self.workspace.tab_mut(tab_id).expect("known tab");
+        tab.pending_prompt = None;
         match loaded {
             Ok(messages) => {
                 tab.model.load_history(&messages);
                 tab.reset_transcript_window();
             }
-            Err(error) => tab.model.note(format!(
-                "could not load session {}: {error}",
-                short_id(&session_id)
-            )),
+            Err(error) => {
+                // Leave the unreadable session in History, not bound to a writable view.
+                tab.model.clear();
+                tab.title = None;
+                tab.model.note(format!(
+                    "could not load session {}: {error}; opened a blank view; saved history is unchanged",
+                    short_id(&session_id)
+                ));
+            }
         }
         Ok(())
     }
@@ -1469,8 +1463,8 @@ impl GuiSession {
             ClientMsg::CloseWorkspaceBrowser => {
                 send_msg(sender, &ServerMsg::CloseWorkspaceBrowser).await?;
             }
-            // Auth is consumed by the transport before the session starts.
-            ClientMsg::Auth { .. } => {}
+            // Startup frames are consumed before the session starts.
+            ClientMsg::Auth { .. } | ClientMsg::Initialize { .. } => {}
             ClientMsg::Ask {
                 tab,
                 prompt,
@@ -1631,14 +1625,7 @@ impl GuiSession {
                     else {
                         return self.send_error(sender, "session no longer exists").await;
                     };
-                    let messages = self.admin_client().await?.get_session(&session_id).await?;
-                    let id = self.workspace.open_session(&session_id, &messages);
-                    let tab = self.workspace.tab_mut(id).expect("just opened");
-                    tab.workspace = summary.workspace.clone().unwrap_or_else(|| "cwd".into());
-                    tab.agent = summary.agent.clone();
-                    tab.title = summary.title.clone();
-                    tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
-                    id
+                    self.workspace.open_pending(summary)
                 };
                 self.workspace.switch_to_id(id);
                 self.ensure_history(id).await?;

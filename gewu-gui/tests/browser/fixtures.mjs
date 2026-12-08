@@ -121,8 +121,8 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   const origin=`http://127.0.0.1:${provider.address().port}`;
   const config=join(temp,'config.json');
   await writeFile(config,JSON.stringify({
-    model:'local/fixture',title_model:titleModel === true ? 'local/title' : titleModel,
-    endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'},...(titleModel === true ? {title:{provider:'openai-compatible'}} : {})}}},
+    model:'local/fixture',title_model:titleModel,
+    endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'}}}},
     workspaces:{other},plugins:marketplace ? {} : {[manifest.id]:{package:installed ? '' : pkg,enabled:!disabled,settings:useDemo && !installed ? {service:origin, ...(contextProvider ? {contextFixture:true} : {})} : settings}},
   }));
   const [socket,tcp,http,gui]=await Promise.all([port(),port(),port(),port()]);

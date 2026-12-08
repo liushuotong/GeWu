@@ -1,5 +1,4 @@
 use super::*;
-use crate::session_title::TitleModel;
 use serde_json::json;
 use std::time::Duration;
 
@@ -8,8 +7,7 @@ fn titled_state(
     title: &Arc<RecordingLlm>,
 ) -> Arc<ServerState> {
     let mut state = server_state_with(primary);
-    Arc::get_mut(&mut state).unwrap().bootstrap.titles =
-        Some(Arc::new(TitleModel::new(title.clone(), "title")));
+    Arc::get_mut(&mut state).unwrap().bootstrap.titles = Some(title.clone());
     state
 }
 

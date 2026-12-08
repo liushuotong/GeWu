@@ -4,7 +4,7 @@ use gewu_core::{
     traits::{LlmProvider, Memory, Tool},
     types::{ContentPart, Message, ProviderEvent},
 };
-use gewu_server::session_title::{TitleModel, generate_claimed, resolve, sanitize};
+use gewu_server::session_title::{generate_claimed, resolve, sanitize};
 use gewu_storage::{SqliteMemory, claim_session_title, save_session_title, session_title};
 use serde_json::{Value, json};
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
@@ -93,7 +93,6 @@ async fn add_session(pool: &SqlitePool) {
 async fn generation_is_claimed_once_and_does_not_modify_messages() {
     let pool = pool().await;
     let provider = Provider::new("text");
-    let model = TitleModel::new(provider.clone(), "local/title");
     let (first, second) = tokio::join!(
         claim_session_title(&pool, "one", "first"),
         claim_session_title(&pool, "one", "second"),
@@ -102,7 +101,7 @@ async fn generation_is_claimed_once_and_does_not_modify_messages() {
     assert_ne!(first, second);
     let request = if first { "first" } else { "second" };
     assert!(
-        generate_claimed(&pool, &model, "one", request, "study navigation")
+        generate_claimed(&pool, provider.as_ref(), "one", request, "study navigation")
             .await
             .is_some()
     );
@@ -121,11 +120,10 @@ async fn generation_is_claimed_once_and_does_not_modify_messages() {
 async fn failed_requests_do_not_retry_on_later_turns() {
     let pool = pool().await;
     let provider = Provider::new("fail");
-    let model = TitleModel::new(provider.clone(), "title");
     for id in ["a", "b"] {
         if claim_session_title(&pool, "one", id).await.unwrap() {
             assert!(
-                generate_claimed(&pool, &model, "one", id, "prompt")
+                generate_claimed(&pool, provider.as_ref(), "one", id, "prompt")
                     .await
                     .is_none()
             );
@@ -168,12 +166,11 @@ async fn deletion_fences_both_claims_and_late_saves_even_after_recreation() {
 async fn title_input_is_redacted_bounded_and_excludes_conversation_history() {
     let pool = pool().await;
     let provider = Provider::new("text");
-    let model = TitleModel::new(provider.clone(), "title");
     let secret = "title-fixture-private-credential";
     gewu_core::redaction::register_secret(secret);
     let text = format!("api_key={secret} {}", "界".repeat(5000));
     assert!(claim_session_title(&pool, "one", "a").await.unwrap());
-    generate_claimed(&pool, &model, "one", "a", &text)
+    generate_claimed(&pool, provider.as_ref(), "one", "a", &text)
         .await
         .unwrap();
     let requests = provider.requests.lock().unwrap();
@@ -192,12 +189,11 @@ async fn the_deadline_bounds_stream_setup_as_well_as_stream_consumption() {
         let pool = pool().await;
         assert!(claim_session_title(&pool, "one", "a").await.unwrap());
         let provider = Provider::new(mode);
-        let model = TitleModel::new(provider.clone(), "title");
+        let job_provider = provider.clone();
         let job_pool = pool.clone();
-        let job =
-            tokio::spawn(
-                async move { generate_claimed(&job_pool, &model, "one", "a", "prompt").await },
-            );
+        let job = tokio::spawn(async move {
+            generate_claimed(&job_pool, job_provider.as_ref(), "one", "a", "prompt").await
+        });
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             provider.started.notified(),
@@ -216,28 +212,19 @@ async fn the_deadline_bounds_stream_setup_as_well_as_stream_consumption() {
 }
 
 #[test]
+fn title_model_rejects_separate_selectors_instead_of_silently_using_another_model() {
+    assert!(resolve(Some("missing/title"), Provider::new("text")).is_err());
+}
+
+#[test]
 fn titles_are_plain_bounded_lines_and_default_to_the_main_provider() {
     assert_eq!(sanitize("## **A title**.\nOther text"), "A title");
     assert_eq!(sanitize(&"界🙂".repeat(100)).chars().count(), 80);
     assert_eq!(sanitize("a\u{0}b"), "a b");
-    let provider = Provider::new("text");
-    assert_eq!(
-        resolve(None, provider.clone(), "default")
-            .unwrap()
-            .unwrap()
-            .label,
-        "default"
-    );
-    assert!(
-        resolve(Some("off"), provider.clone(), "default")
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        resolve(Some("missing/title"), provider, "default")
-            .unwrap()
-            .unwrap()
-            .label,
-        "default"
-    );
+    let provider: Arc<dyn LlmProvider> = Provider::new("text");
+    assert!(Arc::ptr_eq(
+        &resolve(None, provider.clone()).unwrap().unwrap(),
+        &provider
+    ));
+    assert!(resolve(Some("off"), provider).unwrap().is_none());
 }

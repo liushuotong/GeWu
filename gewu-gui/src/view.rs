@@ -1544,7 +1544,7 @@ pub fn session_history_html(
     workspaces: &[gewu_protocol::WorkspaceSummary],
 ) -> String {
     let mut out = String::from(
-        "<section id=\"session-history\" class=\"workspace-browser\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Session history\"><div class=\"workspace-browser-card\"><header><strong>Session history</strong><button type=\"button\" data-session-history-close aria-label=\"Close session history\">×</button></header><p class=\"workspace-picker-note\">Closed sessions appear here, with their workspace.</p><ul class=\"workspace-browser-list\">",
+        "<dialog id=\"session-history\" class=\"workspace-browser-card\" aria-label=\"Session history\"><header><strong>Session history</strong><button type=\"button\" data-session-history-close aria-label=\"Close session history\">×</button></header><p class=\"workspace-picker-note\">Closed sessions appear here, with their workspace.</p><ul class=\"workspace-browser-list\">",
     );
     let archived: Vec<_> = sessions
         .iter()
@@ -1582,7 +1582,7 @@ pub fn session_history_html(
     if archived.is_empty() {
         out.push_str("<li class=\"workspace-browser-empty\">No closed sessions.</li>");
     }
-    out.push_str("</ul></div></section>");
+    out.push_str("</ul></dialog>");
     out
 }
 

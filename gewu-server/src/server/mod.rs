@@ -2992,9 +2992,14 @@ async fn generate_session_title(
             }
         }
     };
-    let Some(title) =
-        crate::session_title::generate_claimed(&pool, &model, &session_id, &request_id, &prompt)
-            .await
+    let Some(title) = crate::session_title::generate_claimed(
+        &pool,
+        model.as_ref(),
+        &session_id,
+        &request_id,
+        &prompt,
+    )
+    .await
     else {
         return;
     };

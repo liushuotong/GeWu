@@ -6,6 +6,7 @@
 //! ticket-authorized HTML previews under `/preview`.
 //! When a token is configured, the first WebSocket frame must be
 //! `{"op":"auth","token":"…"}`.
+//! Then every client sends `{"op":"initialize","views":null}` (or saved views).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +15,11 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -26,8 +27,8 @@ use tracing::{info, warn};
 
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
-use crate::protocol::{ClientMsg, ServerMsg};
-use crate::session::{GuiSession, OpenViews};
+use crate::protocol::{ClientMsg, OpenViews, ServerMsg};
+use crate::session::GuiSession;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -67,6 +68,7 @@ const PREVIEW_CSP: &str =
 
 /// How long a client has to send its auth frame.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STARTUP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Shared state for every request.
 #[derive(Clone)]
@@ -345,38 +347,11 @@ async fn preview(State(state): State<AppState>, Path(ticket): Path<String>) -> R
         })
 }
 
-#[derive(Deserialize)]
-struct SocketQuery {
-    views: Option<String>,
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-    Query(query): Query<SocketQuery>,
-) -> Response {
-    let views = match query
-        .views
-        .map(|json| {
-            anyhow::ensure!(json.len() <= 65536, "open views too large");
-            let views: OpenViews = serde_json::from_str(&json)?;
-            anyhow::ensure!(
-                views.tabs.len() <= crate::workspace::MAX_OPEN_VIEWS
-                    && views.tabs.iter().all(|view| view.workspace.len() <= 4096
-                        && view.session_id.as_ref().is_none_or(|id| id.len() <= 256)),
-                "invalid open views"
-            );
-            Ok::<_, anyhow::Error>(views)
-        })
-        .transpose()
-    {
-        Ok(views) => views,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid open views").into_response(),
-    };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, views))
-}
-
-async fn handle_socket(mut socket: WebSocket, state: AppState, views: Option<OpenViews>) {
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
     match authenticate(&mut socket, state.token.as_deref()).await {
         Ok(true) => {}
         Ok(false) => return,
@@ -385,6 +360,28 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, views: Option<Ope
             return;
         }
     }
+
+    let text = match timeout(AUTH_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => text,
+        _ => {
+            let _ = reject(&mut socket, "initialization timed out or disconnected").await;
+            return;
+        }
+    };
+    let views = match parse_startup(&text) {
+        Ok(views) => views,
+        Err(error) => {
+            let _ = send_json(
+                &mut socket,
+                &ServerMsg::Error {
+                    message: format!("Could not restore open views: {error}; using a default view"),
+                    key: None,
+                },
+            )
+            .await;
+            None
+        }
+    };
 
     match GuiSession::new(
         &state.endpoint,
@@ -412,6 +409,22 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, views: Option<Ope
             let _ = socket.send(Message::Close(None)).await;
         }
     }
+}
+
+fn parse_startup(text: &str) -> anyhow::Result<Option<OpenViews>> {
+    anyhow::ensure!(text.len() <= MAX_STARTUP_BYTES, "startup exceeds 4 MiB");
+    let ClientMsg::Initialize { views } = serde_json::from_str(text)? else {
+        anyhow::bail!("expected initialize");
+    };
+    if let Some(views) = &views {
+        anyhow::ensure!(
+            views.tabs.len() <= crate::workspace::MAX_OPEN_VIEWS
+                && (views.active < views.tabs.len()
+                    || (views.tabs.is_empty() && views.active == 0)),
+            "invalid view count or selection"
+        );
+    }
+    Ok(views)
 }
 
 /// Enforce the shared token on the first frame. Returns whether the
@@ -861,6 +874,23 @@ mod tests {
         }
     }
 
+    async fn connect_gui(
+        addr: std::net::SocketAddr,
+        views: Value,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        socket
+            .send(WsMessage::text(
+                json!({"op":"initialize","views":views}).to_string(),
+            ))
+            .await
+            .unwrap();
+        socket
+    }
+
     async fn next_json(
         ws: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -889,7 +919,7 @@ mod tests {
                 endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port: upstream.port() },
                 ..test_state(None)
             }).await;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+            let mut ws = connect_gui(addr, Value::Null).await;
             let snapshot = next_json(&mut ws).await;
             assert_eq!(snapshot["type"], "snapshot");
             let mut tab = snapshot["active"].as_u64().unwrap();
@@ -1279,6 +1309,9 @@ mod tests {
         ws.send(WsMessage::text(r#"{"op":"auth","token":"secret"}"#))
             .await
             .unwrap();
+        ws.send(WsMessage::text(r#"{"op":"initialize","views":null}"#))
+            .await
+            .unwrap();
 
         // Passing auth must lead to a normal session snapshot.
         let value = next_json(&mut ws).await;
@@ -1301,9 +1334,7 @@ mod tests {
                 ..test_state(None)
             })
             .await;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-                .await
-                .unwrap();
+            let mut ws = connect_gui(addr, Value::Null).await;
             let initial = next_json(&mut ws).await["active"].as_u64().unwrap();
 
             // Bind the tab's upstream session so it has a cached client.
@@ -1376,9 +1407,7 @@ mod tests {
                 ..test_state(None)
             })
             .await;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-                .await
-                .unwrap();
+            let mut ws = connect_gui(addr, Value::Null).await;
             let initial = next_json(&mut ws).await["active"].as_u64().unwrap();
             ws.send(WsMessage::text(
                 json!({"op":"ask","tab":initial,"prompt":"hello"}).to_string(),
@@ -1478,10 +1507,9 @@ mod tests {
                 ..test_state(None)
             })
             .await;
-            let mut url = reqwest::Url::parse(&format!("ws://{addr}/ws")).unwrap();
-            url.query_pairs_mut().append_pair(
-                "views",
-                &json!({
+            let mut socket = connect_gui(
+                addr,
+                json!({
                     "tabs":[
                         {"session_id":"gone","workspace":"cwd"},
                         {"session_id":"sess-1","workspace":"cwd"},
@@ -1489,12 +1517,9 @@ mod tests {
                         {"session_id":null,"workspace":"cwd"}
                     ],
                     "active":3
-                })
-                .to_string(),
-            );
-            let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str())
-                .await
-                .unwrap();
+                }),
+            )
+            .await;
             let snapshot = next_json(&mut socket).await;
             assert_eq!(snapshot["type"], "snapshot");
             assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 2);
@@ -1537,27 +1562,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remembered_views_reject_malformed_and_oversized_input_before_connecting() {
-        let addr = spawn_gui(test_state(None)).await;
-        for views in [
-            "not json".into(),
-            json!({"tabs":vec![json!({"session_id":null,"workspace":"cwd"});257],"active":0})
-                .to_string(),
-            json!({"tabs":[{"session_id":"s".repeat(257),"workspace":"cwd"}],"active":0})
-                .to_string(),
-            json!({"tabs":[{"session_id":null,"workspace":"w".repeat(4097)}],"active":0})
-                .to_string(),
-        ] {
-            let mut url = reqwest::Url::parse(&format!("ws://{addr}/ws")).unwrap();
-            url.query_pairs_mut().append_pair("views", &views);
-            let error = tokio_tungstenite::connect_async(url.as_str())
-                .await
-                .unwrap_err();
-            let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
-                panic!("expected HTTP validation error, got {error}");
-            };
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        }
+    async fn remembered_views_reject_invalid_input_without_losing_the_connection() {
+        timeout(Duration::from_secs(5), async {
+            let upstream = spawn_fake_upstream().await;
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port: upstream.port() },
+                ..test_state(None)
+            }).await;
+            for text in [
+                "not json".into(),
+                json!({"op":"initialize","views":{"tabs":vec![json!({"session_id":null,"workspace":"cwd"});257],"active":0}}).to_string(),
+                json!({"op":"initialize","views":{"tabs":[{"session_id":null,"workspace":"cwd"}],"active":1}}).to_string(),
+                json!({"op":"initialize","views":{"tabs":"wrong","active":0}}).to_string(),
+                json!({"op":"initialize","views":{"tabs":[{"session_id":null,"workspace":"w".repeat(MAX_STARTUP_BYTES)}],"active":0}}).to_string(),
+            ] {
+                let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+                socket.send(WsMessage::text(text)).await.unwrap();
+                let error = next_json(&mut socket).await;
+                assert_eq!(error["type"], "error", "{error}");
+                assert!(error["message"].as_str().unwrap().contains("Could not restore open views"));
+                assert_eq!(next_json(&mut socket).await["type"], "snapshot");
+            }
+        }).await.unwrap();
     }
 
     #[tokio::test]
@@ -1568,12 +1594,10 @@ mod tests {
                 endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port: upstream.port() },
                 ..test_state(None)
             }).await;
-            let mut url = reqwest::Url::parse(&format!("ws://{addr}/ws")).unwrap();
-            url.query_pairs_mut().append_pair("views", &json!({
+            let mut socket = connect_gui(addr, json!({
                 "tabs": (0..256).map(|_| json!({"session_id":null,"workspace":"cwd"})).collect::<Vec<_>>(),
                 "active":0
-            }).to_string());
-            let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+            })).await;
             let snapshot = next_json(&mut socket).await;
             assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 256);
             for request in [
@@ -1603,9 +1627,7 @@ mod tests {
             ..test_state(None)
         })
         .await;
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -1650,9 +1672,7 @@ mod tests {
             ..test_state(None)
         })
         .await;
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -1696,9 +1716,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         let sidebar = snapshot["session_sidebar"].as_str().unwrap();
         assert!(sidebar.contains("class=\"session-update\""), "{sidebar}");
@@ -1719,9 +1737,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert!(
             !snapshot["session_sidebar"]
@@ -1758,9 +1774,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
 
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
@@ -1894,9 +1908,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -1959,9 +1971,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
 
         // The initial snapshot renders the catalog as a picker with the
         // server default selected.
@@ -2010,9 +2020,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
 
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
@@ -2097,9 +2105,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -2179,9 +2185,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         assert_eq!(next_json(&mut ws).await["type"], "snapshot");
 
         ws.send(WsMessage::text(
@@ -2277,9 +2281,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -2341,9 +2343,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -2422,9 +2422,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 

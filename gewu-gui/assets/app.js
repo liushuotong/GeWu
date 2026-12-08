@@ -377,6 +377,7 @@ import {panelHost} from './panels.mjs';
   });
 
   document.addEventListener("keydown", (event) => {
+    if (document.querySelector("dialog[open]")) return;
     if (event.key !== "Escape" || !narrowScreen()) return;
     if (!el.app.classList.contains("sessions-collapsed")) {
       setSessionsOpen(false, false);
@@ -434,7 +435,6 @@ import {panelHost} from './panels.mjs';
 
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
     const url = new URL(`${scheme}//${location.host}/ws`);
-    if (state.openViews) url.searchParams.set("views", JSON.stringify(state.openViews));
     const ws = new WebSocket(url);
     state.ws = ws;
 
@@ -452,6 +452,7 @@ import {panelHost} from './panels.mjs';
       if (state.authRequired) {
         send({ op: "auth", token: state.token });
       }
+      send({op:"initialize", views:state.openViews || null});
     });
 
     ws.addEventListener("message", (event) => {
@@ -476,6 +477,7 @@ import {panelHost} from './panels.mjs';
       closePendingPreview();
       closeSessionMenu();
       el.renameDialog.close();
+      document.getElementById("session-history")?.close();
       updateComposer();
       if (state.authRequired && !state.token) {
         setOffline(false);
@@ -781,11 +783,19 @@ import {panelHost} from './panels.mjs';
       case "rename_saved":
         el.renameDialog.close();
         break;
-      case "session_history":
+      case "session_history": {
         document.getElementById("session-history")?.remove();
         if (message.html) el.app.insertAdjacentHTML("beforeend", message.html);
-        document.querySelector('#session-history button')?.focus();
+        const dialog = document.getElementById("session-history");
+        if (dialog) {
+          dialog.addEventListener("close", () => {
+            dialog.remove();
+            el.sessionSidebar.querySelector("[data-session-history]")?.focus();
+          }, {once:true});
+          dialog.showModal();
+        }
         break;
+      }
       case "transcript":
         state.loadingEarlier = false;
         setTranscript(message.html, false);
@@ -1301,12 +1311,11 @@ import {panelHost} from './panels.mjs';
   });
 
   document.addEventListener("keydown", (event) => {
+    if (document.querySelector("dialog[open]")) return;
     // Escape inside a question form must not interrupt the ask that is
     // waiting for it.
     if (event.key === "Escape" && event.target.closest(".question-form")) return;
-    if (event.key === "Escape" && document.getElementById("session-history")) {
-      document.getElementById("session-history").remove();
-    } else if (event.key === "Escape" && !el.workflowZoom.classList.contains("hidden")) {
+    if (event.key === "Escape" && !el.workflowZoom.classList.contains("hidden")) {
       send({ op: "close_workflow_zoom" });
     } else if (event.key === "Escape" && !el.filePreview.classList.contains("hidden")) {
       send({ op: "close_preview" });
@@ -1937,12 +1946,12 @@ import {panelHost} from './panels.mjs';
 
   el.app.addEventListener("click", (event) => {
     if (event.target.closest("[data-session-history-close]")) {
-      document.getElementById("session-history")?.remove();
+      document.getElementById("session-history")?.close();
       return;
     }
     const reopen = event.target.closest("[data-session-reopen]");
     if (reopen) {
-      document.getElementById("session-history")?.remove();
+      document.getElementById("session-history")?.close();
       send({op:"reopen_session", session_id:reopen.dataset.sessionReopen});
       return;
     }

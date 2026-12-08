@@ -21,10 +21,26 @@ pub struct TabInfo {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenViews {
+    pub tabs: Vec<OpenView>,
+    pub active: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenView {
+    pub session_id: Option<String>,
+    pub workspace: String,
+}
+
 /// Browser -> GUI commands.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// Startup frame, after authentication and before the first snapshot.
+    Initialize {
+        views: Option<OpenViews>,
+    },
     Workflow {
         tab: u64,
         request: u64,

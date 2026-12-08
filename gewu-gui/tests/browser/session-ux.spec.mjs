@@ -13,7 +13,7 @@ function savedMessages(home) {
 test('a late title survives a newer turn without replacing the transcript or draft', async ({page}) => {
   let releaseTitle;
   const fixture = await startFixture({
-    disabled:true, titleModel:true,
+    disabled:true, titleModel:null,
     respond(turn, response) {
       if (isTitle(turn)) return new Promise(resolve => {
         releaseTitle = () => { releaseTitle = undefined; reply(response, '**Session navigation**'); resolve(); };

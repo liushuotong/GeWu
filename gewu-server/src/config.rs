@@ -141,7 +141,7 @@ pub struct Config {
     /// Optional directories to scan for skills (files named `SKILL.md`).
     #[serde(default)]
     pub skills: Option<Vec<String>>,
-    /// Titles use the default model; `off` disables them. Legacy selectors are deprecated.
+    /// Titles use the default model; `off` disables them.
     pub title_model: Option<String>,
     /// Named filesystem roots available to sessions in addition to `cwd`.
     /// Relative paths are resolved against the server's startup directory.

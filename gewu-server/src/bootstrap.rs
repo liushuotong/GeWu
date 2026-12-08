@@ -59,7 +59,7 @@ pub struct CommonArgs {
     /// Path to LLM configuration file
     #[arg(long)]
     pub llm_config: Option<String>,
-    /// Session titles use the default model; `off` disables them (legacy selectors are accepted).
+    /// Session titles use the default model; `off` disables them.
     #[arg(long)]
     pub title_model: Option<String>,
 }
@@ -143,7 +143,7 @@ pub struct Bootstrap {
     /// Server-owned directory where ask attachments are stored, one
     /// subdirectory per session, outside every workspace.
     pub attachment_store: std::path::PathBuf,
-    pub titles: Option<Arc<crate::session_title::TitleModel>>,
+    pub titles: Option<Arc<dyn LlmProvider>>,
 }
 
 /// Initialize tracing from the `--log-level` flag.
@@ -624,12 +624,11 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
             .as_deref()
             .or(file_config.title_model.as_deref()),
         provider.clone(),
-        &model_selector,
     )?;
-    if let Some(model) = &titles {
+    if titles.is_some() {
         info!(
             "Session titles use `{}` after the first successful ask",
-            model.label
+            model_selector
         );
     }
     let db_path = resolve_db_path(args.db_path.clone())?;

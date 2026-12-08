@@ -2,6 +2,7 @@ import {expect, test} from '@playwright/test';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {once} from 'node:events';
+import {mkdir} from 'node:fs/promises';
 import {startFixture, reply} from './fixtures.mjs';
 
 function saved(home) {
@@ -257,4 +258,190 @@ test('an unavailable default title provider keeps the opening prompt and is not 
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Keep the opening prompt as fallback');
     expect(fixture.requests).toHaveLength(3);
   } finally { await fixture.close(); }
+});
+
+function seed(home, id, text, time, corrupt = false) {
+  const db = new DatabaseSync(join(home, 'test.db'));
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
+    db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)')
+      .run(id, corrupt ? 'not json' : JSON.stringify({role:'user',content:[{type:'text',text}]}), time);
+  } finally { db.close(); }
+}
+
+test('large remembered view sets survive reload without putting state in the socket URL', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    const root = join(fixture.root, ...Array.from({length:5}, (_,i) => `folder-${i}-`.padEnd(90,'a')));
+    await mkdir(root, {recursive:true});
+    seed(fixture.home, 'restore-active', 'Saved current conversation', 200);
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
+    await page.addInitScript(({endpoint,root}) => {
+      if (sessionStorage.getItem('restore-regression-seeded')) return;
+      sessionStorage.setItem('restore-regression-seeded','true');
+      sessionStorage.setItem(`gewu-open-views.v1:${endpoint}`, JSON.stringify({
+        tabs:Array.from({length:131}, (_,i) => ({session_id:i ? null : 'restore-active',workspace:i ? `runtime:${root}` : 'cwd'})), active:0,
+      }));
+    }, {endpoint,root});
+    const connected = page.waitForEvent('websocket');
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('[data-session-tab]')).toHaveCount(131);
+    expect(new URL((await connected).url()).search).toBe('');
+    await page.reload();
+    await expect(page.locator('[data-session-tab]')).toHaveCount(131);
+  } finally { await fixture.close(); }
+});
+
+test('a saved session with a long valid ID survives reload', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    seed(fixture.home, 'valid-client-session-'.padEnd(257,'x'), 'Long ID conversation', 200);
+    await page.goto(fixture.url);
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Long ID conversation');
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Long ID conversation');
+  } finally { await fixture.close(); }
+});
+
+test('invalid restore data falls back to a usable view and replaces the poisoned state', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
+    await page.addInitScript(endpoint => {
+      if (sessionStorage.getItem('restore-regression-seeded')) return;
+      sessionStorage.setItem('restore-regression-seeded','true');
+      sessionStorage.setItem(`gewu-open-views.v1:${endpoint}`, JSON.stringify({
+        tabs:[{session_id:null,workspace:'x'.repeat(4 * 1024 * 1024)}], active:0,
+      }));
+    }, endpoint);
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('#alerts')).toContainText('Could not restore open views');
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('#alerts')).not.toContainText('Could not restore open views');
+  } finally { await fixture.close(); }
+});
+
+test('an unreadable newest session does not block healthy history or overwrite the bad record', async ({page}) => {
+  const fixture = await startFixture({disabled:true, respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    seed(fixture.home, 'healthy', 'Healthy conversation', 100);
+    seed(fixture.home, 'corrupt-newest', '', 200, true);
+    const before = saved(fixture.home);
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('#transcript')).toContainText('could not load session');
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await page.locator('[data-session-reopen="healthy"]').click();
+    await expect(page.locator('#transcript')).toContainText('Healthy conversation');
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await page.locator('[data-session-reopen="corrupt-newest"]').click();
+    await expect(page.locator('#transcript')).toContainText('could not load session');
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    expect(saved(fixture.home)).toEqual(before);
+    await ask(page, 'Start a safe replacement conversation');
+    const after = saved(fixture.home);
+    expect(after.filter(row => row.session_id === 'corrupt-newest')).toEqual(before.filter(row => row.session_id === 'corrupt-newest'));
+    expect(after.at(-1).session_id).not.toBe('corrupt-newest');
+  } finally { await fixture.close(); }
+});
+
+test('a restored prompt fallback changes after reverting the opening message', async ({page}) => {
+  const fixture = await startFixture({disabled:true, respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    seed(fixture.home, 'active', 'Original first prompt', 200);
+    await page.goto(fixture.url);
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Original first prompt');
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await page.locator('.block.user .message-menu-trigger').first().click();
+    await page.getByRole('menuitem', {name:'Revert chat', exact:true}).click();
+    await expect(page.locator('#transcript .block.user')).toHaveCount(0);
+    await expect(page.locator('.session-row.active .session-label')).not.toHaveText('Original first prompt');
+    await ask(page, 'Replacement first prompt');
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Replacement first prompt');
+    await page.reload();
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Replacement first prompt');
+  } finally { await fixture.close(); }
+});
+
+test('History keeps keyboard focus modal and restores its trigger on dismissal', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    seed(fixture.home, 'archive', 'Archived prompt', 100);
+    seed(fixture.home, 'active', 'Current prompt', 200);
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    const trigger = page.getByRole('button', {name:'Session history', exact:true});
+    const dialog = page.getByRole('dialog', {name:'Session history', exact:true});
+    for (const close of ['Escape','button']) {
+      await trigger.click();
+      await expect(dialog).toBeVisible();
+      await dialog.locator('[data-session-reopen]').last().focus();
+      await page.keyboard.press('Tab');
+      // Native dialogs may focus the browser chrome at the wrap, but never the background UI.
+      await page.keyboard.press('Tab');
+      expect(await page.evaluate(() => Boolean(document.activeElement.closest('#session-history')))).toBe(true);
+      if (close === 'Escape') await page.keyboard.press('Escape');
+      else await dialog.getByRole('button', {name:'Close session history', exact:true}).click();
+      await expect(dialog).toBeHidden();
+      await expect(trigger).toBeFocused();
+    }
+  } finally { await fixture.close(); }
+});
+
+test('restored media prompts keep their text label across reload and History reopening', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    seed(fixture.home, 'media-first', 'Describe this attachment', 200);
+    const message = JSON.parse(saved(fixture.home)[0].content);
+    message.content.push({type:'file',data:'aGk=',mime_type:'application/pdf'});
+    const db = new DatabaseSync(join(fixture.home,'test.db'));
+    try { db.prepare('UPDATE memory_messages SET content=? WHERE session_id=?').run(JSON.stringify(message),'media-first'); }
+    finally { db.close(); }
+    await page.goto(fixture.url);
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');
+    await page.reload();
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');
+    await page.locator('.session-row.active [data-session-close]').click();
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await page.locator('[data-session-reopen="media-first"]').click();
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');
+  } finally { await fixture.close(); }
+});
+
+test('Escape from History leaves a running turn and a narrow-screen drawer alone', async ({page}) => {
+  let release;
+  const fixture = await startFixture({disabled:true, respond(_turn,res) {
+    return new Promise(resolve => { release = () => { release=undefined; reply(res,'Normal answer'); resolve(); }; });
+  }});
+  try {
+    seed(fixture.home, 'archive', 'Archived prompt', 100);
+    seed(fixture.home, 'active', 'Current prompt', 200);
+    await page.goto(fixture.url);
+    const prompt = page.getByRole('textbox', {name:'Message', exact:true});
+    await expect(prompt).toBeEnabled();
+    await prompt.fill('Slow turn');
+    await prompt.press('Enter');
+    await expect.poll(() => Boolean(release)).toBe(true);
+    for (const width of [1440,600]) {
+      await page.setViewportSize({width,height:900});
+      if (width === 600) await page.locator('#sessions-expand').click();
+      await page.getByRole('button', {name:'Session history', exact:true}).click();
+      const dialog = page.getByRole('dialog', {name:'Session history', exact:true});
+      await expect(dialog).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+      expect(await serverBusy(page,'active')).toBe(true);
+      await expect(page.locator('#app')).not.toHaveClass(/\bsessions-collapsed\b/);
+    }
+    release();
+    await expect(page.locator('#transcript')).toContainText('Normal answer');
+  } finally { release?.(); await fixture.close(); }
 });

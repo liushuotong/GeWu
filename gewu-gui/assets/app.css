@@ -3185,6 +3185,8 @@ body {
 .workspace-browser-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .workspace-browser-list li { margin: 0; }
 .workspace-browser-list button { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 9px 12px; text-align: left; }
+#session-history { position: fixed; color: var(--text); }
+#session-history::backdrop { background: rgba(0,0,0,.68); backdrop-filter: blur(6px); }
 #session-history .workspace-browser-list button { flex-direction: column; align-items: flex-start; gap: 3px; }
 #session-history .workspace-browser-list small { color: var(--text-dim); font: 11px var(--mono); }
 .session-history-workspace { color: var(--accent); font-weight: 600; }
