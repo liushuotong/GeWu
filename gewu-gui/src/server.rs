@@ -106,8 +106,10 @@ pub fn router(state: AppState) -> Router {
     let middleware_state = state.clone();
     Router::new()
         .route("/", get(index))
-        .route("/app.js", get(app_js))
-        .route("/app.css", get(app_css))
+        .route("/app.js", get(|| js_module(APP_JS)))
+        .route("/app.css", get(|| stylesheet(APP_CSS)))
+        .route("/chat-ui/chat.js", get(|| js_module(gewu_chat_ui::JS)))
+        .route("/chat-ui/chat.css", get(|| stylesheet(gewu_chat_ui::CSS)))
         .route("/fonts/{name}", get(font))
         .route("/api/config", get(config))
         .route("/download/{ticket}", get(download).head(download_head))
@@ -175,25 +177,14 @@ async fn index(State(state): State<AppState>) -> impl IntoResponse {
         .into_response()
 }
 
-async fn app_js() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        APP_JS,
-    )
-}
-
-async fn app_css() -> impl IntoResponse {
+async fn stylesheet(source: &'static str) -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        APP_CSS,
+        source,
     )
 }
 
@@ -485,6 +476,38 @@ mod tests {
             serve_router(listener, router(state)).await.unwrap();
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn serves_shared_chat_assets() {
+        let addr = spawn_gui(test_state(None)).await;
+        let client = reqwest::Client::new();
+        for (path, mime, source) in [
+            (
+                "/chat-ui/chat.js",
+                "text/javascript; charset=utf-8",
+                gewu_chat_ui::JS,
+            ),
+            (
+                "/chat-ui/chat.css",
+                "text/css; charset=utf-8",
+                gewu_chat_ui::CSS,
+            ),
+        ] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            assert_eq!(response.text().await.unwrap(), source);
+        }
     }
 
     /// A scripted upstream server that answers the ops the GUI uses.

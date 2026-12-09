@@ -5,6 +5,7 @@
 // inserted with textContent, never innerHTML.
 
 import {panelHost} from './panels.mjs';
+import {mountChat} from '/chat-ui/chat.js';
 
 (() => {
   "use strict";
@@ -25,7 +26,6 @@ import {panelHost} from './panels.mjs';
     status: document.getElementById("status"),
     composer: document.getElementById("composer"),
     prompt: document.getElementById("prompt"),
-    send: document.getElementById("send"),
     toasts: document.getElementById("toasts"),
     alerts: document.getElementById("alerts"),
     login: document.getElementById("login"),
@@ -79,6 +79,7 @@ import {panelHost} from './panels.mjs';
     taskRequest: 0,
     parentCanvasFocus: false,
   };
+  const chat = mountChat(el.composer.closest(".gewu-chat"), {onSend: submitPrompt});
 
   function loadToken() {
     try {
@@ -1255,7 +1256,7 @@ import {panelHost} from './panels.mjs';
 
   function updateComposer() {
     const view=activeView(), child=!!view?.parent_session_id;
-    el.send.disabled = !state.connected || !state.ready || (child && (!view.child_available || state.pendingInputs.get(state.active)?.inflight));
+    chat.setEnabled(state.connected && state.ready && !(child && (!view.child_available || state.pendingInputs.get(state.active)?.inflight)));
     const stoppable=child && view.child_available && ['queued','running','waiting','cleanup_pending'].includes(view.task_status);
     el.interrupt.classList.toggle("hidden", child ? !stoppable : !state.busy);
     el.interrupt.disabled = !state.connected || state.pendingStops.has(state.active);
@@ -1269,16 +1270,15 @@ import {panelHost} from './panels.mjs';
     el.prompt.style.height = `${Math.min(el.prompt.scrollHeight, 220)}px`;
   }
 
-  function submitPrompt() {
-    const text = el.prompt.value.trim();
-    if (!text && !state.attachments.length) return;
+  function submitPrompt(text) {
+    if (!text && !state.attachments.length) return false;
     if (!state.ready) {
       showAlert("Still loading the session; try again in a moment");
-      return;
+      return false;
     }
     const view=activeView();
     if (view?.parent_session_id) {
-      if (!view.child_available || state.pendingInputs.get(state.active)?.inflight || !text) return;
+      if (!view.child_available || state.pendingInputs.get(state.active)?.inflight || !text) return false;
       const revision=state.revisions.get(state.active)||0;
       let pending=state.pendingInputs.get(state.active);
       if (!pending || pending.prompt!==text || pending.revision!==revision || pending.task!==view.session_id || pending.owner!==view.parent_session_id)
@@ -1293,7 +1293,7 @@ import {panelHost} from './panels.mjs';
         pending.inflight=false;updateComposer();
         showAlert('Admission reply not received. Retry explicitly; the same input ID will be reused.','warning');
       },10000);
-      updateComposer();return;
+      updateComposer();return false;
     }
     const message = { op: "ask", tab: state.active, prompt: text };
     if (state.attachments.length) {
@@ -1303,29 +1303,16 @@ import {panelHost} from './panels.mjs';
         ...(attachment.data !== undefined ? { data: attachment.data } : { path: attachment.path }),
       }));
     }
-    if (!send(message)) return;
-    el.prompt.value = "";
+    if (!send(message)) return false;
     clearAttachments();
-    autosize();
     el.prompt.focus();
+    return true;
   }
 
   // -- events -------------------------------------------------------------
 
-  el.composer.addEventListener("submit", (event) => {
-    event.preventDefault();
-    submitPrompt();
-  });
-
   el.prompt.addEventListener("input", () => {
     state.revisions.set(state.active,(state.revisions.get(state.active)||0)+1);autosize();
-  });
-
-  el.prompt.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      submitPrompt();
-    }
   });
 
   document.addEventListener("keydown", (event) => {

@@ -1,0 +1,41 @@
+.gewu-chat :where(.chat-header) { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; padding: 8px 0; border-top: 1px solid var(--line-strong, #35414a); }
+.gewu-chat :where(.chat-header h2) { margin: 0; color: var(--text-dim, #8b97a6); font: 500 11px/1.5 var(--mono, ui-monospace, monospace); letter-spacing: .12em; text-transform: uppercase; }
+.gewu-chat :where([data-chat-status]) { margin: 0; color: var(--text-dim, #8b97a6); font: 11px/1.5 var(--mono, ui-monospace, monospace); }
+.gewu-chat :where([data-chat-log]) { display: grid; gap: 8px; margin: 4px 0 12px; }
+.gewu-chat :where([data-chat-status]:empty, [data-chat-log]:empty) { display: none; }
+.gewu-chat :where(.chat-entry) { margin: 0; padding: 10px 12px; border: 1px solid var(--line, #27323a); border-radius: var(--radius, 4px); background: var(--bg-panel, #0c1015); white-space: pre-wrap; overflow-wrap: anywhere; }
+.gewu-chat :where(.chat-entry[data-speaker='You']) { border-color: var(--accent-glow, #4fd1c547); }
+.gewu-chat :where(.chat-entry[data-error='true']) { border-color: var(--error, #ff5d6c); }
+.gewu-chat :where(.chat-speaker) { display: block; color: var(--accent, #4fd1c5); font: 500 11px/1.5 var(--mono, ui-monospace, monospace); text-transform: uppercase; }
+.gewu-chat :where(.tool-group) { min-width: 0; padding: 6px 0 6px 12px; border-left: 1px solid var(--accent-glow, #4fd1c547); }
+.gewu-chat :where(.tool-group-title) { margin: 0 0 6px; color: var(--text-dim, #8b97a6); font: 500 10px/1.5 var(--mono, ui-monospace, monospace); letter-spacing: .12em; text-transform: uppercase; }
+.gewu-chat :where(.tool-list) { display: grid; gap: 4px; }
+.gewu-chat :where(.tool-card) { min-width: 0; border: 1px solid var(--line, #27323a); border-radius: var(--radius, 4px); background: var(--bg-panel, #0c1015); font: 11px/1.5 var(--mono, ui-monospace, monospace); }
+.gewu-chat :where(.tool-card summary) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 3px 8px; padding: 7px 10px; list-style: none; cursor: pointer; }
+.gewu-chat :where(.tool-card summary)::-webkit-details-marker { display: none; }
+.gewu-chat :where(.tool-card summary)::before { content: ''; width: 6px; height: 6px; border-right: 1px solid var(--text-dim, #8b97a6); border-bottom: 1px solid var(--text-dim, #8b97a6); transform: rotate(-45deg); }
+.gewu-chat :where(.tool-card[open] summary)::before { transform: rotate(45deg); }
+.gewu-chat :where(.tool-card summary:hover) { background: var(--bg-hover, #ffffff0b); }
+.gewu-chat :where(.tool-name, .tool-progress) { overflow-wrap: anywhere; }
+.gewu-chat :where(.tool-state) { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; color: var(--text-dim, #8b97a6); }
+.gewu-chat :where(.tool-state)::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.gewu-chat :where(.tool-card[data-state='running'] .tool-state) { color: var(--accent, #4fd1c5); }
+.gewu-chat :where(.tool-card[data-state='running'] .tool-state)::before { background: transparent; border: 1px solid currentColor; border-top-color: transparent; animation: gewu-chat-tool-spin .8s linear infinite; }
+.gewu-chat :where(.tool-card[data-state='interrupted'] .tool-state) { color: var(--warn, #f5b841); }
+.gewu-chat :where(.tool-progress) { grid-column: 2 / -1; color: var(--text-dim, #8b97a6); }
+.gewu-chat :where(.tool-progress:empty) { display: none; }
+.gewu-chat :where(.tool-output) { max-height: 16rem; overflow: auto; margin: 0; padding: 9px 10px; border-top: 1px solid var(--line, #27323a); background: var(--bg-inset, #05070a); white-space: pre-wrap; overflow-wrap: anywhere; }
+.gewu-chat :where([data-chat-form]) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 8px; padding: 8px; border: 1px solid var(--line-strong, #35414a); border-radius: 6px; background: var(--bg-inset, #05070a); }
+.gewu-chat :where([data-chat-form]):focus-within { border-color: var(--chat-focus-border, var(--accent-glow, #4fd1c547)); }
+.gewu-chat :where(.prompt-glyph) { padding: 2px 4px; color: var(--accent, #4fd1c5); font: 500 22px/1.4 var(--mono, ui-monospace, monospace); user-select: none; }
+.gewu-chat :where([data-chat-input]) { box-sizing: border-box; min-width: 0; min-height: 52px; padding: 8px 10px; border: 0; border-radius: var(--radius, 4px); background: transparent; color: var(--text, #d9e1ea); font: inherit; caret-color: var(--accent, #4fd1c5); }
+.gewu-chat :where([data-chat-input]:disabled) { opacity: .65; }
+.gewu-chat :where([data-chat-send]) { align-self: end; border: 1px solid var(--accent-glow, #4fd1c547); border-radius: var(--radius, 4px); background: var(--accent-soft, #4fd1c517); color: var(--accent, #4fd1c5); font: 500 11px/1.4 var(--mono, ui-monospace, monospace); letter-spacing: .07em; text-transform: uppercase; padding: 7px 12px; cursor: pointer; }
+.gewu-chat :where([data-chat-send]:hover:not(:disabled)) { background: var(--accent-glow, #4fd1c547); border-color: var(--accent, #4fd1c5); }
+.gewu-chat :where([data-chat-send]:disabled) { cursor: not-allowed; }
+
+@keyframes gewu-chat-tool-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .gewu-chat :where(.tool-card[data-state='running'] .tool-state)::before { animation: none; }
+}

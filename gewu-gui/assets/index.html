@@ -8,6 +8,7 @@
   <title>GeWu · 格物</title>
   <link rel="preload" href="/fonts/inter-var.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/jetbrains-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/chat-ui/chat.css">
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -36,14 +37,16 @@
 
       <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize panels" tabindex="0"></div>
 
-      <footer class="footer">
+      <footer class="footer gewu-chat">
         <div id="status" class="status" aria-live="polite"></div>
-        <form id="composer" class="composer">
+        <form id="composer" class="composer" data-chat-form data-chat-enter-sends>
           <div id="attachments" class="attachments hidden" aria-label="Attachments"></div>
           <span class="prompt-glyph" aria-hidden="true">›</span>
           <textarea
             id="prompt"
             class="prompt"
+            data-chat-input
+            data-chat-keep-draft
             rows="1"
             placeholder="Enter send · Shift+Enter newline"
             autocomplete="off"
@@ -52,7 +55,7 @@
             aria-label="Message"></textarea>
           <button id="attach" class="icon-button" type="button" title="Attach files" aria-label="Attach files">+</button>
           <button id="interrupt" class="icon-button stop hidden" type="button" title="Interrupt (Esc)" aria-label="Interrupt">■</button>
-          <button id="send" class="send" type="submit">Send <kbd>⏎</kbd></button>
+          <button id="send" class="send" data-chat-send type="submit">Send <kbd>⏎</kbd></button>
         </form>
       </footer>
 

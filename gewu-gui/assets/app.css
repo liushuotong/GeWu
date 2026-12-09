@@ -2039,14 +2039,12 @@ body {
 }
 
 .composer {
+  --chat-focus-border: var(--accent-dim);
   display: flex;
   align-items: flex-end;
   gap: 10px;
   max-width: var(--column);
   margin: 0 auto;
-  background: var(--bg-inset);
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
   padding: 6px 6px 6px 12px;
   transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
   flex-wrap: wrap;
@@ -2128,7 +2126,6 @@ body {
 }
 
 .composer:focus-within {
-  border-color: var(--accent-dim);
   box-shadow: 0 0 0 3px var(--accent-soft), 0 0 24px rgba(79, 209, 197, 0.06);
 }
 
@@ -2142,27 +2139,18 @@ body {
 .prompt-glyph {
   align-self: flex-start;
   padding: 5px 0;
-  font-family: var(--mono);
-  font-weight: 500;
   font-size: 15px;
   line-height: 1.5;
-  color: var(--accent);
-  user-select: none;
 }
 
 .prompt {
   flex: 1;
   resize: none;
-  border: 0;
   outline: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
   line-height: 1.5;
   padding: 5px 0;
   min-height: 24px;
   max-height: 220px;
-  caret-color: var(--accent);
 }
 
 .wf-target-card { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin: 8px 0; }
@@ -2176,25 +2164,14 @@ body {
   font-size: 13px;
 }
 
-.prompt.locked {
-  opacity: 0.6;
-}
-
 .send {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  border: 1px solid var(--accent-dim);
-  border-radius: var(--radius);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 500;
+  border-color: var(--accent-dim);
+  line-height: inherit;
   letter-spacing: 0.14em;
-  text-transform: uppercase;
   padding: 6px 10px 6px 12px;
-  cursor: pointer;
   transition: all 0.15s var(--ease);
 }
 
