@@ -2,7 +2,7 @@ import {expect,test} from '@playwright/test';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {startFixture} from './fixtures.mjs';
+import {confirmClose,startFixture} from './fixtures.mjs';
 
 const text=m=>typeof m.content==='string'?m.content:(m.content??[]).map(p=>p.text??'').join('');
 const call=(name,args,id)=>({tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
@@ -420,6 +420,7 @@ test('root Close deletes its open child views and drains their real processes',a
     await expect(page.locator('#status')).toContainText('running');
     await page.getByRole('button',{name:'Return to parent',exact:true}).click();
     await page.getByRole('button',{name:'Close Delete tree root',exact:true}).click();
+    await confirmClose(page);
     await expect(page.locator('[data-open-child]')).toHaveCount(0);
     await expect(page.locator('#transcript')).toContainText('connected');
     await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(e){return e.code==='ESRCH';}}).toBe(true);
@@ -467,7 +468,7 @@ test('three waiting children accept same-child follow-up and Stop leaves both si
   } finally {await fixture.close();}
 });
 
-test('the initial snapshot preserves text and selection entered before session binding',async({page})=>{
+test('the composer stays inert until the initial session snapshot arrives',async({page})=>{
   let releaseSnapshot,snapshotArrived;
   const held=new Promise(resolve=>{snapshotArrived=resolve;});
   await page.routeWebSocket('**/ws',socket=>{
@@ -484,12 +485,12 @@ test('the initial snapshot preserves text and selection entered before session b
     await page.goto(fixture.url);
     await held;
     const prompt=page.getByRole('textbox',{name:'Message',exact:true});
-    await prompt.fill('Draft typed before the initial session snapshot');
-    await prompt.evaluate(node=>node.setSelectionRange(2,8));
+    await expect(prompt).toBeDisabled();
+    expect(fixture.requests).toHaveLength(0);
     releaseSnapshot();
     await expect(page.locator('#transcript')).toContainText('connected');
-    await expect(prompt).toHaveValue('Draft typed before the initial session snapshot');
-    expect(await prompt.evaluate(node=>[node.selectionStart,node.selectionEnd])).toEqual([2,8]);
+    await expect(prompt).toBeEnabled();
+    await prompt.fill('Draft typed after the initial snapshot');
     await prompt.press('Enter');
     await expect(page.getByText('Early draft accepted',{exact:true})).toBeVisible();
     expect(fixture.requests).toHaveLength(1);

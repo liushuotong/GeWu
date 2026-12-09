@@ -535,6 +535,18 @@ impl Client {
         self.request(request).await.map(|_| ())
     }
 
+    /// Stop a session without attaching a transcript or changing this connection's view.
+    pub async fn interrupt_session(&self, session_id: &str) -> Result<()> {
+        match self
+            .request(ClientRequest::interrupt(self.next_correlation_id()).with_session(session_id))
+            .await?
+        {
+            ServerMessage::Interrupted { .. } => Ok(()),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "interrupted")),
+        }
+    }
+
     /// Inject a steering message into this connection's running ask.
     ///
     /// The message joins the conversation at the agent's next round
@@ -657,6 +669,32 @@ impl Client {
         match self.request(request).await? {
             ServerMessage::Agents { agents, .. } => Ok(agents),
             other => Err(unexpected(other, "agents")),
+        }
+    }
+
+    /// Save a display name without changing the session's history or identity.
+    pub async fn rename_session(&self, session_id: &str, name: String) -> Result<String> {
+        let mut request = ClientRequest::get_session(self.next_correlation_id(), session_id);
+        request.op = gewu_protocol::Op::RenameSession { name };
+        match self.request(request).await? {
+            ServerMessage::SessionRenamed { title, .. } => Ok(title),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "session_renamed")),
+        }
+    }
+
+    pub async fn rename_workspace(
+        &self,
+        workspace: &str,
+        name: String,
+    ) -> Result<WorkspaceSummary> {
+        let mut request = ClientRequest::list_sessions(self.next_correlation_id());
+        request.op = gewu_protocol::Op::RenameWorkspace { name };
+        request.workspace = Some(workspace.into());
+        match self.request(request).await? {
+            ServerMessage::WorkspaceRenamed { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_renamed")),
         }
     }
 

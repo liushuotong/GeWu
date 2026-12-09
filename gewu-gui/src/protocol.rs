@@ -29,12 +29,30 @@ pub struct TabInfo {
     pub child_available: bool,
     #[serde(default)]
     pub task_profile: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenViews {
+    pub tabs: Vec<OpenView>,
+    pub active: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenView {
+    pub session_id: Option<String>,
+    pub workspace: String,
 }
 
 /// Browser -> GUI commands.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// Startup frame, after authentication and before the first snapshot.
+    Initialize {
+        views: Option<OpenViews>,
+    },
     OpenChild {
         tab: u64,
         child_session_id: String,
@@ -150,9 +168,21 @@ pub enum ClientMsg {
     },
     /// Open a fresh session in a new tab.
     OpenTab,
-    /// Close a tab and delete its stored session.
+    /// Close a view, keeping its saved history.
     CloseTab {
         tab: u64,
+    },
+    OpenSessionHistory,
+    ReopenSession {
+        session_id: String,
+    },
+    RenameSession {
+        tab: u64,
+        name: String,
+    },
+    RenameWorkspace {
+        workspace: String,
+        name: String,
     },
     CloseWorkspace {
         workspace: String,
@@ -307,6 +337,10 @@ pub enum ServerMsg {
     SessionSidebar {
         html: String,
     },
+    SessionHistory {
+        html: String,
+    },
+    RenameSaved,
     /// Replace the active transcript with freshly rendered HTML.
     Transcript {
         html: String,

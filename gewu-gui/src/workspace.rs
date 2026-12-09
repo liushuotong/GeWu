@@ -16,6 +16,7 @@ use crate::workflow::WfSnapshot;
 /// to its actual width in CSS, so this only guards against pathologically
 /// large first prompts.
 const MAX_LABEL: usize = 200;
+pub const MAX_OPEN_VIEWS: usize = 256;
 
 /// Blocks rendered on first load and after eviction.
 pub const TRANSCRIPT_WINDOW_BLOCKS: usize = 100;
@@ -68,6 +69,10 @@ pub struct Tab {
     pub transcript_start: usize,
     /// Whether the browser is following output at the bottom of the transcript.
     pub follow: bool,
+    pub updated_at_ms: i64,
+    pub title: Option<String>,
+    pub pending_prompt: Option<String>,
+    pub pending_history: bool,
 }
 
 /// Storage cursors and public replay for one view, not a second conversation model.
@@ -110,6 +115,10 @@ impl Tab {
             workflows: BTreeMap::new(),
             transcript_start: 0,
             follow: true,
+            updated_at_ms: now_ms(),
+            title: None,
+            pending_prompt: None,
+            pending_history: false,
         }
     }
 
@@ -395,8 +404,16 @@ impl Tab {
                 .map(|s| s.status.clone()),
             child_available: self.child_available(),
             task_profile: self.parent_session_id.as_ref().map(|_| self.agent.clone()),
+            updated_at_ms: self.updated_at_ms,
         }
     }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Start index of a page ending before `before`, widened so a run of tool
@@ -441,19 +458,16 @@ impl Workspace {
         id
     }
 
-    /// Append a tab replaying a stored session and focus it.
-    pub fn open_session(&mut self, session_id: &str, messages: &[Message]) -> u64 {
-        let id = self.open_blank();
+    /// Restore a view without reading its transcript.
+    pub fn open_pending(&mut self, summary: &gewu_protocol::SessionSummary) -> u64 {
+        let id = self.open_blank_in_workspace(summary.workspace.as_deref().unwrap_or("cwd"));
         let tab = self.tab_mut(id).expect("just added");
-        tab.model.load_history(messages);
-        tab.model.set_session(Some(session_id.to_string()));
-        tab.model.note(format!(
-            "resumed session {} ({} stored message{})",
-            short_id(session_id),
-            messages.len(),
-            if messages.len() == 1 { "" } else { "s" }
-        ));
-        tab.reset_transcript_window();
+        tab.model.set_session(Some(summary.session_id.clone()));
+        tab.agent = summary.agent.clone();
+        tab.title = summary.title.clone();
+        tab.pending_prompt = summary.first_prompt.clone();
+        tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
+        tab.pending_history = true;
         id
     }
 
@@ -521,8 +535,7 @@ impl Workspace {
     }
 }
 
-/// The tab's title: its first user prompt, falling back to the short session
-/// id, then `new` for a tab that never sent anything.
+/// Saved title, first user prompt, short session ID, then `new` for an unused tab.
 pub fn tab_title(tab: &Tab) -> String {
     if tab.parent_session_id.is_some() {
         return format!(
@@ -531,11 +544,25 @@ pub fn tab_title(tab: &Tab) -> String {
             short_id(tab.model.session_id.as_deref().unwrap_or(""))
         );
     }
-    if let Some(Block::User(text)) = tab
+    if let Some(title) = tab
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_string();
+    }
+    if let Some(text) = tab
         .model
         .blocks
         .iter()
-        .find(|b| matches!(b, Block::User(_)))
+        .find_map(|block| match block {
+            Block::User(text) | Block::UserMedia { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .or(tab.pending_prompt.as_deref())
     {
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut label: String = flat.chars().take(MAX_LABEL).collect();
@@ -798,7 +825,7 @@ mod tests {
         assert_eq!(tab.model.blocks[tab.transcript_start].text(), "row 151");
     }
 
-    use gewu_protocol::{AgentEvent, ContentPart};
+    use gewu_protocol::{AgentEvent, ContentPart, Message, SessionSummary};
 
     fn user_message(text: &str) -> Message {
         Message::User {
@@ -828,31 +855,41 @@ mod tests {
     }
 
     #[test]
-    fn open_session_replays_history_and_notes() {
+    fn pending_view_keeps_summary_metadata_without_loading_a_transcript() {
         let mut ws = Workspace::new();
-        let id = ws.open_session("abcdef123456", &[user_message("old question")]);
+        let id = ws.open_pending(&SessionSummary {
+            session_id: "abcdef123456".into(),
+            agent: "plan".into(),
+            workspace: Some("project".into()),
+            title: None,
+            first_prompt: Some("old question".into()),
+            message_count: 1,
+            updated_at: "200".into(),
+            updated_at_ms: Some(200_000),
+        });
         let tab = ws.tab(id).unwrap();
         assert_eq!(tab.model.session_id.as_deref(), Some("abcdef123456"));
-        assert_eq!(tab.model.blocks[0], Block::User("old question".into()));
-        assert!(
-            tab.model
-                .blocks
-                .iter()
-                .any(|b| matches!(b, Block::Info(text) if text.contains("abcdef12")))
-        );
+        assert_eq!(tab.workspace, "project");
+        assert_eq!(tab.agent, "plan");
+        assert_eq!(tab.updated_at_ms, 200_000);
+        assert!(tab.title.is_none());
+        assert!(tab.pending_history);
+        assert!(tab.model.blocks.is_empty());
+        assert_eq!(tab.info().label, "old question");
     }
 
     #[test]
-    fn open_session_renders_only_the_newest_window() {
+    fn loaded_history_renders_only_the_newest_window() {
         let mut ws = Workspace::new();
         let messages: Vec<Message> = (0..250)
             .map(|n| user_message(&format!("message {n}")))
             .collect();
-        let id = ws.open_session("s1", &messages);
-        let tab = ws.tab(id).unwrap();
-        // The resumed-session note is appended after the stored messages.
-        assert_eq!(tab.model.blocks.len(), 251);
-        assert_eq!(tab.transcript_start, 251 - TRANSCRIPT_WINDOW_BLOCKS);
+        let id = ws.open_blank();
+        let tab = ws.tab_mut(id).unwrap();
+        tab.model.load_history(&messages);
+        tab.reset_transcript_window();
+        assert_eq!(tab.model.blocks.len(), 250);
+        assert_eq!(tab.transcript_start, 250 - TRANSCRIPT_WINDOW_BLOCKS);
     }
 
     #[test]
@@ -861,8 +898,10 @@ mod tests {
         let messages: Vec<Message> = (0..120)
             .map(|n| user_message(&format!("message {n}")))
             .collect();
-        let id = ws.open_session("s1", &messages);
+        let id = ws.open_blank();
         let tab = ws.tab_mut(id).unwrap();
+        tab.model.load_history(&messages);
+        tab.reset_transcript_window();
         let old_start = tab.transcript_start;
 
         assert_eq!(tab.load_earlier(), Some((0, old_start)));
@@ -972,6 +1011,27 @@ mod tests {
             .blocks
             .push(Block::User("  hello   world  ".into()));
         assert_eq!(tab_title(ws.tab(id).unwrap()), "hello world");
+    }
+
+    #[test]
+    fn title_uses_media_prompt_text_but_not_empty_media_captions() {
+        for (text, expected, after_next_prompt) in [
+            ("  describe this  ", "describe this", "describe this"),
+            ("", "one", "next prompt"),
+        ] {
+            let mut tab = Tab::new(1);
+            tab.model.set_session(Some("one".into()));
+            tab.model.blocks.push(Block::UserMedia {
+                text: text.into(),
+                media: vec![ContentPart::File {
+                    data: "aGk=".into(),
+                    mime_type: "application/pdf".into(),
+                }],
+            });
+            assert_eq!(tab.info().label, expected);
+            tab.model.blocks.push(Block::User("next prompt".into()));
+            assert_eq!(tab.info().label, after_next_prompt);
+        }
     }
 
     #[test]

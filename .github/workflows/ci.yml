@@ -52,9 +52,6 @@ jobs:
         working-directory: gewu-gui/tests/browser
         run: npx playwright install --with-deps chromium
 
-      - name: Install media test dependency
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 

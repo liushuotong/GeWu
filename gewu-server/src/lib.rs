@@ -5,6 +5,7 @@ pub mod mcp_loader;
 pub mod plugins;
 pub mod registry;
 pub mod server;
+pub mod session_title;
 pub mod tool_policy;
 pub mod workflows;
 

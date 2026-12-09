@@ -171,6 +171,12 @@ pub enum Op {
     /// Delete one persisted session's messages. The session id is carried in
     /// [`ClientRequest::session_id`].
     DeleteSession,
+    RenameSession {
+        name: String,
+    },
+    RenameWorkspace {
+        name: String,
+    },
     /// Report the model and provider the server was started with.
     Info,
     /// Report the current session's context usage (estimated tokens vs the
@@ -349,6 +355,8 @@ impl Serialize for ClientRequest {
                     | Op::SwitchWorkspace { .. }
                     | Op::BrowseWorkspace { .. }
                     | Op::AddWorkspace { .. }
+                    | Op::RenameSession { .. }
+                    | Op::RenameWorkspace { .. }
             )) as usize
             + self.agent.is_some() as usize
             + self.workspace.is_some() as usize
@@ -420,6 +428,17 @@ impl Serialize for ClientRequest {
             Op::SwitchWorkspace { workspace } => {
                 map.serialize_entry("op", "switch_workspace")?;
                 map.serialize_entry("workspace", workspace)?;
+            }
+            Op::RenameSession { name } | Op::RenameWorkspace { name } => {
+                map.serialize_entry(
+                    "op",
+                    if matches!(self.op, Op::RenameSession { .. }) {
+                        "rename_session"
+                    } else {
+                        "rename_workspace"
+                    },
+                )?;
+                map.serialize_entry("name", name)?;
             }
             Op::BrowseWorkspace { path } => {
                 map.serialize_entry("op", "browse_workspace")?;
@@ -943,6 +962,28 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             };
             Op::SwitchReasoningEffort { effort }
         }
+        "rename_session" | "rename_workspace" => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RequestError::Invalid("rename requires a name string".into()))?
+                .to_string();
+            if op_str == "rename_session" {
+                if obj.get("session_id").and_then(Value::as_str).is_none() {
+                    return Err(RequestError::Invalid(
+                        "rename_session requires session_id".into(),
+                    ));
+                }
+                Op::RenameSession { name }
+            } else {
+                if obj.get("workspace").and_then(Value::as_str).is_none() {
+                    return Err(RequestError::Invalid(
+                        "rename_workspace requires workspace".into(),
+                    ));
+                }
+                Op::RenameWorkspace { name }
+            }
+        }
         "switch_workspace" => Op::SwitchWorkspace {
             workspace: obj
                 .get("workspace")
@@ -1193,6 +1234,17 @@ pub struct SessionSummary {
     pub message_count: i64,
     /// Human-readable time of the most recent message.
     pub updated_at: String,
+    /// Numeric activity time; absent on older servers.
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+    /// Optional generated label, separate from message history.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Bounded opening-text label for clients that load transcripts lazily.
+    #[serde(default)]
+    pub first_prompt: Option<String>,
 }
 
 fn default_agent_name() -> String {
@@ -1214,6 +1266,8 @@ pub struct FileEntry {
 pub struct WorkspaceSummary {
     pub id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One direct child directory on the GeWu server host.
@@ -1301,6 +1355,24 @@ pub enum ServerMessage {
         id: Option<Value>,
         session_id: String,
         jobs: Vec<BashJobSummary>,
+    },
+    SessionRenamed {
+        id: Value,
+        session_id: String,
+        title: String,
+    },
+    WorkspaceRenamed {
+        id: Value,
+        workspace: WorkspaceSummary,
+    },
+    /// Host-owned metadata, independent of the conversation's execution events.
+    SessionTitle {
+        session_id: String,
+        title: String,
+    },
+    SessionActivity {
+        session_id: String,
+        updated_at_ms: i64,
     },
     Workflow {
         id: Value,
@@ -1630,6 +1702,10 @@ impl ServerMessage {
     pub fn kind(&self) -> &'static str {
         match self {
             ServerMessage::Task { .. } => "task",
+            ServerMessage::SessionRenamed { .. } => "session_renamed",
+            ServerMessage::WorkspaceRenamed { .. } => "workspace_renamed",
+            ServerMessage::SessionTitle { .. } => "session_title",
+            ServerMessage::SessionActivity { .. } => "session_activity",
             ServerMessage::SessionSnapshot { .. } => "session_snapshot",
             ServerMessage::TaskState { .. } => "task_state",
             ServerMessage::BashDetached { .. } => "bash_detached",
@@ -1681,6 +1757,8 @@ impl ServerMessage {
                 Some(id)
             }
             ServerMessage::BashJobs { id, .. } => id.as_ref(),
+            ServerMessage::SessionRenamed { id, .. }
+            | ServerMessage::WorkspaceRenamed { id, .. } => Some(id),
             ServerMessage::AgentSwitched { id, .. } => Some(id),
             ServerMessage::ModelSwitched { id, .. } => Some(id),
             ServerMessage::ReasoningEffortSwitched { id, .. } => Some(id),
@@ -1710,6 +1788,8 @@ impl ServerMessage {
             ServerMessage::Event { .. }
             | ServerMessage::BashCompleted { .. }
             | ServerMessage::Result { .. }
+            | ServerMessage::SessionTitle { .. }
+            | ServerMessage::SessionActivity { .. }
             | ServerMessage::SessionSnapshot { .. }
             | ServerMessage::TaskState { .. }
             | ServerMessage::WorkflowProgress { .. }
@@ -1785,6 +1865,21 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn session_metadata_frames_round_trip_without_ending_an_ask() {
+        for wire in [
+            serde_json::json!({"type":"session_title","session_id":"s","title":"Saved name"}),
+            serde_json::json!({"type":"session_activity","session_id":"s","updated_at_ms":123_000}),
+        ] {
+            let decoded = serde_json::from_value::<ServerMessage>(wire.clone());
+            assert!(decoded.is_ok(), "host metadata must decode: {decoded:?}");
+            let frame = decoded.unwrap();
+            assert_eq!(frame.correlation_id(), None);
+            assert_eq!(frame.is_ask_terminal(), None);
+            assert_eq!(serde_json::to_value(frame).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn chat_revert_requests_round_trip() {
@@ -2267,11 +2362,22 @@ mod tests {
 
     #[test]
     fn history_replies_round_trip() {
+        let legacy: SessionSummary = serde_json::from_value(serde_json::json!({
+            "session_id":"old", "message_count":1, "updated_at":"yesterday"
+        }))
+        .unwrap();
+        assert_eq!(legacy.agent, "build");
+        assert_eq!(legacy.updated_at_ms, None);
+        assert_eq!(legacy.title, None);
         let summary = SessionSummary {
             agent: "build".into(),
             session_id: "s1".into(),
             message_count: 3,
             updated_at: "now".into(),
+            updated_at_ms: Some(123_000),
+            title: Some("Saved name".into()),
+            workspace: Some("cwd".into()),
+            first_prompt: Some("Opening prompt".into()),
         };
         let sessions = ServerMessage::Sessions {
             id: Value::Number(1.into()),
@@ -2626,6 +2732,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "frontend".into(),
                 path: "/work/frontend".into(),
+                name: None,
             },
         };
         assert_eq!(switched.kind(), "workspace_switched");
@@ -2637,6 +2744,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "runtime:/work/other".into(),
                 path: "/work/other".into(),
+                name: None,
             },
         };
         assert_eq!(added.kind(), "workspace_added");

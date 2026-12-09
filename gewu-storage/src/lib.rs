@@ -688,6 +688,128 @@ async fn memory_table_exists(pool: &SqlitePool) -> Result<bool> {
     Ok(row.is_some())
 }
 
+pub async fn session_title(pool: &SqlitePool, session_id: &str) -> Result<Option<String>> {
+    SqliteSessionStateStore::new(pool.clone())
+        .load(session_id, "gewu.session.title")
+        .await
+}
+
+pub fn validate_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    anyhow::ensure!(
+        !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control),
+        "name must contain 1–80 characters without control characters"
+    );
+    Ok(name)
+}
+
+pub async fn rename_session(pool: &SqlitePool, session_id: &str, name: &str) -> Result<String> {
+    let name = validate_name(name)?;
+    anyhow::ensure!(memory_table_exists(pool).await?, "session no longer exists");
+    ensure_session_state(pool).await?;
+    ensure_agents(pool).await?;
+    let mut tx = pool.begin().await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM session_agents WHERE session_id = ?)
+        OR EXISTS(SELECT 1 FROM memory_messages WHERE session_id = ?)",
+    )
+    .bind(session_id)
+    .bind(session_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    anyhow::ensure!(exists, "session no longer exists");
+    sqlx::query(
+        "INSERT INTO session_state(session_id,key,value) VALUES (?, 'gewu.session.title', ?)
+        ON CONFLICT(session_id,key) DO UPDATE SET value=excluded.value",
+    )
+    .bind(session_id)
+    .bind(name)
+    .execute(&mut *tx)
+    .await?;
+    // Invalidate both late saves and publication by a running title request.
+    sqlx::query("DELETE FROM session_state WHERE session_id=? AND key='gewu.session.title.claim'")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT OR IGNORE INTO session_state(session_id,key,value)
+        SELECT ?, 'gewu.session.created', COALESCE(
+          (SELECT value FROM session_state WHERE session_id=? AND key='gewu.plugin.session'), CAST(unixepoch() AS TEXT))
+        WHERE NOT EXISTS(SELECT 1 FROM memory_messages WHERE session_id=?)")
+        .bind(session_id).bind(session_id).bind(session_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(name.into())
+}
+
+async fn ensure_workspace_labels(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS workspace_labels(workspace_id TEXT PRIMARY KEY, label TEXT NOT NULL)")
+        .execute(pool).await?;
+    Ok(())
+}
+
+pub async fn workspace_labels(
+    pool: &SqlitePool,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    ensure_workspace_labels(pool).await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT workspace_id,label FROM workspace_labels")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn rename_workspace(pool: &SqlitePool, workspace: &str, name: &str) -> Result<String> {
+    let name = validate_name(name)?;
+    ensure_workspace_labels(pool).await?;
+    sqlx::query(
+        "INSERT INTO workspace_labels(workspace_id,label) VALUES (?,?)
+        ON CONFLICT(workspace_id) DO UPDATE SET label=excluded.label",
+    )
+    .bind(workspace)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    Ok(name.into())
+}
+
+/// Claim once; the request ID fences a deleted and subsequently recreated session.
+pub async fn claim_session_title(
+    pool: &SqlitePool,
+    session_id: &str,
+    request_id: &str,
+) -> Result<bool> {
+    if !memory_table_exists(pool).await? {
+        return Ok(false);
+    }
+    ensure_session_state(pool).await?;
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO session_state (session_id, key, value)
+         SELECT ?, 'gewu.session.title.claim', ?
+         WHERE EXISTS (SELECT 1 FROM memory_messages WHERE session_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM session_state WHERE session_id = ? AND key = 'gewu.session.title')",
+    ).bind(session_id).bind(request_id).bind(session_id).bind(session_id).execute(pool).await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Late writes cannot resurrect metadata or overwrite a replacement session's title.
+pub async fn save_session_title(
+    pool: &SqlitePool,
+    session_id: &str,
+    request_id: &str,
+    title: &str,
+) -> Result<bool> {
+    if !memory_table_exists(pool).await? {
+        return Ok(false);
+    }
+    ensure_session_state(pool).await?;
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO session_state (session_id, key, value)
+         SELECT ?, 'gewu.session.title', ?
+         WHERE EXISTS (SELECT 1 FROM memory_messages WHERE session_id = ?)
+           AND EXISTS (SELECT 1 FROM session_state WHERE session_id = ? AND key = 'gewu.session.title.claim' AND value = ?)",
+    ).bind(session_id).bind(title).bind(session_id).bind(session_id).bind(request_id).execute(pool).await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// List persisted conversation sessions, newest first.
 ///
 /// Sessions start with a stored message or a persisted application binding.
@@ -698,6 +820,7 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
     session_agent(pool, "").await?;
     ensure_subagents(pool).await?;
     ensure_session_state(pool).await?;
+    ensure_workspaces(pool).await?;
     if !memory_table_exists(pool).await? {
         return Ok(Vec::new());
     }
@@ -707,12 +830,25 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
             SELECT session_id, COUNT(*) AS message_count, MAX(created_at) AS time
             FROM memory_messages GROUP BY session_id
             UNION ALL
-            SELECT session_id, 0, CAST(value AS INTEGER) FROM session_state WHERE key = 'gewu.plugin.session'
+            SELECT session_id, 0, CAST(value AS INTEGER) FROM session_state WHERE key IN ('gewu.plugin.session', 'gewu.session.created')
         )
         SELECT activity.session_id,
             COALESCE((SELECT agent FROM session_agents WHERE session_agents.session_id = activity.session_id), 'build') AS agent,
             SUM(activity.message_count) AS message_count,
-            datetime(MAX(activity.time), 'unixepoch', 'localtime') AS updated_at
+            datetime(MAX(activity.time), 'unixepoch', 'localtime') AS updated_at,
+            CAST(MAX(activity.time) AS INTEGER) * 1000 AS updated_at_ms,
+            (SELECT value FROM session_state
+             WHERE session_state.session_id = activity.session_id
+                AND key = 'gewu.session.title') AS title,
+            (SELECT workspace FROM session_workspaces
+             WHERE session_workspaces.session_id = activity.session_id) AS workspace,
+            (SELECT substr(json_extract(content, '$.content[0].text'), 1, 200)
+             FROM memory_messages m WHERE m.session_id = activity.session_id
+               AND CASE WHEN json_valid(content) THEN
+                 json_extract(content, '$.role') = 'user'
+                 AND json_type(content, '$.content[0].text') = 'text'
+               ELSE 0 END
+             ORDER BY id LIMIT 1) AS first_prompt
         FROM activity
         LEFT JOIN subagent_sessions ON subagent_sessions.session_id = activity.session_id
         WHERE subagent_sessions.session_id IS NULL
@@ -733,6 +869,10 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                 updated_at: row
                     .try_get::<Option<String>, _>("updated_at")?
                     .unwrap_or_else(|| "unknown".to_string()),
+                updated_at_ms: row.try_get("updated_at_ms")?,
+                title: row.try_get("title")?,
+                workspace: row.try_get("workspace")?,
+                first_prompt: row.try_get("first_prompt")?,
             })
         })
         .collect()
@@ -1169,6 +1309,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_labels_isolate_corrupt_history_and_nontext_prompts() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        SqliteMemory::new(pool.clone(), "good".into()).await?;
+        for (id, content) in [
+            (
+                "good",
+                r#"{"role":"user","content":[{"type":"text","text":"Readable prompt"}]}"#,
+            ),
+            ("broken", "not json"),
+            (
+                "nontext",
+                r#"{"role":"user","content":[{"type":"text","text":42}]}"#,
+            ),
+        ] {
+            sqlx::query("INSERT INTO memory_messages(session_id,content) VALUES (?,?)")
+                .bind(id)
+                .bind(content)
+                .execute(&pool)
+                .await?;
+        }
+        let sessions = list_sessions(&pool).await?;
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(
+            sessions
+                .iter()
+                .find(|s| s.session_id == "good")
+                .unwrap()
+                .first_prompt
+                .as_deref(),
+            Some("Readable prompt")
+        );
+        assert!(
+            sessions
+                .iter()
+                .filter(|s| s.session_id != "good")
+                .all(|s| s.first_prompt.is_none())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn deleting_a_session_clears_its_side_tables() -> Result<()> {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         let user = |text: &str| Message::User {
@@ -1441,11 +1622,22 @@ mod tests {
             .await?;
         }
 
+        let state = SqliteSessionStateStore::new(pool.clone());
+        state
+            .save("older", "gewu.session.title", "Saved name".into())
+            .await?;
+        state
+            .save("older", "gewu.plugin.session", "0".into())
+            .await?;
         let sessions = list_sessions(&pool).await?;
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].session_id, "newer");
         assert_eq!(sessions[0].message_count, 2);
+        assert_eq!(sessions[0].updated_at_ms, Some(3_000));
         assert_eq!(sessions[1].session_id, "older");
+        assert_eq!(sessions[1].message_count, 1);
+        assert_eq!(sessions[1].updated_at_ms, Some(1_000));
+        assert_eq!(sessions[1].title.as_deref(), Some("Saved name"));
 
         let stored = load_session(&pool, "newer").await?;
         assert_eq!(stored.len(), 2);

@@ -20,6 +20,7 @@
 
     <div class="workspace">
       <div id="session-sidebar" class="session-sidebar-host" aria-label="Sessions by workspace"></div>
+      <div id="sessions-resizer" class="sessions-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sessions sidebar" aria-valuemin="200" aria-valuemax="560" aria-valuenow="280" tabindex="0"></div>
 
       <button id="sessions-expand" class="floating-brand-toggle" type="button" aria-label="Open sidebar" aria-controls="session-sidebar" aria-expanded="false">
         <span class="brand-mark floating-brand-mark" aria-hidden="true">
@@ -44,6 +45,7 @@
           <span class="prompt-glyph" aria-hidden="true">›</span>
           <textarea
             id="prompt"
+            disabled
             class="prompt"
             data-chat-input
             data-chat-keep-draft
@@ -55,7 +57,7 @@
             aria-label="Message"></textarea>
           <button id="attach" class="icon-button" type="button" title="Attach files" aria-label="Attach files">+</button>
           <button id="interrupt" class="icon-button stop hidden" type="button" title="Interrupt (Esc)" aria-label="Interrupt">■</button>
-          <button id="send" class="send" data-chat-send type="submit">Send <kbd>⏎</kbd></button>
+          <button id="send" class="send" data-chat-send type="submit" disabled>Send <kbd>⏎</kbd></button>
         </form>
       </footer>
 
@@ -91,6 +93,36 @@
     <button type="button" role="menuitem" data-file-preview hidden>Preview</button>
     <button type="button" role="menuitem" data-file-download>Download…</button>
   </div>
+
+  <div id="session-menu" class="file-context-menu" role="menu" aria-label="Session actions" hidden>
+    <button type="button" role="menuitem" data-session-action="new">New session</button>
+    <button type="button" role="menuitem" data-session-action="rename">Rename</button>
+    <button type="button" role="menuitem" data-session-action="close">Close</button>
+  </div>
+
+  <dialog id="rename-dialog" class="rename-dialog" aria-labelledby="rename-title">
+    <form id="rename-form">
+      <h2 id="rename-title">Rename</h2>
+      <label for="rename-name">Name</label>
+      <input id="rename-name" name="name" autocomplete="off" required>
+      <p id="rename-error" role="alert" hidden></p>
+      <div class="rename-actions">
+        <button type="button" data-rename-cancel>Cancel</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="close-dialog" class="rename-dialog" aria-labelledby="close-title">
+    <form id="close-form">
+      <h2 id="close-title">Close session</h2>
+      <p id="close-message">Closing this session deletes the stored conversation.</p>
+      <div class="rename-actions">
+        <button type="button" data-close-cancel>Cancel</button>
+        <button type="submit" data-close-confirm>Close session</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="login" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
     <form id="login-form" class="login-card">

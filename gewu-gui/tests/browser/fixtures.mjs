@@ -14,7 +14,7 @@ export async function port() {
   const {port}=server.address(); server.close(); await once(server,'close'); return port;
 }
 
-export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false} = {}) {
+export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off'} = {}) {
   const temp=await mkdtemp(join(process.env.GEWU_TEST_TMP ?? process.env.TMPDIR ?? '/tmp','gewu-addon-'));
   const root=join(temp,'workspace');
   const other=join(temp,'other');
@@ -124,7 +124,8 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   const origin=`http://127.0.0.1:${provider.address().port}`;
   const config=join(temp,'config.json');
   await writeFile(config,JSON.stringify({
-    model:'local/fixture',endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'}}}},
+    model:'local/fixture',title_model:titleModel,
+    endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'}}}},
     workspaces:{other},plugins:marketplace ? {} : {[manifest.id]:{package:installed ? '' : pkg,enabled:!disabled,settings:useDemo && !installed ? {service:origin, ...(contextProvider ? {contextFixture:true} : {})} : settings}},
   }));
   const [socket,tcp,http,gui]=await Promise.all([port(),port(),port(),port()]);
@@ -188,10 +189,21 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   return {url,close,restart,root,other,home:temp,start,tcp,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
+export function reply(response, text) {
+  response.writeHead(200, {'content-type':'text/event-stream'});
+  response.write(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{role:'assistant',content:text},finish_reason:null}]})}\n\n`);
+  response.end(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{},finish_reason:'stop'}]})}\n\ndata: [DONE]\n\n`);
+}
+
 /// The files sidebar starts closed and remembers being opened, so a reload
 /// leaves it open. Tests only need the Preview tab visible either way.
 export async function openPreview(page) {
   const reveal = page.getByRole('button', {name: 'Show files'});
   if (await reveal.isVisible()) await reveal.click();
   await page.getByRole('tab', {name: 'PREVIEW'}).click();
+}
+
+export async function confirmClose(page) {
+  await page.locator('#close-dialog [data-close-confirm]').click();
+  await page.locator('#close-dialog').waitFor({state:'hidden'});
 }

@@ -1,7 +1,7 @@
 import {expect,test} from '@playwright/test';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {startFixture} from './fixtures.mjs';
+import {confirmClose,startFixture} from './fixtures.mjs';
 
 const text=message=>typeof message.content==='string'?message.content:(message.content??[]).map(part=>part.text??'').join('');
 const completionRequests=fixture=>fixture.requests.filter(turn=>turn.messages.some(message=>message.role==='user'&&text(message).startsWith('Background bash ')));
@@ -89,6 +89,7 @@ test('Close keeps main deletion semantics and drains the actual owned process',a
     await expect.poll(()=>readFile(join(fixture.root,'owned.pid'),'utf8').catch(()=>'' )).toMatch(/^\d+\n$/);
     const pid=Number(await readFile(join(fixture.root,'owned.pid'),'utf8'));
     await page.locator(`[data-session-close="${tab}"]`).click();
+    await confirmClose(page);
     await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}}).toBe(true);
     await writeFile(join(fixture.root,'release'),'go');
     await page.reload();

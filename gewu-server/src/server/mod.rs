@@ -32,6 +32,7 @@
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use gewu_core::ToolRegistry;
+use gewu_core::traits::SessionStateStore;
 use gewu_core::types::{AgentEvent, Message, PathEnforcement};
 pub use gewu_protocol as protocol;
 use gewu_protocol::{
@@ -146,6 +147,7 @@ struct LiveTurn {
     bytes: usize,
     seq: u64,
     busy: bool,
+    updated_at_ms: Option<i64>,
     /// The model selector the turn runs on, echoed in reconnect snapshots.
     model: String,
     /// The explicit reasoning effort the turn runs on, echoed in snapshots.
@@ -161,6 +163,16 @@ struct LiveTurn {
 }
 
 impl LiveTurn {
+    fn record_activity(&mut self, session_id: &str) {
+        let updated_at_ms =
+            (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        self.updated_at_ms = Some(updated_at_ms);
+        self.publish(ServerMessage::SessionActivity {
+            session_id: session_id.into(),
+            updated_at_ms,
+        });
+    }
+
     fn publish(&mut self, message: ServerMessage) {
         self.seq += 1;
         let line = message.to_line();
@@ -177,11 +189,21 @@ impl LiveTurn {
     }
 }
 
+fn title_message(session_id: &str, title: String) -> ServerMessage {
+    ServerMessage::SessionTitle {
+        session_id: session_id.into(),
+        title,
+    }
+}
+
 async fn attach_subscriber(
     state: &ServerState,
     session_id: &str,
     mut subscriber: Subscriber,
 ) -> Result<(), RequestError> {
+    let title = gewu_storage::session_title(&state.bootstrap.pool, session_id)
+        .await
+        .map_err(|error| RequestError::Failed(error.to_string()))?;
     let turn = state.turns.lock().await.get(session_id).cloned();
     if let Some(turn) = turn {
         let mut live = turn.lock().await;
@@ -225,6 +247,26 @@ async fn attach_subscriber(
         live.subscribers
             .retain(|s| !s.out.same_channel(&subscriber.out));
         replay_workflow_completions(state, session_id, &mut subscriber).await?;
+        if let Some(updated_at_ms) = live.updated_at_ms {
+            subscriber
+                .out
+                .send(
+                    ServerMessage::SessionActivity {
+                        session_id: session_id.into(),
+                        updated_at_ms,
+                    }
+                    .to_line(),
+                )
+                .await
+                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+        }
+        if let Some(title) = title {
+            subscriber
+                .out
+                .send(title_message(session_id, title).to_line())
+                .await
+                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+        }
         live.subscribers.push(subscriber);
         return Ok(());
     }
@@ -248,6 +290,7 @@ async fn attach_subscriber(
         bytes: 0,
         seq: 0,
         busy: false,
+        updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
         done: Arc::new(tokio::sync::Notify::new()),
@@ -297,6 +340,13 @@ async fn attach_subscriber(
             .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
     }
     replay_workflow_completions(state, session_id, &mut subscriber).await?;
+    if let Some(title) = title {
+        subscriber
+            .out
+            .send(title_message(session_id, title).to_line())
+            .await
+            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+    }
     live_guard.subscribers.push(subscriber);
     Ok(())
 }
@@ -721,6 +771,7 @@ impl ServerState {
             .map(|(id, path)| WorkspaceSummary {
                 id: id.clone(),
                 path: path.to_string_lossy().to_string(),
+                name: None,
             })
             .collect()
     }
@@ -730,6 +781,7 @@ impl ServerState {
             return Ok(WorkspaceSummary {
                 id: id.to_string(),
                 path: path.to_string_lossy().to_string(),
+                name: None,
             });
         }
         let Some(path) = id.strip_prefix("runtime:") else {
@@ -745,6 +797,7 @@ impl ServerState {
         Ok(WorkspaceSummary {
             id: id.to_string(),
             path: path.to_string_lossy().to_string(),
+            name: None,
         })
     }
 
@@ -763,6 +816,7 @@ impl ServerState {
         Ok(WorkspaceSummary {
             id: format!("runtime:{}", path.display()),
             path: path.to_string_lossy().to_string(),
+            name: None,
         })
     }
 
@@ -1422,6 +1476,46 @@ async fn handle_request(
         }
         op @ (Op::BashDetach { .. } | Op::Observe(_) | Op::ListBashJobs) => {
             bash_jobs::handle(state, session.as_ref(), request.id, request.session_id, op).await
+        }
+        Op::RenameSession { name } => {
+            let name = gewu_storage::validate_name(&name)
+                .map_err(|e| RequestError::Invalid(e.to_string()))?;
+            let session_id = request
+                .session_id
+                .ok_or_else(|| RequestError::Invalid("rename requires session_id".into()))?;
+            let title = gewu_storage::rename_session(&state.bootstrap.pool, &session_id, name)
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if let Some(turn) = state.turns.lock().await.get(&session_id).cloned() {
+                turn.lock()
+                    .await
+                    .publish(title_message(&session_id, title.clone()));
+            }
+            Ok(Handled::Reply(ServerMessage::SessionRenamed {
+                id: request.id,
+                session_id,
+                title,
+            }))
+        }
+        Op::RenameWorkspace { name } => {
+            let name = gewu_storage::validate_name(&name)
+                .map_err(|e| RequestError::Invalid(e.to_string()))?;
+            let target = request
+                .workspace
+                .as_deref()
+                .ok_or_else(|| RequestError::Invalid("rename requires workspace".into()))?;
+            let mut workspace = state
+                .workspace(target)
+                .map_err(|e| RequestError::Invalid(e.to_string()))?;
+            workspace.name = Some(
+                gewu_storage::rename_workspace(&state.bootstrap.pool, target, name)
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?,
+            );
+            Ok(Handled::Reply(ServerMessage::WorkspaceRenamed {
+                id: request.id,
+                workspace,
+            }))
         }
         Op::Workflow(action) => {
             let workspace = if session.is_some() || request.session_id.is_some() {
@@ -2094,6 +2188,21 @@ async fn handle_request(
             if !workspaces.iter().any(|workspace| workspace.id == active.id) {
                 workspaces.push(active.clone());
             }
+            let names = gewu_storage::workspace_labels(&state.bootstrap.pool)
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            for (id, name) in names {
+                if let Some(workspace) = workspaces.iter_mut().find(|workspace| workspace.id == id)
+                {
+                    workspace.name = Some(name);
+                } else if let Some(path) = id.strip_prefix("runtime:") {
+                    workspaces.push(WorkspaceSummary {
+                        path: path.into(),
+                        id,
+                        name: Some(name),
+                    });
+                }
+            }
             Ok(Handled::Reply(ServerMessage::Info {
                 id: request.id,
                 model: state.bootstrap.model.clone(),
@@ -2520,6 +2629,11 @@ async fn handle_request(
                 .steering
                 .send(text.clone())
                 .map_err(|e| RequestError::Failed(format!("steering failed: {e}")))?;
+            drop(sessions);
+            let turn = state.turns.lock().await.get(&target).cloned();
+            if let Some(turn) = turn {
+                turn.lock().await.record_activity(&target);
+            }
             Ok(Handled::Reply(ServerMessage::Steered {
                 id: request.id,
                 session_id: target,
@@ -2741,6 +2855,12 @@ async fn start_session_turn(
         };
         (agent.memory.messages().to_vec(), previous, history_upper)
     };
+    let title_prompt = (state.bootstrap.titles.is_some()
+        && !input.prompt.trim().is_empty()
+        && !messages
+            .iter()
+            .any(|message| matches!(message, Message::User { .. })))
+    .then(|| input.prompt.clone());
     let AskInput { prompt, media } = &mut input;
     if !prompt.is_empty() || !media.is_empty() {
         session.inbox.steering.unpause();
@@ -2769,6 +2889,7 @@ async fn start_session_turn(
         bytes: 0,
         seq: 0,
         busy: true,
+        updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
         done: Arc::new(tokio::sync::Notify::new()),
@@ -2792,6 +2913,7 @@ async fn start_session_turn(
         .await
         .insert(session.session_id.clone(), live.clone());
     if let Some(mut previous) = previous {
+        new_turn.updated_at_ms = previous.updated_at_ms;
         for mut observer in previous
             .subscribers
             .drain(..)
@@ -2819,9 +2941,13 @@ async fn start_session_turn(
     {
         new_turn.subscribers.push(subscriber);
     }
+    if !input.prompt.is_empty() || !input.media.is_empty() {
+        new_turn.record_activity(&session.session_id);
+    }
     drop(new_turn);
     let worker_pool = state.bootstrap.pool.clone();
     tokio::spawn(async move {
+        let title_request = request_id.clone();
         let worker_session = session.clone();
         let worker_live = live.clone();
         let worker_state = state.clone();
@@ -2867,6 +2993,7 @@ async fn start_session_turn(
             result = &mut worker => result.err().map(|e| format!("turn task failed: {e}")),
             _ = &mut cancelled => { worker.abort(); let _ = worker.await; Some("interrupted".into()) },
         };
+        let title_succeeded;
         {
             let mut agent = session.agent.lock().await;
             if let Some(tools) = original_tools {
@@ -2892,6 +3019,8 @@ async fn start_session_turn(
             state
                 .settle_task_period(&session, &live.request_id, terminal.as_ref())
                 .await;
+            title_succeeded =
+                !live.interrupted && matches!(terminal, Some(ServerMessage::Result { .. }));
             live.messages = agent.memory.messages().to_vec();
             if session.inbox.child.is_some() {
                 live.history_upper =
@@ -2909,6 +3038,7 @@ async fn start_session_turn(
             // Wake any interrupt awaiting finalization (see `cancel_turn`).
             live.done.notify_waiters();
             if let Some(terminal) = terminal {
+                live.record_activity(&session.session_id);
                 live.publish(terminal);
             }
             if let Some(child) = &session.inbox.child
@@ -2928,7 +3058,82 @@ async fn start_session_turn(
                 .retain(|s| (s.persistent || pending) && !s.out.is_closed());
             session.inbox.steering.wake();
         }
+        if title_succeeded && let Some(prompt) = title_prompt {
+            tokio::spawn(generate_session_title(
+                Arc::downgrade(&state),
+                session.session_id.clone(),
+                Arc::downgrade(&session.inbox),
+                title_request,
+                prompt,
+            ));
+        }
     });
+}
+
+async fn generate_session_title(
+    owner: Weak<ServerState>,
+    session_id: String,
+    session_owner: Weak<SessionInbox>,
+    request_id: String,
+    prompt: String,
+) {
+    let (pool, model) = {
+        let Some(state) = owner.upgrade() else { return };
+        let _lifecycle = state.lifecycle.lock().await;
+        if !state
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .is_some_and(|session| session_owner.as_ptr() == Arc::as_ptr(&session.inbox))
+        {
+            return;
+        }
+        let Some(model) = state.bootstrap.titles.clone() else {
+            return;
+        };
+        let pool = state.bootstrap.pool.clone();
+        match gewu_storage::claim_session_title(&pool, &session_id, &request_id).await {
+            Ok(true) => (pool, model),
+            Ok(false) => return,
+            Err(error) => {
+                tracing::debug!(
+                    "Session title unavailable: {}",
+                    gewu_core::redaction::redact_text(&error.to_string())
+                );
+                return;
+            }
+        }
+    };
+    let Some(title) = crate::session_title::generate_claimed(
+        &pool,
+        model.as_ref(),
+        &session_id,
+        &request_id,
+        &prompt,
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(state) = owner.upgrade() else { return };
+    let _lifecycle = state.lifecycle.lock().await;
+    let store = gewu_storage::SqliteSessionStateStore::new(pool);
+    if store
+        .load(&session_id, "gewu.session.title.claim")
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(request_id.as_str())
+    {
+        return;
+    }
+    // A later ask/auto-resume may have replaced the completed turn.
+    let turn = state.turns.lock().await.get(&session_id).cloned();
+    if let Some(turn) = turn {
+        turn.lock().await.publish(title_message(&session_id, title));
+    }
 }
 
 async fn watch_inbox(
@@ -3435,6 +3640,7 @@ async fn tcp_reader<R: AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    mod session_titles;
     use super::*;
     use base64::Engine as _;
     use gewu_core::types::{ContentPart, ToolContext, ToolResult};
@@ -3794,6 +4000,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/gewu-test".into(),
+                name: None,
             },
         }
     }
@@ -3820,6 +4027,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/gewu-test".into(),
+                name: None,
             },
         }
     }
@@ -3849,14 +4057,13 @@ mod tests {
         lines
     }
 
-    /// Read frames until the ask's terminal `result`, skipping streamed
-    /// events (the agent emits a `usage` snapshot at every turn boundary).
+    /// Read the terminal result after streamed events and host activity metadata.
     async fn recv_result(rx: &mut mpsc::Receiver<String>) -> serde_json::Value {
         loop {
             let msg = recv_json(rx).await;
             match msg["type"].as_str() {
                 Some("result") => return msg,
-                Some("event") => {}
+                Some("event" | "session_activity") => {}
                 other => panic!("unexpected frame while waiting for the result: {other:?} {msg}"),
             }
         }
@@ -4187,6 +4394,11 @@ mod tests {
             let snapshot = recv_json(&mut updates).await;
             assert_eq!(snapshot["type"], "session_snapshot");
             assert_eq!(snapshot["busy"], true);
+            let activity = recv_json(&mut updates).await;
+            assert_eq!(activity["type"], "session_activity");
+            assert_eq!(activity["session_id"], "observed");
+            assert!(activity["updated_at_ms"].as_i64().unwrap() > 0);
+            assert_eq!(recv_json(&mut replies).await, activity);
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     if recv_json(&mut updates).await["type"] == "result" {
@@ -4864,6 +5076,7 @@ mod tests {
                 model_selector: "test-model".to_string(),
                 agents: Arc::new(BTreeMap::new()),
                 attachment_store: std::env::temp_dir().join("gewu-test-attachments"),
+                titles: None,
             },
             token: token.map(str::to_string),
             busy_sessions: Mutex::new(HashSet::new()),
@@ -6399,6 +6612,7 @@ mod tests {
                 model_selector: "test-model".to_string(),
                 agents: Arc::new(BTreeMap::new()),
                 attachment_store: std::env::temp_dir().join("gewu-test-attachments"),
+                titles: None,
             },
             token: None,
             busy_sessions: Mutex::new(HashSet::new()),
@@ -6482,7 +6696,11 @@ mod tests {
         assert!(!request_id.is_empty());
         assert!(!session_id.is_empty());
 
-        // Events then result.
+        let activity = recv_json(&mut out_rx).await;
+        assert_eq!(activity["type"], "session_activity");
+        assert_eq!(activity["session_id"], session_id);
+        assert!(activity["updated_at_ms"].as_i64().unwrap() > 0);
+        // Agent events remain independent of host metadata.
         let event = recv_json(&mut out_rx).await;
         assert_eq!(event["type"], "event");
         assert_eq!(event["event"]["type"], "content_delta");
@@ -6647,6 +6865,7 @@ mod tests {
         let ready = recv_json(&mut out_rx).await;
         assert_eq!(ready["type"], "ready");
 
+        assert_eq!(recv_json(&mut out_rx).await["type"], "session_activity");
         // Wait until the first event arrives so the ask is definitely running.
         let event = recv_json(&mut out_rx).await;
         assert_eq!(event["type"], "event");
@@ -6920,7 +7139,10 @@ mod tests {
             .await
             .unwrap();
         let mut interrupted = recv_json(&mut out_rx).await;
-        if interrupted["type"] == "error" {
+        while interrupted["type"] == "session_activity" || interrupted["type"] == "error" {
+            if interrupted["type"] == "error" {
+                assert_eq!(interrupted["error"], "interrupted");
+            }
             interrupted = recv_json(&mut out_rx).await;
         }
         assert_eq!(interrupted["type"], "interrupted");
@@ -7042,6 +7264,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/gewu-test".into(),
+                name: None,
             },
         };
 
@@ -7512,7 +7735,10 @@ mod tests {
             .await
             .unwrap();
         let mut interrupted = recv_json(&mut out_rx).await;
-        if interrupted["type"] == "error" {
+        while interrupted["type"] == "session_activity" || interrupted["type"] == "error" {
+            if interrupted["type"] == "error" {
+                assert_eq!(interrupted["error"], "interrupted");
+            }
             interrupted = recv_json(&mut out_rx).await;
         }
         assert_eq!(interrupted["type"], "interrupted");
