@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One open conversation, as shown in the browser's sessions sidebar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: u64,
     pub label: String,
@@ -17,12 +17,53 @@ pub struct TabInfo {
     pub session_id: Option<String>,
     #[serde(default)]
     pub workspace: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub children: Vec<gewu_protocol::SubagentSummary>,
+    #[serde(default)]
+    pub next_child_cursor: Option<i64>,
+    #[serde(default)]
+    pub task_status: Option<String>,
+    #[serde(default)]
+    pub child_available: bool,
+    #[serde(default)]
+    pub task_profile: Option<String>,
 }
 
 /// Browser -> GUI commands.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
+    OpenChild {
+        tab: u64,
+        child_session_id: String,
+    },
+    LoadChildren {
+        tab: u64,
+        cursor: Option<i64>,
+    },
+    ReturnParent {
+        tab: u64,
+    },
+    RetryChild {
+        tab: u64,
+    },
+    Task {
+        tab: u64,
+        request: u64,
+        action: gewu_protocol::TaskAction,
+    },
+    BashDetach {
+        tab: u64,
+        invocation_id: String,
+    },
+    Observe {
+        tab: Option<u64>,
+        session_id: Option<String>,
+        request: u64,
+        query: gewu_protocol::Observation,
+    },
     Workflow {
         tab: u64,
         request: u64,
@@ -196,6 +237,33 @@ pub struct UploadedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    TaskReply {
+        tab: u64,
+        request: u64,
+        accepted: bool,
+        error: Option<String>,
+    },
+    /// A DB-page merge can change block indices; preserve stable row/tool anchors.
+    TranscriptMerge {
+        html: String,
+    },
+    BashDetached {
+        tab: u64,
+        invocation_id: String,
+    },
+    BashJobs {
+        tab: u64,
+        endpoint: String,
+        session_id: String,
+        full: bool,
+        jobs: Vec<gewu_protocol::BashJobSummary>,
+    },
+    Observation {
+        tab: u64,
+        request: u64,
+        html: String,
+        follow: bool,
+    },
     /// A durable workflow completion, independent of the current turn.
     WorkflowCompleted {
         tab: Option<u64>,
@@ -218,7 +286,9 @@ pub enum ServerMsg {
         session_id: Option<String>,
     },
     /// Replace only the tool panel; leave transcript and sidebar tabs intact.
-    Tools { html: String },
+    Tools {
+        html: String,
+    },
     /// Full initial state: tabs, active tab, transcript, status and sidebar HTML.
     Snapshot {
         tabs: Vec<TabInfo>,
@@ -229,16 +299,28 @@ pub enum ServerMsg {
         session_sidebar: String,
     },
     /// Tab bar state changed (open/close/switch/busy marker).
-    Tabs { tabs: Vec<TabInfo>, active: u64 },
+    Tabs {
+        tabs: Vec<TabInfo>,
+        active: u64,
+    },
     /// Replace the workspace-grouped session sidebar.
-    SessionSidebar { html: String },
+    SessionSidebar {
+        html: String,
+    },
     /// Replace the active transcript with freshly rendered HTML.
-    Transcript { html: String },
+    Transcript {
+        html: String,
+    },
     /// Prepend older rendered blocks to the active transcript.
-    TranscriptPrepend { html: String },
+    TranscriptPrepend {
+        html: String,
+    },
     /// Replace one tool card in the active transcript (`first` is its run's
     /// starting block index).
-    ToolCard { first: usize, html: String },
+    ToolCard {
+        first: usize,
+        html: String,
+    },
     /// Append a fresh tool card at the end of the transcript (start of a new
     /// tool run). `assistant` optionally carries the preceding assistant
     /// block's index and final Markdown body, converting it out of its
@@ -249,14 +331,25 @@ pub enum ServerMsg {
         assistant: Option<(usize, String)>,
     },
     /// Append one rendered block at the end of the transcript.
-    BlockAppend { index: usize, html: String },
+    BlockAppend {
+        index: usize,
+        html: String,
+    },
     /// Replace one rendered block in place (whole `.block` node).
-    BlockReplace { index: usize, html: String },
+    BlockReplace {
+        index: usize,
+        html: String,
+    },
     /// Replace one streaming block's rendered Markdown body in place
     /// (throttled to roughly ten updates per second).
-    StreamingBody { index: usize, html: String },
+    StreamingBody {
+        index: usize,
+        html: String,
+    },
     /// Replace the status line.
-    Status { html: String },
+    Status {
+        html: String,
+    },
     /// An error to surface in the floating alert box. `key` makes repeats
     /// of the same failure update one entry in place instead of stacking;
     /// connection-level rejections before a session exists are unkeyed.
@@ -279,25 +372,42 @@ pub enum ServerMsg {
         delay_secs: u64,
     },
     /// A non-error notification to surface as a toast.
-    Notice { message: String },
+    Notice {
+        message: String,
+    },
     /// Replace the rendered file tree.
-    FileTree { html: String },
+    FileTree {
+        html: String,
+    },
     /// Show or replace the server-side workspace browser.
-    WorkspaceBrowser { html: String },
+    WorkspaceBrowser {
+        html: String,
+    },
     /// Show the workspace picker used before creating a new session tab.
-    WorkspacePicker { html: String },
+    WorkspacePicker {
+        html: String,
+    },
     /// Close the server-side workspace browser/picker.
     CloseWorkspaceBrowser,
     /// Show the requested file preview.
-    FilePreview { html: String },
+    FilePreview {
+        html: String,
+    },
     /// A ready-to-use download URL (a short-lived same-origin ticket).
-    DownloadReady { url: String },
+    DownloadReady {
+        url: String,
+    },
     /// A ready-to-use HTML preview URL (a short-lived same-origin ticket).
-    PreviewReady { url: String },
+    PreviewReady {
+        url: String,
+    },
     /// Close the file preview overlay.
     ClosePreview,
     /// Show or refresh the workflow graph zoom panel.
-    WorkflowZoom { run_id: String, html: String },
+    WorkflowZoom {
+        run_id: String,
+        html: String,
+    },
     /// Close the workflow graph zoom panel.
     CloseWorkflowZoom,
 }
@@ -463,6 +573,7 @@ mod tests {
                 waiting: false,
                 session_id: None,
                 workspace: "cwd".into(),
+                ..Default::default()
             }],
             active: 1,
         };

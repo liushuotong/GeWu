@@ -63,13 +63,22 @@ pub use release::{
 };
 
 pub use gewu_core::question::{Question, QuestionOption};
+pub use gewu_core::types::ExecutionLink;
 pub use gewu_core::types::{
     AgentEvent, ContentPart, FunctionCall, Message, TokenUsage, ToolCall, summarize_tool_input,
 };
+pub use gewu_core::types::{BashJobStatus, BashJobSummary};
+pub use gewu_core::types::{TaskReceipt, TaskReport, TaskReportPage, TaskRequest, TaskStatus};
 
 /// Operations a client can request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
+    Task(TaskAction),
+    BashDetach {
+        invocation_id: String,
+    },
+    Observe(Observation),
+    ListBashJobs,
     Workflow(workflow::WorkflowAction),
     Plugin(plugin::HostAction),
     RevertChat {
@@ -176,6 +185,107 @@ pub enum Op {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TaskAction {
+    /// Observe an owned child without activating or interrupting it.
+    Subscribe {
+        task_id: String,
+    },
+    Submit {
+        input_id: String,
+        request: TaskRequest,
+    },
+    Status {
+        task_id: String,
+        input_id: Option<String>,
+    },
+    ReadReport {
+        task_id: String,
+        report_id: String,
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default = "task_page_size")]
+        limit: usize,
+    },
+    Wait {
+        receipt: TaskReceipt,
+        timeout_ms: u64,
+    },
+    Cancel {
+        task_id: String,
+    },
+}
+
+fn task_page_size() -> usize {
+    16384
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "result", rename_all = "snake_case")]
+pub enum TaskReply {
+    Receipt(TaskReceipt),
+    Status(TaskStatus),
+    Report(TaskReport),
+    Page(TaskReportPage),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Observation {
+    Subagents {
+        cursor: Option<i64>,
+    },
+    Subagent {
+        child_session_id: String,
+        cursor: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upper_bound: Option<i64>,
+    },
+    Bash {
+        job_id: String,
+        #[serde(default)]
+        stderr: bool,
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default)]
+        stop: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashDetachResult {
+    pub invocation_id: String,
+    pub job_id: Option<String>,
+    pub outcome: String,
+    pub status: BashJobStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub session_id: String,
+    pub profile: String,
+    pub model: Option<String>,
+    /// Short human label from the spawning request; empty for legacy rows.
+    #[serde(default)]
+    pub title: String,
+}
+
+/// Owner-scoped child view metadata; absent from ordinary session snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSnapshot {
+    pub owner_session_id: String,
+    pub profile: String,
+    pub available: bool,
+    pub status: Option<TaskStatus>,
+    pub period_id: String,
+    /// Inclusive committed row boundary, excluding the current period's frames.
+    pub history_upper: i64,
+    /// Row IDs parallel to the public `messages` array.
+    pub message_ids: Vec<i64>,
+    pub next_cursor: Option<i64>,
+}
+
 /// One file attached to an [`Op::Ask`].
 ///
 /// An attachment carries either inline base64 `data` (small screenshots and
@@ -246,6 +356,9 @@ impl Serialize for ClientRequest {
             + matches!(
                 self.op,
                 Op::Ask { .. }
+                    | Op::Task(_)
+                    | Op::BashDetach { .. }
+                    | Op::Observe(_)
                     | Op::Workflow(_)
                     | Op::Plugin(_)
                     | Op::Auth { .. }
@@ -266,6 +379,19 @@ impl Serialize for ClientRequest {
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("id", &self.id)?;
         match &self.op {
+            Op::Task(action) => {
+                map.serialize_entry("op", "task")?;
+                map.serialize_entry("task", action)?;
+            }
+            Op::BashDetach { invocation_id } => {
+                map.serialize_entry("op", "bash_detach")?;
+                map.serialize_entry("invocation_id", invocation_id)?;
+            }
+            Op::Observe(query) => {
+                map.serialize_entry("op", "observe")?;
+                map.serialize_entry("query", query)?;
+            }
+            Op::ListBashJobs => map.serialize_entry("op", "list_bash_jobs")?,
             Op::Workflow(action) => {
                 map.serialize_entry("op", "workflow")?;
                 map.serialize_entry("workflow", action)?;
@@ -380,6 +506,24 @@ impl Serialize for ClientRequest {
 }
 
 impl ClientRequest {
+    pub fn task(id: impl Into<Value>, owner: &str, action: TaskAction) -> Self {
+        Self::simple(id, Op::Task(action)).with_session(owner)
+    }
+    pub fn detach_bash(id: impl Into<Value>, owner: &str, invocation_id: &str) -> Self {
+        Self::simple(
+            id,
+            Op::BashDetach {
+                invocation_id: invocation_id.into(),
+            },
+        )
+        .with_session(owner)
+    }
+    pub fn observe(id: impl Into<Value>, owner: &str, query: Observation) -> Self {
+        Self::simple(id, Op::Observe(query)).with_session(owner)
+    }
+    pub fn list_bash_jobs(id: impl Into<Value>, owner: &str) -> Self {
+        Self::simple(id, Op::ListBashJobs).with_session(owner)
+    }
     pub fn workflow(id: impl Into<Value>, action: workflow::WorkflowAction) -> Self {
         Self::simple(id, Op::Workflow(action))
     }
@@ -873,6 +1017,25 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 })?
                 .to_string(),
         },
+        "bash_detach" => Op::BashDetach {
+            invocation_id: obj
+                .get("invocation_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    RequestError::Invalid("bash_detach requires a nonempty invocation_id".into())
+                })?
+                .into(),
+        },
+        "observe" => Op::Observe(
+            serde_json::from_value(obj.get("query").cloned().unwrap_or_default())
+                .map_err(|error| RequestError::Invalid(format!("invalid observation: {error}")))?,
+        ),
+        "list_bash_jobs" => Op::ListBashJobs,
+        "task" => Op::Task(
+            serde_json::from_value(obj.get("task").cloned().unwrap_or_default())
+                .map_err(|error| RequestError::Invalid(format!("invalid task action: {error}")))?,
+        ),
         "workflow" => Op::Workflow(
             serde_json::from_value(value.get("workflow").cloned().unwrap_or_default()).map_err(
                 |error| RequestError::Invalid(format!("invalid workflow action: {error}")),
@@ -1118,6 +1281,27 @@ pub struct WorkflowRunState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    Task {
+        id: Value,
+        result: TaskReply,
+    },
+    BashCompleted {
+        job: BashJobSummary,
+    },
+    BashDetached {
+        id: Value,
+        #[serde(flatten)]
+        result: BashDetachResult,
+    },
+    Observation {
+        id: Value,
+        result: Value,
+    },
+    BashJobs {
+        id: Option<Value>,
+        session_id: String,
+        jobs: Vec<BashJobSummary>,
+    },
     Workflow {
         id: Value,
         result: Value,
@@ -1141,6 +1325,10 @@ pub enum ServerMessage {
     /// Consistent reconnect boundary: history before the turn and every
     /// streamed frame through `seq`. Subsequent frames are newer than it.
     SessionSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child: Option<ChildSnapshot>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bash_jobs: Vec<BashJobSummary>,
         session_id: String,
         messages: Vec<Message>,
         frames: Vec<ServerMessage>,
@@ -1155,6 +1343,11 @@ pub enum ServerMessage {
         /// provider's own default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+    },
+    /// Authoritative task state, independent of provider text and terminal frames.
+    TaskState {
+        owner_session_id: String,
+        status: TaskStatus,
     },
     AgentSwitched {
         id: Value,
@@ -1436,7 +1629,13 @@ impl ServerMessage {
     /// The message's `"type"` tag, e.g. `"event"`, `"result"`, `"error"`.
     pub fn kind(&self) -> &'static str {
         match self {
+            ServerMessage::Task { .. } => "task",
             ServerMessage::SessionSnapshot { .. } => "session_snapshot",
+            ServerMessage::TaskState { .. } => "task_state",
+            ServerMessage::BashDetached { .. } => "bash_detached",
+            ServerMessage::Observation { .. } => "observation",
+            ServerMessage::BashJobs { .. } => "bash_jobs",
+            ServerMessage::BashCompleted { .. } => "bash_completed",
             ServerMessage::AgentSwitched { .. } => "agent_switched",
             ServerMessage::ModelSwitched { .. } => "model_switched",
             ServerMessage::ReasoningEffortSwitched { .. } => "reasoning_effort_switched",
@@ -1477,6 +1676,11 @@ impl ServerMessage {
     /// are emitted by the background ask task; those return `None` here.
     pub fn correlation_id(&self) -> Option<&Value> {
         match self {
+            ServerMessage::Task { id, .. } => Some(id),
+            ServerMessage::BashDetached { id, .. } | ServerMessage::Observation { id, .. } => {
+                Some(id)
+            }
+            ServerMessage::BashJobs { id, .. } => id.as_ref(),
             ServerMessage::AgentSwitched { id, .. } => Some(id),
             ServerMessage::ModelSwitched { id, .. } => Some(id),
             ServerMessage::ReasoningEffortSwitched { id, .. } => Some(id),
@@ -1504,8 +1708,10 @@ impl ServerMessage {
             ServerMessage::Steered { id, .. } => Some(id),
             ServerMessage::QuestionReplied { id, .. } => Some(id),
             ServerMessage::Event { .. }
+            | ServerMessage::BashCompleted { .. }
             | ServerMessage::Result { .. }
             | ServerMessage::SessionSnapshot { .. }
+            | ServerMessage::TaskState { .. }
             | ServerMessage::WorkflowProgress { .. }
             | ServerMessage::WorkflowCompleted { .. } => None,
         }
@@ -1529,6 +1735,55 @@ impl ServerMessage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn task_requests_and_typed_reports_round_trip_without_occupying_the_ask_contract() {
+        let receipt = TaskReceipt {
+            task_id: "child".into(),
+            input_id: "input".into(),
+            status: "queued".into(),
+        };
+        let actions = [
+            TaskAction::Submit {
+                input_id: "input".into(),
+                request: TaskRequest {
+                    description: "review".into(),
+                    prompt: "inspect".into(),
+                    subagent_type: "explore".into(),
+                    task_id: None,
+                },
+            },
+            TaskAction::Status {
+                task_id: "child".into(),
+                input_id: Some("input".into()),
+            },
+            TaskAction::ReadReport {
+                task_id: "child".into(),
+                report_id: "period".into(),
+                cursor: 0,
+                limit: 16384,
+            },
+            TaskAction::Wait {
+                receipt: receipt.clone(),
+                timeout_ms: 1000,
+            },
+            TaskAction::Cancel {
+                task_id: "child".into(),
+            },
+        ];
+        for action in actions {
+            let request = ClientRequest::task(7, "owner", action);
+            assert_eq!(parse_request(&request.to_line()).unwrap(), request);
+        }
+        let reply = ServerMessage::Task {
+            id: serde_json::json!(7),
+            result: TaskReply::Receipt(receipt),
+        };
+        assert_eq!(reply.correlation_id(), Some(&serde_json::json!(7)));
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&reply.to_line()).unwrap(),
+            reply
+        );
+    }
     use super::*;
 
     #[test]
@@ -1709,6 +1964,8 @@ mod tests {
             other => panic!("expected session_snapshot, got {}", other.kind()),
         }
         let with_model = ServerMessage::SessionSnapshot {
+            child: None,
+            bash_jobs: Vec::new(),
             session_id: "s1".into(),
             messages: vec![],
             frames: vec![],

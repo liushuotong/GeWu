@@ -54,7 +54,10 @@ use crate::bootstrap::Bootstrap;
 use crate::registry;
 pub use protocol::{ClientRequest, Op, RequestError, ServerMessage};
 
+mod bash_jobs;
 mod download;
+mod subagents;
+mod tasks;
 
 /// Default bind address for all listeners.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -72,6 +75,9 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Shared server context handed to each connection handler.
 struct ServerState {
+    task_admission: Mutex<()>,
+    task_changes: tokio::sync::watch::Sender<u64>,
+    bash_jobs: Arc<gewu_tools::bash_jobs::BashJobs>,
     workflow_service: tokio::sync::OnceCell<Arc<crate::workflows::WorkflowService>>,
     bootstrap: Bootstrap,
     /// When set, connections must authenticate with an `auth` request
@@ -103,9 +109,24 @@ struct Subscriber {
     out: mpsc::Sender<String>,
     failed: tokio::sync::watch::Sender<bool>,
     persistent: bool,
+    child: Option<subagents::ChildObserver>,
 }
 
 impl Subscriber {
+    fn send_message(&mut self, message: &ServerMessage) -> bool {
+        match &mut self.child {
+            Some(child) => child.projector.project(message).iter().all(|frame| {
+                if self.out.try_send(frame.to_line()).is_err() {
+                    self.failed.send_replace(true);
+                    false
+                } else {
+                    true
+                }
+            }),
+            None => self.send(&message.to_line()),
+        }
+    }
+
     fn send(&self, line: &str) -> bool {
         if self.out.try_send(line.to_owned()).is_err() {
             self.failed.send_replace(true);
@@ -136,6 +157,7 @@ struct LiveTurn {
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     interrupted: bool,
     terminal: Option<ServerMessage>,
+    history_upper: Option<i64>,
 }
 
 impl LiveTurn {
@@ -143,14 +165,15 @@ impl LiveTurn {
         self.seq += 1;
         let line = message.to_line();
         self.bytes += line.len();
-        self.frames.push(message);
         if self.bytes > 16 * 1024 * 1024
             && let Some(cancel) = self.cancel.take()
         {
             let _ = cancel.send(());
         }
         // Disconnect slow readers rather than silently losing updates.
-        self.subscribers.retain(|subscriber| subscriber.send(&line));
+        self.subscribers
+            .retain_mut(|subscriber| subscriber.send_message(&message));
+        self.frames.push(message);
     }
 }
 
@@ -164,20 +187,18 @@ async fn attach_subscriber(
         let mut live = turn.lock().await;
         // Hold the turn lock through snapshot send and registration; a
         // publisher cannot send an event into the snapshot/live gap.
-        let snapshot = ServerMessage::SessionSnapshot {
-            session_id: session_id.to_owned(),
-            messages: live.messages.clone(),
-            frames: live.frames.clone(),
-            busy: live.busy,
-            seq: live.seq,
-            model: Some(live.model.clone()),
-            reasoning_effort: live.reasoning_effort.clone(),
-        };
+        let snapshot = subagents::snapshot(state, session_id, &live, &mut subscriber).await?;
         subscriber
             .out
             .send(snapshot.to_line())
             .await
             .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+        if subscriber.child.is_some() {
+            live.subscribers
+                .retain(|s| !s.out.same_channel(&subscriber.out));
+            live.subscribers.push(subscriber);
+            return Ok(());
+        }
         // Replay the latest workflow state so a reconnecting UI can draw
         // live graphs again. Sent under the turn lock, so no live publish
         // can slip between the snapshot and its workflow state.
@@ -211,6 +232,15 @@ async fn attach_subscriber(
         return Err(RequestError::Failed("unknown session".into()));
     };
     let messages = session.agent.lock().await.memory.messages().to_vec();
+    let history_upper = if subscriber.child.is_some() {
+        Some(
+            gewu_storage::session_high_water(&state.bootstrap.pool, session_id)
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     let live = Arc::new(Mutex::new(LiveTurn {
         request_id: String::new(),
         messages,
@@ -225,6 +255,7 @@ async fn attach_subscriber(
         cancel: None,
         interrupted: false,
         terminal: None,
+        history_upper,
     }));
     // Hold the fresh turn's lock across the snapshot/replay/registration
     // below, so a publisher that finds the turn cannot emit a frame ahead
@@ -235,22 +266,16 @@ async fn attach_subscriber(
         .lock()
         .await
         .insert(session_id.to_owned(), live.clone());
+    let snapshot = subagents::snapshot(state, session_id, &live_guard, &mut subscriber).await?;
     subscriber
         .out
-        .send(
-            ServerMessage::SessionSnapshot {
-                session_id: session_id.to_owned(),
-                messages: live_guard.messages.clone(),
-                frames: vec![],
-                busy: false,
-                seq: 0,
-                model: Some(session.model.clone()),
-                reasoning_effort: session.reasoning_effort.clone(),
-            }
-            .to_line(),
-        )
+        .send(snapshot.to_line())
         .await
         .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+    if subscriber.child.is_some() {
+        live_guard.subscribers.push(subscriber);
+        return Ok(());
+    }
     let runs: Vec<WorkflowRunState> = state
         .workflows
         .lock()
@@ -449,10 +474,16 @@ struct ConnectionSession {
 struct SessionInbox {
     steering: gewu_core::Steering,
     watcher: OnceLock<AbortHandle>,
+    tasks: std::sync::Mutex<tasks::OwnedTasks>,
+    child: Option<Arc<tasks::ChildTask>>,
+    closing: std::sync::atomic::AtomicBool,
 }
 
 impl SessionInbox {
     fn stop(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.steering.close();
         if let Some(watcher) = self.watcher.get() {
             watcher.abort();
         }
@@ -502,6 +533,9 @@ pub async fn serve(
     let (workflow_progress, workflow_rx) = tokio::sync::broadcast::channel(256);
     let (workflow_completed, completion_rx) = tokio::sync::broadcast::channel(64);
     let state = Arc::new(ServerState {
+        task_admission: Mutex::new(()),
+        task_changes: tokio::sync::watch::channel(0).0,
+        bash_jobs: Default::default(),
         workflow_service: tokio::sync::OnceCell::new(),
         bootstrap,
         token,
@@ -530,6 +564,10 @@ pub async fn serve(
     let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
 
     let mut tasks = JoinSet::new();
+    tasks.spawn(bash_jobs::forward(
+        state.clone(),
+        state.bash_jobs.subscribe(),
+    ));
     tasks.spawn(forward_workflow_progress(state.clone(), workflow_rx));
     tasks.spawn(forward_workflow_completions(state.clone(), completion_rx));
     tasks.spawn(accept_loop(
@@ -583,10 +621,7 @@ pub async fn serve(
     while tasks.join_next().await.is_some() {}
     connections.abort_all();
     while connections.join_next().await.is_some() {}
-    state.shutdown_turns().await;
-    state.workflow_service().await?.shutdown().await;
-    state.bootstrap.plugins.close_all().await?;
-    Ok(())
+    state.shutdown().await
 }
 
 /// The transport a connection came in on.
@@ -622,6 +657,22 @@ async fn accept_loop(
 // ---------------------------------------------------------------------------
 
 impl ServerState {
+    async fn shutdown(&self) -> Result<()> {
+        let tasks = self.shutdown_tasks().await;
+        self.shutdown_turns().await;
+        let bash = self.bash_jobs.cleanup(None).await;
+        if let Some(service) = self.workflow_service.get() {
+            service.shutdown().await;
+        }
+        let plugins = self.bootstrap.plugins.close_all().await;
+        let errors: Vec<_> = [tasks, bash, plugins]
+            .into_iter()
+            .filter_map(|result| result.err().map(|error| error.to_string()))
+            .collect();
+        anyhow::ensure!(errors.is_empty(), "shutdown cleanup: {}", errors.join("; "));
+        Ok(())
+    }
+
     async fn workflow_service(&self) -> Result<Arc<crate::workflows::WorkflowService>> {
         Ok(self
             .workflow_service
@@ -815,6 +866,10 @@ impl ServerState {
         }
 
         let session_id = session_id.unwrap_or_else(crate::bootstrap::new_session_id);
+        anyhow::ensure!(
+            gewu_storage::subagent_depth(&self.bootstrap.pool, &session_id).await? == 0,
+            "subagent sessions must be inspected read-only or resumed through their owning task"
+        );
         // Serialize initialization so multiple observers share one agent.
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(&session_id) {
@@ -912,6 +967,8 @@ impl ServerState {
                 agents: self.bootstrap.agents.clone(),
                 workflow_progress: Some(self.workflow_progress.clone()),
                 question_broker: Some(self.questions.clone()),
+                bash_jobs: Some(self.bash_jobs.clone()),
+                task_host: Some(self.task_host()),
                 session_id: &session_id,
             },
             self.bootstrap.log_writer.clone(),
@@ -1046,52 +1103,7 @@ impl ServerState {
 /// Without this, the next LLM request would contain an assistant message
 /// with tool calls but no matching tool results, which providers reject.
 async fn patch_dangling_tool_calls(agent: &mut gewu_core::Agent) {
-    let messages = agent.memory.messages();
-    let Some(last_assistant_index) = messages.iter().rposition(
-        |m| matches!(m, Message::Assistant { tool_calls: Some(calls), .. } if !calls.is_empty()),
-    ) else {
-        return;
-    };
-
-    let pending_ids: Vec<(String, Option<String>)> = match &messages[last_assistant_index] {
-        Message::Assistant {
-            tool_calls: Some(calls),
-            ..
-        } => calls
-            .iter()
-            .map(|c| (c.id.clone(), Some(c.function.name.clone())))
-            .collect(),
-        _ => return,
-    };
-
-    let answered: std::collections::HashSet<String> = messages[last_assistant_index + 1..]
-        .iter()
-        .filter_map(|m| match m {
-            Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
-            _ => None,
-        })
-        .collect();
-
-    let missing: Vec<(String, Option<String>)> = pending_ids
-        .into_iter()
-        .filter(|(id, _)| !answered.contains(id))
-        .collect();
-    if missing.is_empty() {
-        return;
-    }
-
-    for (tool_call_id, tool_name) in missing {
-        agent
-            .memory
-            .add_message(Message::Tool {
-                invocation_id: None,
-                tool_call_id,
-                tool_name,
-                content: "Interrupted by user before the tool result was recorded.".to_string(),
-                media: Vec::new(),
-            })
-            .await;
-    }
+    agent.repair_interrupted_tools().await;
 }
 
 /// Drop the user prompt of an aborted ask when it produced no output.
@@ -1128,6 +1140,11 @@ enum Handled {
     Subscribe {
         id: Value,
         session: ConnectionSession,
+    },
+    TaskSubscribe {
+        id: Value,
+        owner: String,
+        task_id: String,
     },
 }
 
@@ -1339,6 +1356,16 @@ async fn handle_request(
     running: &mut Option<RunningAsk>,
     request: ClientRequest,
 ) -> Result<Handled, RequestError> {
+    if let Some(id) = &request.session_id
+        && state
+            .is_child_session(id)
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()))?
+    {
+        return Err(RequestError::Failed(
+            "task_not_found: use the owning session's task API for child access".into(),
+        ));
+    }
     if let Some(active) = running.as_ref()
         && !state
             .busy_sessions
@@ -1361,6 +1388,41 @@ async fn handle_request(
             .map_err(|e| RequestError::Failed(e.to_string()))?;
     }
     match request.op {
+        Op::Task(action) => {
+            let owner = request
+                .session_id
+                .or_else(|| session.as_ref().map(|session| session.session_id.clone()))
+                .ok_or_else(|| RequestError::Invalid("session_id is required".into()))?;
+            if session
+                .as_ref()
+                .is_some_and(|session| session.session_id != owner)
+            {
+                return Err(RequestError::Failed(
+                    "task_not_found: connection belongs to another session".into(),
+                ));
+            }
+            if let protocol::TaskAction::Subscribe { task_id } = action {
+                return Ok(Handled::TaskSubscribe {
+                    id: request.id,
+                    owner,
+                    task_id,
+                });
+            }
+            let result = state
+                .handle_task(&owner, action)
+                .await
+                .map_err(|error| RequestError::Failed(error.to_string()))?;
+            Ok(Handled::Reply(ServerMessage::Task {
+                id: request.id,
+                result,
+            }))
+        }
+        Op::Observe(query) if !matches!(query, protocol::Observation::Bash { .. }) => {
+            subagents::observe(state, request.id, request.session_id, query).await
+        }
+        op @ (Op::BashDetach { .. } | Op::Observe(_) | Op::ListBashJobs) => {
+            bash_jobs::handle(state, session.as_ref(), request.id, request.session_id, op).await
+        }
         Op::Workflow(action) => {
             let workspace = if session.is_some() || request.session_id.is_some() {
                 state
@@ -1573,6 +1635,8 @@ async fn handle_request(
                     let model = live.model.clone();
                     let reasoning_effort = live.reasoning_effort.clone();
                     live.publish(ServerMessage::SessionSnapshot {
+                        child: None,
+                        bash_jobs: state.bash_jobs.summaries(&current.session_id),
                         session_id: current.session_id.clone(),
                         messages: messages.clone(),
                         frames: vec![],
@@ -1633,6 +1697,8 @@ async fn handle_request(
                 agents: state.bootstrap.agents.clone(),
                 workflow_progress: Some(state.workflow_progress.clone()),
                 question_broker: Some(state.questions.clone()),
+                bash_jobs: Some(state.bash_jobs.clone()),
+                task_host: Some(state.task_host()),
                 session_id: &current.session_id,
             });
             let result = match replacement {
@@ -2352,9 +2418,16 @@ async fn handle_request(
             if !state.claim_session(&session_id).await {
                 return Err(RequestError::Failed("session is busy".into()));
             }
-            let deleted = gewu_storage::delete_session(&state.bootstrap.pool, &session_id)
-                .await
-                .map_err(|e| RequestError::Failed(e.to_string()));
+            let deleted = async {
+                state.close_owned_tasks(&session_id).await?;
+                let mut owners =
+                    gewu_storage::subagent_descendants(&state.bootstrap.pool, &session_id).await?;
+                owners.push(session_id.clone());
+                state.bash_jobs.cleanup(Some(&owners)).await?;
+                gewu_storage::delete_session(&state.bootstrap.pool, &session_id).await
+            }
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()));
             if deleted.is_ok() {
                 if let Some(session) = state.sessions.lock().await.remove(&session_id) {
                     session.inbox.stop();
@@ -2622,11 +2695,25 @@ async fn start_session_turn(
     subscriber: Option<Subscriber>,
     handoff_ordinary: bool,
 ) {
-    let (mut messages, original_tools) = {
+    let (mut messages, original_tools, history_upper) = {
         let mut agent = session.agent.lock().await;
+        let history_upper = if session.inbox.child.is_some() {
+            match gewu_storage::session_high_water(&state.bootstrap.pool, &session.session_id).await
+            {
+                Ok(upper) => Some(upper),
+                Err(error) => {
+                    session.inbox.steering.pause();
+                    state.fail_task_start(&session, error.to_string()).await;
+                    state.release_session(&session.session_id).await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let plugins = &state.bootstrap.plugins;
         let root = PathBuf::from(&session.workspace.path);
-        let plugin_tools = if session.agent_name == "build" {
+        let plugin_tools = if session.inbox.child.is_none() && session.agent_name == "build" {
             plugins
                 .tools(
                     &session.workspace.id,
@@ -2638,11 +2725,13 @@ async fn start_session_turn(
         } else {
             Vec::new()
         };
-        agent.set_inference_context(Some(plugins.context_source(
-            &session.workspace.id,
-            root,
-            &session.session_id,
-        )));
+        if session.inbox.child.is_none() {
+            agent.set_inference_context(Some(plugins.context_source(
+                &session.workspace.id,
+                root,
+                &session.session_id,
+            )));
+        }
         let previous = if plugin_tools.is_empty() {
             None
         } else {
@@ -2650,7 +2739,7 @@ async fn start_session_turn(
             tools.extend(plugin_tools);
             Some(agent.replace_tools(Arc::new(tools)))
         };
-        (agent.memory.messages().to_vec(), previous)
+        (agent.memory.messages().to_vec(), previous, history_upper)
     };
     let AskInput { prompt, media } = &mut input;
     if !prompt.is_empty() || !media.is_empty() {
@@ -2687,6 +2776,7 @@ async fn start_session_turn(
         cancel: Some(cancel),
         interrupted: false,
         terminal: None,
+        history_upper,
     }));
     let previous = state.turns.lock().await.get(&session.session_id).cloned();
     let previous = match previous {
@@ -2702,17 +2792,7 @@ async fn start_session_turn(
         .await
         .insert(session.session_id.clone(), live.clone());
     if let Some(mut previous) = previous {
-        let snapshot = ServerMessage::SessionSnapshot {
-            session_id: session.session_id.clone(),
-            messages: new_turn.messages.clone(),
-            frames: vec![],
-            busy: true,
-            seq: 0,
-            model: Some(session.model.clone()),
-            reasoning_effort: session.reasoning_effort.clone(),
-        }
-        .to_line();
-        for observer in previous
+        for mut observer in previous
             .subscribers
             .drain(..)
             .filter(|s| s.persistent || handoff_ordinary)
@@ -2720,9 +2800,17 @@ async fn start_session_turn(
             if subscriber
                 .as_ref()
                 .is_none_or(|s| !observer.out.same_channel(&s.out))
-                && observer.send(&snapshot)
             {
-                new_turn.subscribers.push(observer);
+                match subagents::snapshot(&state, &session.session_id, &new_turn, &mut observer)
+                    .await
+                {
+                    Ok(snapshot) if observer.send(&snapshot.to_line()) => {
+                        new_turn.subscribers.push(observer)
+                    }
+                    _ => {
+                        observer.failed.send_replace(true);
+                    }
+                }
             }
         }
     }
@@ -2736,6 +2824,7 @@ async fn start_session_turn(
     tokio::spawn(async move {
         let worker_session = session.clone();
         let worker_live = live.clone();
+        let worker_state = state.clone();
         let plugin_host = state.bootstrap.plugins.clone();
         let mut worker = tokio::spawn(async move {
             execute_ask(
@@ -2746,6 +2835,11 @@ async fn start_session_turn(
                 &worker_pool,
                 |message| {
                     let live = worker_live.clone();
+                    if let ServerMessage::Event { event, .. } = &message
+                        && event["type"] == "delivery_consumed"
+                    {
+                        worker_state.task_changed();
+                    }
                     if let ServerMessage::Event { event, .. } = &message
                         && event["type"] == "tool_finish"
                         && let Ok(event) = serde_json::from_value::<AgentEvent>(event.clone())
@@ -2795,24 +2889,43 @@ async fn start_session_turn(
             let terminal = failure
                 .map(|error| ServerMessage::Error { id: None, error })
                 .or_else(|| live.terminal.take());
+            state
+                .settle_task_period(&session, &live.request_id, terminal.as_ref())
+                .await;
             live.messages = agent.memory.messages().to_vec();
+            if session.inbox.child.is_some() {
+                live.history_upper =
+                    gewu_storage::session_high_water(&state.bootstrap.pool, &session.session_id)
+                        .await
+                        .ok();
+            }
             live.frames.clear();
             live.bytes = 0;
             let mut busy_sessions = state.busy_sessions.lock().await;
             busy_sessions.remove(&session.session_id);
             live.busy = false;
             live.cancel = None;
+            drop(busy_sessions);
             // Wake any interrupt awaiting finalization (see `cancel_turn`).
             live.done.notify_waiters();
             if let Some(terminal) = terminal {
                 live.publish(terminal);
+            }
+            if let Some(child) = &session.inbox.child
+                && let Ok(status) = state
+                    .task_status(&child.owner_id, &session.session_id, None)
+                    .await
+            {
+                live.publish(ServerMessage::TaskState {
+                    owner_session_id: child.owner_id.clone(),
+                    status,
+                });
             }
             live.frames.clear();
             live.bytes = 0;
             let pending = session.inbox.steering.should_resume();
             live.subscribers
                 .retain(|s| (s.persistent || pending) && !s.out.is_closed());
-            drop(busy_sessions);
             session.inbox.steering.wake();
         }
     });
@@ -2824,8 +2937,16 @@ async fn watch_inbox(
     owner: Weak<SessionInbox>,
     inbox: gewu_core::Steering,
 ) {
+    let Some(initial) = state.upgrade() else {
+        return;
+    };
+    let mut changes = initial.task_changes.subscribe();
+    drop(initial);
     loop {
-        inbox.notified().await;
+        tokio::select! {
+            _ = inbox.notified() => {},
+            result = changes.changed() => { if result.is_err() { return; } },
+        }
         let Some(state) = state.upgrade() else { return };
         if !inbox.should_resume() {
             continue;
@@ -2837,6 +2958,9 @@ async fn watch_inbox(
         if owner.as_ptr() != Arc::as_ptr(&session.inbox) {
             return;
         }
+        if !state.reserve_task_report(&session).await {
+            continue;
+        }
         if !state.claim_session(&session.session_id).await {
             continue;
         }
@@ -2844,11 +2968,11 @@ async fn watch_inbox(
             state.release_session(&session.session_id).await;
             continue;
         }
-        if gewu_storage::commit_chat_revert(&state.bootstrap.pool, &session_id)
-            .await
-            .is_err()
+        if let Err(error) =
+            gewu_storage::commit_chat_revert(&state.bootstrap.pool, &session_id).await
         {
             inbox.pause();
+            state.fail_task_start(&session, error.to_string()).await;
             state.release_session(&session_id).await;
             continue;
         }
@@ -2893,6 +3017,8 @@ async fn drive_connection(
     // Token-protected servers require an `auth` request first.
     let mut authenticated = state.token.is_none();
     let (failed, mut failure) = tokio::sync::watch::channel(false);
+    let mut task_waits = JoinSet::new();
+    let mut child_watch: Option<(String, String)> = None;
 
     let result = loop {
         tokio::select! {
@@ -2955,6 +3081,54 @@ async fn drive_connection(
 
                 // Installs and call waits must not hold the connection loop
                 // or the global lifecycle lock while waiting on plugin work.
+                if child_watch.is_some() && matches!(&request.op, Op::Ask { .. } | Op::SubscribeSession) {
+                    out.send(ServerMessage::Error { id:Some(request.id), error:"one child observer connection cannot watch another session".into() }.to_line()).await?;
+                    continue;
+                }
+                if let Op::Task(protocol::TaskAction::Subscribe { task_id }) = &request.op {
+                    let owner = request.session_id.clone().or_else(|| session.as_ref().map(|s| s.session_id.clone())).unwrap_or_default();
+                    let owned = state.owned_child(&owner, task_id).await.is_ok()
+                        || gewu_storage::is_subagent_of(&state.bootstrap.pool, &owner, task_id).await?;
+                    if !owned || session.as_ref().is_some_and(|s| s.session_id != owner)
+                        || child_watch.as_ref().is_some_and(|pair| pair != &(owner.clone(),task_id.clone()))
+                    {
+                        out.send(ServerMessage::Error { id:Some(request.id), error:"task_not_found: no child in this observer scope".into() }.to_line()).await?;
+                        continue;
+                    }
+                    child_watch = Some((owner, task_id.clone()));
+                }
+                if matches!(&request.op, Op::Task(protocol::TaskAction::Wait { .. } | protocol::TaskAction::Subscribe { .. } | protocol::TaskAction::Cancel { .. })) {
+                    if task_waits.len() >= 32 {
+                        out.send(ServerMessage::Error {
+                            id: Some(request.id), error: "wait_capacity: at most 32 waits per connection".into(),
+                        }.to_line()).await?;
+                        continue;
+                    }
+                    let state = state.clone();
+                    let out = out.clone();
+                    let failed = failed.clone();
+                    let mut bound = session.clone();
+                    task_waits.spawn(async move {
+                        let id = request.id.clone();
+                        let handled = handle_request(&state, &mut bound, &mut None, request).await;
+                        let message = match handled {
+                            Ok(Handled::Reply(message)) => message,
+                            Ok(Handled::TaskSubscribe { id, owner, task_id }) => {
+                                let error_id = id.clone();
+                                match subagents::subscribe(&state, id, owner, task_id, Subscriber {
+                                    out:out.clone(), failed, persistent:true, child:None,
+                                }).await {
+                                    Ok(()) => return,
+                                    Err(error) => ServerMessage::Error { id:Some(error_id),error:error.to_string() },
+                                }
+                            }
+                            Err(error) => ServerMessage::Error { id: Some(id), error: error.to_string() },
+                            _ => return,
+                        };
+                        let _ = out.send(message.to_line()).await;
+                    });
+                    continue;
+                }
                 if matches!(
                     &request.op,
                     Op::Plugin(
@@ -3006,7 +3180,7 @@ async fn drive_connection(
                                 let mut live = turn.lock().await;
                                 if !live.busy && !live.subscribers.iter().any(|s| s.out.same_channel(&out)) {
                                     live.subscribers.push(Subscriber {
-                                        out: out.clone(), failed: failed.clone(), persistent: false,
+                                        out: out.clone(), failed: failed.clone(), persistent: false, child: None,
                                     });
                                 }
                             }
@@ -3017,7 +3191,7 @@ async fn drive_connection(
                             .clone()
                             .expect("session created by handle_request");
                         start_session_turn(state.clone(), session, request_id, input, ready,
-                            Some(Subscriber { out: out.clone(), failed: failed.clone(), persistent: false }), false).await;
+                            Some(Subscriber { out: out.clone(), failed: failed.clone(), persistent: false, child: None }), false).await;
                         running = Some(RunningAsk { session_id });
                     }
                     Ok(Handled::Subscribe { id, session: current }) => {
@@ -3026,9 +3200,10 @@ async fn drive_connection(
                             agent: current.agent_name,
                         }.to_line()).await?;
                         attach_subscriber(&state, &current.session_id, Subscriber {
-                            out: out.clone(), failed: failed.clone(), persistent: true,
+                            out: out.clone(), failed: failed.clone(), persistent: true, child: None,
                         }).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     }
+                    Ok(Handled::TaskSubscribe { .. }) => unreachable!("child subscription is deferred"),
                     Err(RequestError::Invalid(msg)) | Err(RequestError::Failed(msg)) => {
                         out.send(
                             ServerMessage::Error { id: Some(request_id_value), error: msg }
@@ -3041,9 +3216,12 @@ async fn drive_connection(
             _ = failure.changed() => {
                 break Err(anyhow::anyhow!("subscriber fell behind; reconnect to restore a snapshot"));
             }
+            Some(_) = task_waits.join_next(), if !task_waits.is_empty() => {}
         }
     };
 
+    task_waits.abort_all();
+    while task_waits.join_next().await.is_some() {}
     // A socket is only an observer. Session-owned workers survive detachment.
     let turns: Vec<_> = state.turns.lock().await.values().cloned().collect();
     for turn in turns {
@@ -3265,7 +3443,13 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[cfg(unix)]
+    mod bash_completion;
+    #[cfg(unix)]
     mod plugins;
+    #[cfg(target_os = "linux")]
+    mod shutdown;
+    mod subscriptions;
+    mod tasks;
 
     // -- Test doubles -------------------------------------------------------
 
@@ -3822,6 +4006,7 @@ mod tests {
         agent
             .memory
             .add_message(Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id: "call-1".to_string(),
                 tool_name: Some("echo".to_string()),
@@ -3875,7 +4060,10 @@ mod tests {
     }
 
     async fn recv_json(out_rx: &mut mpsc::Receiver<String>) -> Value {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+        // Connection setup and turn teardown can exceed 5s on a small or
+        // contended CI runner while the logic under test finishes in ~60ms.
+        // Absence assertions wait on `recv` directly, so a genuine hang fails.
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), out_rx.recv())
             .await
             .expect("server message timed out")
             .expect("server message");
@@ -4083,6 +4271,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscribe_reconciles_retained_bash_completion_without_an_agent_turn() {
+        let state = server_state_with(TestLlm::plain());
+        let mut command = tokio::process::Command::new("bash");
+        command.args(["-c", "sleep 60"]);
+        let id = state
+            .bash_jobs
+            .start("observed", command, None, None)
+            .unwrap();
+        state.bash_jobs.kill("observed", &id).await.unwrap();
+        let (observer, mut updates, observer_task) = spawn_connection(state.clone()).await;
+        observer
+            .send(ClientRequest::subscribe_session(1, "observed").to_line())
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut updates).await["type"], "ready");
+        let snapshot = recv_json(&mut updates).await;
+        assert_eq!(snapshot["bash_jobs"][0]["job_id"], id);
+        assert_eq!(snapshot["bash_jobs"][0]["status"], "canceled");
+        drop(observer);
+        drop(updates);
+        observer_task.await.unwrap().unwrap();
+        state.bash_jobs.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_an_inspected_bash_job_preserves_stderr_and_cursor() {
+        let state = server_state_with(TestLlm::plain());
+        state
+            .sessions
+            .lock()
+            .await
+            .insert("observed".into(), plain_session());
+        let mut command = tokio::process::Command::new("bash");
+        command.args([
+            "-c",
+            "printf stdout; printf 'skip-stderr-ready' >&2; sleep 60",
+        ]);
+        let id = state
+            .bash_jobs
+            .start("observed", command, None, None)
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state
+                .bash_jobs
+                .output(
+                    "observed",
+                    &id,
+                    gewu_tools::bash_jobs::OutputStream::Stderr,
+                    0,
+                    1024,
+                )
+                .unwrap()
+                .output
+                != "skip-stderr-ready"
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let reply = bash_jobs::handle(
+            &state,
+            None,
+            serde_json::json!(1),
+            Some("observed".into()),
+            Op::Observe(gewu_protocol::Observation::Bash {
+                job_id: id,
+                stderr: true,
+                cursor: 5,
+                stop: true,
+            }),
+        )
+        .await
+        .unwrap();
+        state.bash_jobs.cleanup(None).await.unwrap();
+        let Handled::Reply(ServerMessage::Observation { result, .. }) = reply else {
+            panic!("expected an observation");
+        };
+        assert_eq!(result["output"], "stderr-ready");
+        assert_eq!(result["next_cursor"], 17);
+        assert_eq!(result["status"], "canceled");
+    }
+
+    #[tokio::test]
+    async fn bash_completion_is_owner_scoped_and_lag_reconciles_authoritative_state() {
+        let provider = TestLlm::plain();
+        let state = server_state_with(provider.clone());
+        let (observer, mut updates, observer_task) = spawn_connection(state.clone()).await;
+        observer
+            .send(ClientRequest::subscribe_session(1, "observed").to_line())
+            .await
+            .unwrap();
+        recv_json(&mut updates).await;
+        recv_json(&mut updates).await;
+        let receiver = state.bash_jobs.subscribe();
+        let forward = tokio::spawn(bash_jobs::forward(state.clone(), receiver));
+        let start = |owner: &str| {
+            let mut command = tokio::process::Command::new("bash");
+            command.args(["-c", "sleep 60"]);
+            state.bash_jobs.start(owner, command, None, None).unwrap()
+        };
+        let other = start("other");
+        state.bash_jobs.kill("other", &other).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), updates.recv())
+                .await
+                .is_err()
+        );
+        let owned = start("observed");
+        state.bash_jobs.kill("observed", &owned).await.unwrap();
+        let completion = recv_json(&mut updates).await;
+        assert_eq!(completion["type"], "bash_completed");
+        assert_eq!(completion["job"]["job_id"], owned);
+        forward.abort();
+        let _ = forward.await;
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let summary = state.bash_jobs.summaries("observed").pop().unwrap();
+        for _ in 0..3 {
+            tx.send(summary.clone()).unwrap();
+        }
+        let forward = tokio::spawn(bash_jobs::forward(state.clone(), rx));
+        let snapshot = recv_json(&mut updates).await;
+        assert_eq!(snapshot["type"], "bash_jobs");
+        assert_eq!(snapshot["jobs"][0]["job_id"], owned);
+        assert_eq!(snapshot["jobs"][0]["status"], "canceled");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        forward.abort();
+        let _ = forward.await;
+        drop(observer);
+        drop(updates);
+        observer_task.await.unwrap().unwrap();
+        state.bash_jobs.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn workflow_progress_is_forwarded_only_to_the_owning_session() {
         use gewu_tools::workflow::RunProgress;
         use gewu_tools::workflow::engine::RunStatus;
@@ -4264,6 +4587,7 @@ mod tests {
             out,
             failed,
             persistent: true,
+            child: None,
         };
         assert!(subscriber.send("first"));
         assert!(!subscriber.send("second"));
@@ -4351,6 +4675,124 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bash_controls_do_not_lock_the_agent_and_plan_can_only_read_existing_jobs() {
+        let state = server_state_with(TestLlm::plain());
+        let mut bound = None;
+        let current = state
+            .get_or_create_session(&mut bound, None, None)
+            .await
+            .unwrap();
+        let owner = current.session_id.clone();
+        let mut command = tokio::process::Command::new("bash");
+        command.args(["-c", "printf ready; sleep 60"]);
+        let id = state.bash_jobs.start(&owner, command, None, None).unwrap();
+        let agent = current.agent.lock().await;
+        let query = protocol::Observation::Bash {
+            job_id: id.clone(),
+            stderr: false,
+            cursor: 0,
+            stop: false,
+        };
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_request(
+                &state,
+                &mut None,
+                &mut None,
+                ClientRequest::observe(1, &owner, query.clone()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Handled::Reply(ServerMessage::Observation { .. })
+        ));
+        drop(agent);
+        handle_request(
+            &state,
+            &mut bound,
+            &mut None,
+            ClientRequest::switch_agent(2, "plan"),
+        )
+        .await
+        .unwrap();
+        let denied = handle_request(
+            &state,
+            &mut None,
+            &mut None,
+            ClientRequest::observe(
+                3,
+                &owner,
+                protocol::Observation::Bash {
+                    job_id: id.clone(),
+                    stderr: false,
+                    cursor: 0,
+                    stop: true,
+                },
+            ),
+        )
+        .await;
+        assert!(denied.is_err());
+        assert!(
+            handle_request(
+                &state,
+                &mut None,
+                &mut None,
+                ClientRequest::observe(4, &owner, query)
+            )
+            .await
+            .is_ok()
+        );
+        state.bash_jobs.cleanup(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_parent_cleans_its_child_owned_bash_before_deleting_history() {
+        let state = server_state_with(TestLlm::plain());
+        let current = state
+            .get_or_create_session(&mut None, None, None)
+            .await
+            .unwrap();
+        gewu_storage::record_subagent_session(
+            &state.bootstrap.pool,
+            "child",
+            &current.session_id,
+            "review",
+        )
+        .await
+        .unwrap();
+        let mut command = tokio::process::Command::new("bash");
+        command.args(["-c", "sleep 60"]);
+        state.bash_jobs.start("child", command, None, None).unwrap();
+        handle_request(
+            &state,
+            &mut None,
+            &mut None,
+            ClientRequest::delete_session(1, &current.session_id),
+        )
+        .await
+        .unwrap();
+        assert!(state.bash_jobs.summaries("child").is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_session_activation_cannot_bypass_task_ownership() {
+        let state = server_state_with(TestLlm::plain());
+        gewu_storage::record_subagent_session(&state.bootstrap.pool, "child", "parent", "explore")
+            .await
+            .unwrap();
+        assert!(
+            state
+                .get_or_create_session(&mut None, Some("child".into()), None)
+                .await
+                .is_err()
+        );
+        assert!(state.sessions.lock().await.get("child").is_none());
+    }
+
     fn server_state_with(provider: Arc<dyn gewu_core::traits::LlmProvider>) -> Arc<ServerState> {
         server_state_with_token(provider, None)
     }
@@ -4360,6 +4802,9 @@ mod tests {
         token: Option<&str>,
     ) -> Arc<ServerState> {
         Arc::new(ServerState {
+            task_admission: Mutex::new(()),
+            task_changes: tokio::sync::watch::channel(0).0,
+            bash_jobs: Default::default(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
                 workflow_max_concurrency: 4,
@@ -5916,6 +6361,9 @@ mod tests {
         .unwrap();
 
         let state = Arc::new(ServerState {
+            task_admission: Mutex::new(()),
+            task_changes: tokio::sync::watch::channel(0).0,
+            bash_jobs: Default::default(),
             workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
                 workflow_max_concurrency: 4,
