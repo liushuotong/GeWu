@@ -334,6 +334,55 @@ async fn interrupted_batch_preserves_link_before_progress_is_consumed_and_repair
 }
 
 #[tokio::test]
+async fn an_admitted_task_survives_loss_of_its_parent_tool_result_without_being_called_cancelled() {
+    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::builder()
+        .llm(Arc::new(Provider(Mutex::new(0))))
+        .with_tools(vec![
+            Arc::new(BlockedTool("managed", contexts.clone())),
+            Arc::new(BlockedTool("blocked", contexts.clone())),
+        ])
+        .build()
+        .unwrap();
+    let mut stream = Box::pin(agent.ask("delegate"));
+    let mut ready = 0;
+    while ready < 2 {
+        if matches!(stream.next().await.unwrap().unwrap(), AgentEvent::ToolProgress { message, .. } if message == "registered")
+        {
+            ready += 1;
+        }
+    }
+    let ctx = contexts.lock().unwrap()[0].clone();
+    let link = ExecutionLink::Task {
+        task_id: "admitted-child".into(),
+        input_id: ctx.message_id.clone(),
+    };
+    ctx.link_execution(link.clone());
+    drop(stream);
+    agent.repair_interrupted_tools().await;
+    let result = agent
+        .memory
+        .messages()
+        .iter()
+        .find(|message| {
+            matches!(
+                message, Message::Tool { invocation_id:Some(id), .. } if id == &ctx.message_id
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(result, Message::Tool { execution_link:Some(saved), content, .. }
+        if *saved == link && content.contains("Task input admitted") && content.contains("Check task_status"))
+    );
+    let events: Vec<_> = agent.ask("continue").collect().await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(AgentEvent::ToolStart { .. })))
+    );
+}
+
+#[tokio::test]
 async fn interrupted_doom_loop_save_repairs_without_duplicating_a_saved_result() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let pause = Arc::new(tokio::sync::Notify::new());

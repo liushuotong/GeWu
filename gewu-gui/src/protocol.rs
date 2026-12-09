@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One open conversation, as shown in the browser's sessions sidebar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: u64,
     pub label: String,
@@ -17,12 +17,43 @@ pub struct TabInfo {
     pub session_id: Option<String>,
     #[serde(default)]
     pub workspace: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub children: Vec<gewu_protocol::SubagentSummary>,
+    #[serde(default)]
+    pub next_child_cursor: Option<i64>,
+    #[serde(default)]
+    pub task_status: Option<String>,
+    #[serde(default)]
+    pub child_available: bool,
+    #[serde(default)]
+    pub task_profile: Option<String>,
 }
 
 /// Browser -> GUI commands.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
+    OpenChild {
+        tab: u64,
+        child_session_id: String,
+    },
+    LoadChildren {
+        tab: u64,
+        cursor: Option<i64>,
+    },
+    ReturnParent {
+        tab: u64,
+    },
+    RetryChild {
+        tab: u64,
+    },
+    Task {
+        tab: u64,
+        request: u64,
+        action: gewu_protocol::TaskAction,
+    },
     BashDetach {
         tab: u64,
         invocation_id: String,
@@ -119,13 +150,9 @@ pub enum ClientMsg {
     },
     /// Open a fresh session in a new tab.
     OpenTab,
-    /// Close a view, keeping its saved session.
+    /// Close a tab and delete its stored session.
     CloseTab {
         tab: u64,
-    },
-    OpenSessionHistory,
-    ReopenSession {
-        session_id: String,
     },
     CloseWorkspace {
         workspace: String,
@@ -210,6 +237,16 @@ pub struct UploadedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    TaskReply {
+        tab: u64,
+        request: u64,
+        accepted: bool,
+        error: Option<String>,
+    },
+    /// A DB-page merge can change block indices; preserve stable row/tool anchors.
+    TranscriptMerge {
+        html: String,
+    },
     BashDetached {
         tab: u64,
         invocation_id: String,
@@ -268,9 +305,6 @@ pub enum ServerMsg {
     },
     /// Replace the workspace-grouped session sidebar.
     SessionSidebar {
-        html: String,
-    },
-    SessionHistory {
         html: String,
     },
     /// Replace the active transcript with freshly rendered HTML.
@@ -539,6 +573,7 @@ mod tests {
                 waiting: false,
                 session_id: None,
                 workspace: "cwd".into(),
+                ..Default::default()
             }],
             active: 1,
         };

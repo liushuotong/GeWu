@@ -331,6 +331,10 @@ pub enum AgentEvent {
     Steered {
         text: String,
     },
+    /// A tracked inbox item is now in conversation memory.
+    DeliveryConsumed {
+        id: String,
+    },
     /// A compaction checkpoint was durably stored; recent context stays internal.
     Compacted {
         #[serde(default)]
@@ -501,6 +505,53 @@ pub enum Message {
 pub enum ExecutionLink {
     Subagent(String),
     BashJob(String),
+    Task { task_id: String, input_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRequest {
+    pub description: String,
+    pub prompt: String,
+    pub subagent_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReceipt {
+    pub task_id: String,
+    pub input_id: String,
+    pub status: String,
+}
+
+/// One settled execution period, not an assertion that the delegated goal passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReport {
+    pub owner_session_id: String,
+    pub task_id: String,
+    pub report_id: String,
+    pub input_ids: Vec<String>,
+    pub outcome: String,
+    pub output: String,
+    pub truncated: bool,
+    pub outstanding: Vec<ExecutionLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStatus {
+    pub task_id: String,
+    pub input_id: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub report: Option<TaskReport>,
+    pub outstanding: Vec<ExecutionLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReportPage {
+    pub report: TaskReport,
+    pub next_cursor: usize,
+    pub more: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

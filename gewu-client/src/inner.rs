@@ -343,13 +343,32 @@ impl Inner {
         // Read frames until `ready` (the ask's own ack) or an error frame
         // addressed to this request id.
         loop {
-            match tokio::time::timeout_at(deadline, self.conn.next_message())
-                .await
-                .map_err(|_| {
+            let frame = tokio::select! {
+                command = self.commands.recv() => {
+                    match command {
+                        Some(Command::Request {request,reply}) => self.send_request(request,reply).await?,
+                        Some(Command::GetSession {reply}) => {let _=reply.send(self.session_id.clone());}
+                        Some(Command::Ask {stream,..} | Command::Subscribe {stream,..}) => {let _=stream.send(Err(Error::Busy));}
+                        Some(Command::Close {ack}) => {
+                            self.conn.close().await;
+                            self.shutdown(Error::Connection("connection closed".into()));
+                            let _=ack.send(());
+                            return Err(Error::Connection("connection closed".into()));
+                        }
+                        None => {
+                            self.conn.close().await;
+                            return Err(Error::Connection("connection closed".into()));
+                        }
+                    }
+                    continue;
+                }
+                frame = tokio::time::timeout_at(deadline, self.conn.next_message()) => frame.map_err(|_| {
                     Error::Connection(
                         "timed out awaiting ready; reconnect to reconcile session state".into(),
                     )
-                })? {
+                })?,
+            };
+            match frame {
                 Some(Ok(frame_line)) => {
                     // Skip malformed frames (they are never the ask's reply).
                     let Ok(msg) = serde_json::from_str::<ServerMessage>(&frame_line) else {
@@ -399,6 +418,7 @@ impl Inner {
                                     | ServerMessage::WorkflowCompleted { .. }
                                     | ServerMessage::WorkflowProgress { .. }
                                     | ServerMessage::SessionSnapshot { .. }
+                                    | ServerMessage::TaskState { .. }
                             ) =>
                         {
                             early_bytes += frame_line.len();

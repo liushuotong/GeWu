@@ -108,15 +108,6 @@ is rejected while a turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 
-### Live Work
-
-Move a running Bash command to the background without restarting it, inspect an
-independent subagent, and receive an actionable completion notice while working
-in another conversation. Viewing work does not run another model turn.
-
-Try the [complete CSV repair → test → review → HTML report case](examples/live-work/README.md),
-or read [lifetimes, permissions and limits](docs/live-work.md).
-
 ### YAML workflows
 
 Write, review and share agent workflows as readable YAML—or ask the Build agent

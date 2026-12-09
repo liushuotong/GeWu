@@ -21,6 +21,7 @@ test('Live Work: repair, same-process handoff, review and automatic result verif
     const reviewer=turn.messages.some(message=>message.role==='user'&&text(message).includes('CASE_REVIEW:'));
     const marker=turn.messages.findLastIndex(message=>message.role==='user'&&text(message).startsWith('CASE:'));
     const completion=turn.messages.findLastIndex(message=>message.role==='user'&&text(message).startsWith('Background bash '));
+    const reviewReport=turn.messages.findLastIndex(message=>message.role==='user'&&text(message).startsWith('Background task '));
     const results=turn.messages.slice(marker+1).filter(message=>message.role==='tool');
     const send=(delta,reason=null)=>res.write(`data: ${JSON.stringify({id:'fixture',model:'fixture',object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason:reason}]})}\n\n`);
     res.writeHead(200,{'content-type':'text/event-stream'});
@@ -48,6 +49,10 @@ test('Live Work: repair, same-process handoff, review and automatic result verif
         const verified=['"status":"succeeded"','ACCEPTED snapshot=','"passed"','&lt;script&gt;'].every(item=>evidence.includes(item));
         send({content:verified?'Verified the frozen acceptance result and the escaped HTML report.':'Could not verify the final artifacts.'});
       }
+    } else if (reviewReport>marker) {
+      send({content:text(turn.messages[reviewReport]).includes('Reviewed actual parser')
+        ?'Review complete. Acceptance is still running; I will check it when notified.'
+        :'Review did not verify the repair.'});
     } else {
       const steps=[
         ['read_file',{file_path:'report.py'}],
@@ -57,7 +62,7 @@ test('Live Work: repair, same-process handoff, review and automatic result verif
         ['task',{description:'Independent CSV review',prompt:'CASE_REVIEW: Independently read report.py, test_report.py, baseline.log and report.acceptance.json. Check CSV parsing and HTML escaping. Do not edit. Do not claim the gated acceptance has passed.',subagent_type:'explore'}],
       ];
       if (results.length<steps.length) calls=[tool(...steps[results.length])];
-      else send({content:results.map(text).join('\n').includes('Reviewed actual parser')?'Review complete. Acceptance is still running; I will check it when notified.':'Review did not verify the repair.'});
+      else send({content:'Review admitted. Acceptance and review are still running.'});
     }
     if(calls) send({tool_calls:calls});
     send({},calls?'tool_calls':'stop');res.end('data: [DONE]\n\n');
@@ -92,9 +97,9 @@ test('Live Work: repair, same-process handoff, review and automatic result verif
     expect(()=>process.kill(pid,0)).not.toThrow();
     expect(await readFile(join(fixture.root,'acceptance.starts'),'utf8')).toBe('start\n');
     await page.getByRole('button',{name:'View subagent',exact:true}).click();
-    const review=page.getByRole('dialog',{name:'Subagents'});
-    await expect(review.getByRole('region',{name:'Live subagent output'})).toContainText('Reviewed actual parser');
-    await expect(review.getByRole('region',{name:'Live subagent output'})).toBeInViewport();
+    const review=page.locator('#transcript');
+    await expect(review).toContainText('Reviewed actual parser');
+    await expect(review).toBeInViewport();
     await page.screenshot({path:testInfo.outputPath('review.png')});
     await page.keyboard.press('Escape');releaseReview();
     await expect(page.getByText('Review complete. Acceptance is still running; I will check it when notified.',{exact:true})).toBeVisible();

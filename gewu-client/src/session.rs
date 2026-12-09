@@ -365,6 +365,7 @@ impl SessionModel {
                 self.end_thought();
                 None
             }
+            AgentEvent::DeliveryConsumed { .. } => None,
             AgentEvent::Usage { .. } => {
                 // Terminal-chunk accounting: also a reasoning boundary (a
                 // turn that ends with thinking but no visible content).

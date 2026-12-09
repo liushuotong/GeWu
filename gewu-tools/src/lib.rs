@@ -68,7 +68,6 @@ pub mod question;
 pub mod replacers;
 pub mod search;
 pub mod skill;
-pub mod subagent_trace;
 pub mod task;
 pub mod todo;
 pub mod web_fetch;

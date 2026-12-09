@@ -14,11 +14,11 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::protocol::{ClientMsg, ServerMsg};
-use crate::session::{GuiSession, OpenViews};
+use crate::session::GuiSession;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -345,28 +345,11 @@ async fn preview(State(state): State<AppState>, Path(ticket): Path<String>) -> R
         })
 }
 
-#[derive(Deserialize)]
-struct SocketQuery {
-    views: Option<String>,
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-    Query(query): Query<SocketQuery>,
-) -> Response {
-    let views = match query
-        .views
-        .map(|json| serde_json::from_str::<OpenViews>(&json))
-        .transpose()
-    {
-        Ok(views) => views,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid open views").into_response(),
-    };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, views))
-}
-
-async fn handle_socket(mut socket: WebSocket, state: AppState, views: Option<OpenViews>) {
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
     match authenticate(&mut socket, state.token.as_deref()).await {
         Ok(true) => {}
         Ok(false) => return,
@@ -383,7 +366,6 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, views: Option<Ope
         state.updates.clone(),
         state.downloads.clone(),
         state.apps.clone(),
-        views,
     )
     .await
     {
@@ -1475,89 +1457,6 @@ mod tests {
         })
         .await
         .expect("workspace close must not use the forbidden delete_session operation");
-    }
-
-    #[tokio::test]
-    async fn closing_a_session_keeps_it_reopenable() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let upstream = listener.local_addr().unwrap();
-            let (tx, mut ops) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                let history = Arc::new(std::sync::Mutex::new(None));
-                while let Ok((stream, _)) = listener.accept().await {
-                    tokio::spawn(handle_fake_connection(
-                        stream,
-                        tx.clone(),
-                        None,
-                        true,
-                        history.clone(),
-                    ));
-                }
-            });
-            let addr = spawn_gui(AppState {
-                endpoint: Endpoint::Tcp {
-                    host: "127.0.0.1".into(),
-                    port: upstream.port(),
-                },
-                ..test_state(None)
-            })
-            .await;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-                .await
-                .unwrap();
-            let initial = next_json(&mut ws).await["active"].as_u64().unwrap();
-            ws.send(WsMessage::text(
-                json!({"op":"ask","tab":initial,"prompt":"hello"}).to_string(),
-            ))
-            .await
-            .unwrap();
-            loop {
-                let value = next_json(&mut ws).await;
-                if value["type"] == "tabs"
-                    && value["tabs"][0]["session_id"] == "sess-1"
-                    && value["tabs"][0]["busy"] == false
-                {
-                    break;
-                }
-            }
-            ws.send(WsMessage::text(
-                json!({"op":"close_tab","tab":initial}).to_string(),
-            ))
-            .await
-            .unwrap();
-            loop {
-                let value = next_json(&mut ws).await;
-                if value["type"] == "tabs" {
-                    assert!(value["tabs"][0]["session_id"].is_null(), "{value}");
-                    break;
-                }
-            }
-            while let Ok(op) = ops.try_recv() {
-                assert_ne!(op, "delete_session");
-            }
-            ws.send(WsMessage::text(
-                r#"{"op":"reopen_session","session_id":"sess-1"}"#,
-            ))
-            .await
-            .unwrap();
-            loop {
-                let value = next_json(&mut ws).await;
-                assert_ne!(value["type"], "error", "{value}");
-                if value["type"] == "tabs" {
-                    assert!(
-                        value["tabs"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|tab| tab["session_id"] == "sess-1")
-                    );
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("closing a session must not delete its history");
     }
 
     #[tokio::test]

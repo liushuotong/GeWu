@@ -1,5 +1,5 @@
 import {expect,test} from '@playwright/test';
-import {writeFile} from 'node:fs/promises';
+import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {startFixture} from './fixtures.mjs';
 
@@ -81,21 +81,19 @@ test('completion while disconnected is replayed and reload does not repeat a ren
   } finally {await fixture.close();}
 });
 
-test('a closed owner reconciles on reopening and a notification can reopen it again',async({page})=>{
-  const fixture=await startFixture({respond:respond(gated)});
+test('Close keeps main deletion semantics and drains the actual owned process',async({page})=>{
+  const fixture=await startFixture({respond:respond(`echo $$ > owned.pid; ${gated}`)});
   try {
     await start(page,fixture);
     const tab=await page.locator('[data-session-tab]').first().getAttribute('data-session-tab');
+    await expect.poll(()=>readFile(join(fixture.root,'owned.pid'),'utf8').catch(()=>'' )).toMatch(/^\d+\n$/);
+    const pid=Number(await readFile(join(fixture.root,'owned.pid'),'utf8'));
     await page.locator(`[data-session-close="${tab}"]`).click();
+    await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}}).toBe(true);
     await writeFile(join(fixture.root,'release'),'go');
-    await page.getByRole('button',{name:'Session history',exact:true}).click();
-    await page.locator('[data-session-reopen]').first().click();
-    const notice=page.locator('[data-bash-completion]');
-    await expect(notice).toContainText('succeeded');
-    const reopened=await page.locator('.session-row.active [data-session-tab]').getAttribute('data-session-tab');
-    await page.locator(`[data-session-close="${reopened}"]`).click();
-    await notice.click();
-    await expect(page.getByRole('dialog',{name:'Bash job'}).locator('pre')).toHaveText('beforeafter');
+    await page.reload();
+    await expect(page.getByText('Parent is free',{exact:true})).toHaveCount(0);
+    await expect(page.locator('[data-bash-completion]')).toHaveCount(0);
     expect(fixture.requests).toHaveLength(2);
     expect(completionRequests(fixture)).toHaveLength(0);
   } finally {await fixture.close();}

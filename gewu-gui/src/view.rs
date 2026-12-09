@@ -59,9 +59,7 @@ pub fn transcript_html(tab: &Tab) -> String {
 
     let start = tab.transcript_start.min(len - 1);
     let mut out = String::new();
-    if start > 0 {
-        write_load_earlier(&mut out, tab);
-    }
+    write_load_earlier(&mut out, tab, start);
     render_transcript_range(&mut out, tab, start, len);
     out
 }
@@ -73,15 +71,22 @@ pub fn transcript_prepend_html(tab: &Tab, start: usize, end: usize) -> String {
     let start = start.min(len);
     let end = end.clamp(start, len);
     let mut out = String::new();
-    if start > 0 {
-        write_load_earlier(&mut out, tab);
-    }
+    write_load_earlier(&mut out, tab, start);
     render_transcript_range(&mut out, tab, start, end);
     out
 }
 
 /// The sentinel that also serves as the auto-load trigger in the browser.
-fn write_load_earlier(out: &mut String, tab: &Tab) {
+fn write_load_earlier(out: &mut String, tab: &Tab, start: usize) {
+    if start == 0
+        && !tab
+            .child
+            .as_ref()
+            .and_then(|h| h.snapshot.as_ref())
+            .is_some_and(|s| s.next_cursor.is_some())
+    {
+        return;
+    }
     let _ = writeln!(
         out,
         "<div class=\"load-earlier\"><button type=\"button\" class=\"load-earlier-button\" data-load-earlier=\"{}\">Load earlier messages</button></div>",
@@ -109,6 +114,30 @@ fn render_transcript_range(out: &mut String, tab: &Tab, start: usize, end: usize
 /// Render one non-tool transcript block.
 fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, streaming: bool) {
     if let Block::User(text) = block
+        && let Some(report) = task_completion(tab, index, text)
+    {
+        let tone = if report.outcome == "succeeded" {
+            "finished"
+        } else {
+            "failed"
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\"><span>Task reported · {} · {} outstanding</span>{}</div>",
+            escape(&report.outcome),
+            report.outstanding.len(),
+            crate::observation::button(
+                &gewu_protocol::Observation::Subagent {
+                    child_session_id: report.task_id,
+                    upper_bound: None,
+                    cursor: None
+                },
+                "View subagent"
+            )
+        );
+        return;
+    }
+    if let Block::User(text) = block
         && let Some((job_id, label, tone)) = bash_completion(tab, index, text)
     {
         let glyph = match tone {
@@ -120,15 +149,19 @@ fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, stream
             out,
             "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\">\
              <span class=\"activity-mark\" aria-hidden=\"true\">{glyph}</span><span>{label}</span>{}</div>",
-            crate::observation::button(
-                &gewu_protocol::Observation::Bash {
-                    job_id: job_id.into(),
-                    stderr: false,
-                    cursor: 0,
-                    stop: false,
-                },
-                "View output",
-            )
+            if tab.parent_session_id.is_none() {
+                crate::observation::button(
+                    &gewu_protocol::Observation::Bash {
+                        job_id: job_id.into(),
+                        stderr: false,
+                        cursor: 0,
+                        stop: false,
+                    },
+                    "View output",
+                )
+            } else {
+                String::new()
+            }
         );
         return;
     }
@@ -149,9 +182,24 @@ fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, stream
         Block::Compaction { .. } => unreachable!(),
         Block::Tool { .. } => return,
     };
-    let _ = writeln!(out, "<div class=\"block {class}\" data-block=\"{index}\">");
+    let _ = writeln!(
+        out,
+        "<div class=\"block {class}\" data-block=\"{index}\" data-anchor=\"{}\">",
+        escape(&tab.block_key(index))
+    );
     write_block_body(out, tab, block, index, streaming);
     out.push_str("</div>\n");
+}
+
+fn task_completion(tab: &Tab, index: usize, text: &str) -> Option<gewu_protocol::TaskReport> {
+    let (header, body) = text.split_once('\n')?;
+    let report: gewu_protocol::TaskReport = serde_json::from_str(body).ok()?;
+    if header != format!("Background task {}: {}", report.task_id, report.outcome)
+        || report.owner_session_id != tab.model.session_id.as_deref()?
+        || !tab.model.blocks[..index].iter().any(|block| matches!(
+            block, Block::Tool { execution_link: Some(gewu_protocol::ExecutionLink::Task { task_id, .. }), .. } if *task_id == report.task_id
+        )) { return None; }
+    Some(report)
 }
 
 fn bash_completion<'a>(
@@ -239,7 +287,9 @@ fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, st
                 out,
                 "<div class=\"body plain\">{}{}</div>",
                 escape(prompt),
-                if queued {
+                if tab.parent_session_id.is_some() {
+                    String::new()
+                } else if queued {
                     format!(
                         "<span class=\"queue-status\">queued</span>{}",
                         message_menu_html(index)
@@ -679,12 +729,13 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         && output.is_none_or(|text| !text.starts_with("Error:"));
     let _ = writeln!(
         out,
-        "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
+        "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-anchor=\"{}\" data-tab=\"{}\" data-block=\"{index}\">\
          <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-execution-id=\"{}\" data-block=\"{index}\" aria-expanded=\"{expanded}\">\
          {}\
          <span class=\"tool-name\">{}</span>{} <span class=\"tool-title\">{}</span>{}\
          {}</button>",
         if running { " running" } else { "" },
+        escape(&tab.block_key(index)),
         tab.id,
         tab.id,
         escape(invocation_id.unwrap_or("")),
@@ -717,6 +768,7 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     );
 
     if running
+        && tab.parent_session_id.is_none()
         && let Some(id) = invocation_id
         && tab.model.foreground_bash.contains(*id)
         && execution_link.is_none()
@@ -728,7 +780,9 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             tab.id
         );
     }
-    if let Some(gewu_protocol::ExecutionLink::BashJob(id)) = execution_link {
+    if tab.parent_session_id.is_none()
+        && let Some(gewu_protocol::ExecutionLink::BashJob(id)) = execution_link
+    {
         out.push_str(&crate::observation::button(
             &gewu_protocol::Observation::Bash {
                 job_id: id.clone(),
@@ -745,10 +799,13 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             escape(tab.model.session_id.as_deref().unwrap_or(""))
         );
     }
-    if let Some(child) = child_session_id(tool, output, *execution_link) {
+    if tab.parent_session_id.is_none()
+        && let Some(child) = child_session_id(tool, output, *execution_link)
+    {
         out.push_str(&crate::observation::button(
             &gewu_protocol::Observation::Subagent {
                 child_session_id: child.into(),
+                upper_bound: None,
                 cursor: None,
             },
             "View subagent",
@@ -874,6 +931,7 @@ fn child_session_id<'a>(
 ) -> Option<&'a str> {
     match link {
         Some(gewu_protocol::ExecutionLink::Subagent(id)) => Some(id),
+        Some(gewu_protocol::ExecutionLink::Task { task_id, .. }) => Some(task_id),
         None if tool == "task" => output
             .and_then(|text| text.lines().next())
             .and_then(|line| line.strip_prefix("task_id: ")),
@@ -1347,19 +1405,49 @@ fn selectable_effort(model: &ModelSummary, effort: &str) -> bool {
 /// and context usage on the right. With more than one switchable model,
 /// the model entry becomes a picker.
 pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
+    if tab.parent_session_id.is_some() {
+        let snapshot = tab.child.as_ref().and_then(|h| h.snapshot.as_ref());
+        let status = snapshot.and_then(|s| s.status.as_ref());
+        let history = tab.child.as_ref();
+        let state = if history.is_some_and(|h| h.connecting) {
+            "connecting"
+        } else if history.is_some_and(|h| h.error.is_some()) {
+            "unavailable"
+        } else if snapshot.is_none() {
+            "connecting"
+        } else if !tab.child_available() && status.is_none() {
+            "saved-only"
+        } else {
+            status.map(|s| s.status.as_str()).unwrap_or("unavailable")
+        };
+        let error = history
+            .and_then(|h| h.error.as_deref())
+            .or_else(|| status.and_then(|s| s.error.as_deref()))
+            .or_else(|| {
+                status
+                    .and_then(|s| s.report.as_ref())
+                    .filter(|r| r.outcome == "failed")
+                    .map(|r| r.output.as_str())
+            });
+        return format!(
+            "<div class=\"status-inner child-status\"><button type=\"button\" data-return-parent=\"{}\" aria-label=\"Return to parent\">← Parent</button><span>{} · {}</span><span class=\"model\">{}</span><span role=\"status\">{}</span><button type=\"button\" data-retry-child=\"{}\">Refresh child</button><button type=\"button\" data-session-close=\"{}\" aria-label=\"Close child view\">×</button>{}</div>",
+            tab.id,
+            escape(&tab.agent),
+            escape(tab.model.session_id.as_deref().unwrap_or("")),
+            escape(tab.model_label.as_deref().unwrap_or("Unknown model")),
+            escape(state),
+            tab.id,
+            tab.id,
+            error
+                .map(|e| format!(
+                    "<span class=\"child-error\" role=\"status\">{}</span>",
+                    escape(e)
+                ))
+                .unwrap_or_default(),
+        );
+    }
     // Mode controls are rendered with status updates, including busy changes.
     let mut out = String::from("<div class=\"status-inner\">");
-    if tab.model.session_id.is_some()
-        && tab.model.blocks.iter().any(|block| {
-            matches!(block, Block::Tool { tool, output, execution_link, .. }
-                if child_session_id(tool, output.as_deref(), execution_link.as_ref()).is_some())
-        })
-    {
-        out.push_str(&crate::observation::button(
-            &gewu_protocol::Observation::Subagents { cursor: None },
-            "Subagents",
-        ));
-    }
     for mode in ["build", "plan"] {
         let _ = write!(
             out,
@@ -1566,33 +1654,6 @@ pub fn sidebar_tabs_with_workspaces_html(
     )
 }
 
-pub fn session_history_html(sessions: &[gewu_protocol::SessionSummary], open: &[String]) -> String {
-    let mut out = String::from(
-        "<section id=\"session-history\" class=\"workspace-browser\" role=\"dialog\" aria-label=\"Session history\"><div class=\"workspace-browser-card session-picker-card\"><header><strong>Session history</strong><button type=\"button\" data-session-history-close aria-label=\"Close\">×</button></header><p class=\"workspace-picker-note\">Closed sessions keep their transcript.</p><ul class=\"workspace-browser-list session-workspace-list\">",
-    );
-    for session in sessions {
-        let _ = write!(
-            out,
-            "<li><button type=\"button\" class=\"session-workspace-option\" data-session-reopen=\"{}\"{}><span class=\"session-workspace-details\"><span class=\"session-workspace-name\">{}</span><code>{} · {} messages · {}</code></span></button></li>",
-            escape(&session.session_id),
-            if open.contains(&session.session_id) {
-                " data-session-open"
-            } else {
-                ""
-            },
-            escape(&session.agent),
-            escape(&session.updated_at),
-            session.message_count,
-            escape(&session.session_id)
-        );
-    }
-    if sessions.is_empty() {
-        out.push_str("<li>No saved sessions yet.</li>");
-    }
-    out.push_str("</ul></div></section>");
-    out
-}
-
 /// Render the left session manager: workspace groups with their sessions.
 ///
 /// `version` is the running app's version, shown next to the brand.
@@ -1627,7 +1688,7 @@ pub fn session_sidebar_html_with_update(
         .unwrap_or_default();
 
     let mut out = format!(
-        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-session-history title=\"Session history\" aria-label=\"Session history\">◷</button><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
+        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
         escape(version)
     );
     for (group_index, workspace_id) in workspace_ids.into_iter().enumerate() {
@@ -1662,7 +1723,7 @@ pub fn session_sidebar_html_with_update(
         );
         let group_tabs: Vec<&TabInfo> = tabs
             .iter()
-            .filter(|tab| tab.workspace == workspace_id)
+            .filter(|tab| tab.workspace == workspace_id && tab.parent_session_id.is_none())
             .collect();
         for tab in group_tabs {
             let active_class = if tab.id == active { " active" } else { "" };
@@ -1682,7 +1743,7 @@ pub fn session_sidebar_html_with_update(
             };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session; history is kept\" aria-label=\"Close {}\">×</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session\" aria-label=\"Close {}\">×</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
@@ -1690,6 +1751,42 @@ pub fn session_sidebar_html_with_update(
                 tab.id,
                 escape(&tab.label),
             );
+            // Child rows join the tree only once the user is inside one of that
+            // session's children, so untouched sessions show no child entry point.
+            let opened_child = tabs
+                .iter()
+                .any(|t| t.parent_session_id == tab.session_id && t.session_id.is_some());
+            if opened_child {
+                for child in &tab.children {
+                    let opened = tabs.iter().find(|t| {
+                        t.parent_session_id == tab.session_id
+                            && t.session_id.as_deref() == Some(&child.session_id)
+                    });
+                    let selected = opened.is_some_and(|t| t.id == active);
+                    let label = if child.title.trim().is_empty() || child.title == child.profile {
+                        format!(
+                            "{} · {}",
+                            child.profile,
+                            crate::workspace::short_id(&child.session_id)
+                        )
+                    } else {
+                        child.title.clone()
+                    };
+                    let _ = write!(out,
+                        "<div class=\"session-row child-row{}\"><button type=\"button\" class=\"session-select\" data-open-child=\"{}\" data-parent-tab=\"{}\" title=\"{} · {}\"><span class=\"session-label\">{}</span><span class=\"child-badge\">{}</span></button>{}</div>",
+                        if selected {" active"} else {""},escape(&child.session_id),tab.id,
+                        escape(&child.profile),escape(&child.session_id),escape(&label),
+                        escape(opened.and_then(|t| t.task_status.as_deref()).unwrap_or("saved / unobserved")),
+                        opened.map(|t| format!("<button type=\"button\" class=\"session-close\" data-session-close=\"{}\" aria-label=\"Close {} view\">×</button>",t.id,escape(&t.label))).unwrap_or_default());
+                }
+                if let Some(cursor) = tab.next_child_cursor {
+                    let _ = write!(
+                        out,
+                        "<button type=\"button\" data-more-children=\"{}\" data-cursor=\"{cursor}\">Earlier children</button>",
+                        tab.id
+                    );
+                }
+            }
         }
         let _ = write!(
             out,
@@ -1926,6 +2023,26 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_child_prepend_keeps_the_entry_to_older_database_history() {
+        let (mut ws, id) = tab_with_blocks(vec![Block::User("cached older row".into())]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.child = Some(crate::workspace::ChildHistory {
+            snapshot: Some(gewu_protocol::ChildSnapshot {
+                owner_session_id: "parent".into(),
+                profile: "explore".into(),
+                available: false,
+                status: None,
+                period_id: String::new(),
+                history_upper: 200,
+                message_ids: vec![],
+                next_cursor: Some(100),
+            }),
+            ..Default::default()
+        });
+        assert!(transcript_prepend_html(tab, 0, 1).contains("Load earlier messages"));
+    }
+
     #[test]
     fn collapsed_unicode_single_line_output_is_bounded_but_expands_losslessly() {
         let output = "界🙂<&>".repeat(1000);
@@ -2277,6 +2394,7 @@ mod tests {
                     waiting: false,
                     session_id: Some("session-1".into()),
                     workspace: "tachyon".into(),
+                    ..Default::default()
                 },
                 TabInfo {
                     id: 2,
@@ -2285,6 +2403,7 @@ mod tests {
                     waiting: true,
                     session_id: Some("session-2".into()),
                     workspace: "wiki".into(),
+                    ..Default::default()
                 },
             ],
             &[
@@ -2397,6 +2516,90 @@ mod tests {
             .find("class=\"session-add\"")
             .expect("add row rendered");
         assert!(list < add, "{html}");
+    }
+
+    #[test]
+    fn child_rows_appear_only_after_a_child_view_is_open() {
+        let parent = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent-session".into()),
+            workspace: "cwd".into(),
+            children: vec![gewu_protocol::SubagentSummary {
+                session_id: "child-session".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the patch".into(),
+            }],
+            ..Default::default()
+        };
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+        }];
+        let html = session_sidebar_html_with_update(&[parent.clone()], &workspaces, 1, "v", None);
+        assert!(!html.contains("data-toggle-children"), "{html}");
+        assert!(!html.contains("data-open-child"), "{html}");
+
+        let opened = TabInfo {
+            id: 2,
+            label: "explore · child-se…".into(),
+            session_id: Some("child-session".into()),
+            parent_session_id: Some("parent-session".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[parent, opened], &workspaces, 2, "v", None);
+        assert!(!html.contains("data-toggle-children"), "{html}");
+        assert_eq!(html.matches("data-open-child").count(), 1, "{html}");
+        assert!(html.contains(">Review the patch</span>"), "{html}");
+    }
+
+    #[test]
+    fn child_rows_use_the_admission_title_and_fall_back_to_profile_and_id() {
+        let mut tab = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        tab.children = vec![
+            gewu_protocol::SubagentSummary {
+                session_id: "child-titled".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the storage patch".into(),
+            },
+            gewu_protocol::SubagentSummary {
+                session_id: "child-legacy".into(),
+                profile: "general".into(),
+                model: None,
+                title: String::new(),
+            },
+        ];
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+        }];
+        let open_child = TabInfo {
+            id: 2,
+            label: "explore · child-t…".into(),
+            session_id: Some("child-titled".into()),
+            parent_session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[tab, open_child], &workspaces, 2, "v", None);
+        assert!(html.contains(">Review the storage patch</span>"), "{html}");
+        assert!(
+            html.contains("title=\"explore · child-titled\""),
+            "the profile and full id stay discoverable: {html}"
+        );
+        assert!(
+            html.contains(">general · child-le…</span>"),
+            "legacy rows keep their old label: {html}"
+        );
     }
 
     #[test]
@@ -2738,29 +2941,6 @@ mod tests {
             html.contains("Error: background Bash job not found"),
             "{html}"
         );
-    }
-
-    #[test]
-    fn compact_subagents_entry_requires_an_inspectable_child() {
-        let (mut ws, id) = tab_with_blocks(vec![]);
-        let tab = ws.tab_mut(id).unwrap();
-        tab.model.set_session(Some("parent".into()));
-        assert!(!status_html(tab, &[]).contains(">Subagents<"));
-        tab.model
-            .blocks
-            .push(execution_block("task", None, "permission denied"));
-        assert!(!status_html(tab, &[]).contains(">Subagents<"));
-        for link in [
-            None,
-            Some(gewu_protocol::ExecutionLink::Subagent("child".into())),
-        ] {
-            tab.model.blocks.push(execution_block(
-                "task",
-                link,
-                "task_id: child\nreview result",
-            ));
-            assert!(status_html(tab, &[]).contains(">Subagents<"));
-        }
     }
 
     #[test]

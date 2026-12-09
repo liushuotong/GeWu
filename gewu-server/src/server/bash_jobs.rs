@@ -9,14 +9,16 @@ pub(super) async fn forward(
     loop {
         match events.recv().await {
             Ok(job) => {
+                let session_id = job.session_id.clone();
                 let turn = state.turns.lock().await.get(&job.session_id).cloned();
                 if let Some(turn) = turn {
-                    let line = ServerMessage::BashCompleted { job }.to_line();
+                    let message = ServerMessage::BashCompleted { job };
                     turn.lock()
                         .await
                         .subscribers
-                        .retain(|subscriber| subscriber.send(&line));
+                        .retain_mut(|subscriber| subscriber.send_message(&message));
                 }
+                state.publish_task_state(&session_id).await;
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 let turns: Vec<_> = state
@@ -28,13 +30,13 @@ pub(super) async fn forward(
                     .collect();
                 for (owner, turn) in turns {
                     let mut turn = turn.lock().await;
-                    let line = ServerMessage::BashJobs {
+                    let message = ServerMessage::BashJobs {
                         id: None,
                         jobs: state.bash_jobs.summaries(&owner),
                         session_id: owner,
-                    }
-                    .to_line();
-                    turn.subscribers.retain(|subscriber| subscriber.send(&line));
+                    };
+                    turn.subscribers
+                        .retain_mut(|subscriber| subscriber.send_message(&message));
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

@@ -275,6 +275,19 @@ body {
   --panel-width: 0px;
 }
 
+.app.child-view { --sidebar-width: 0px !important; }
+.child-view .sidebar,
+.child-view .sidebar-resizer,
+.child-view #files-expand,
+.child-view #attach { display: none !important; }
+.child-row { margin-left: 14px; border-left: 1px solid var(--border); }
+.child-row .session-select { min-width: 0; }
+.child-badge { max-width: 90px; overflow: hidden; text-overflow: ellipsis; font-size: 10px; color: var(--muted); }
+.child-status { flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.child-status > span:first-of-type { max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.child-status button { border: 0; border-radius: 4px; background: var(--surface); color: inherit; cursor: pointer; padding: 3px 6px; }
+.child-error { flex-basis: 100%; overflow-wrap: anywhere; }
+
 /* A dragged frame must track the pointer, not animate behind it. */
 .app.resizing,
 .app.resizing .workspace {

@@ -376,7 +376,7 @@ impl Agent {
 
             // Messages steered while the agent was idle join the transcript
             // ahead of this run's own prompt, preserving send order.
-            for event in self.ingest_steered(&inbox).await {
+            for event in self.ingest_steered(&inbox).await? {
                 yield event;
             }
 
@@ -416,7 +416,7 @@ impl Agent {
                 // the only safe spot: all tool results of the previous
                 // round are in history, so a user message never lands
                 // between an assistant turn and its tool results.
-                for event in self.ingest_steered(&inbox).await {
+                for event in self.ingest_steered(&inbox).await? {
                     yield event;
                 }
 
@@ -845,6 +845,10 @@ impl Agent {
                 format!(
                     "The user moved this call to managed background execution. Check it with bash_output(job_id={id}); this is not a success result or a claim that it is still running."
                 )
+            } else if let Some(crate::types::ExecutionLink::Task { task_id, input_id }) = &link {
+                format!(
+                    "Task input admitted: task_id={task_id}, input_id={input_id}. Check task_status; interruption of this tool result did not cancel the child or verify success."
+                )
             } else {
                 "Interrupted by user before the tool result was recorded.".into()
             };
@@ -888,14 +892,17 @@ impl Agent {
 
     /// Drains queued steering messages into conversation history as user
     /// messages, applying the same reminder treatment as an ordinary prompt.
-    async fn ingest_steered(&mut self, inbox: &Steering) -> Vec<AgentEvent> {
+    async fn ingest_steered(&mut self, inbox: &Steering) -> Result<Vec<AgentEvent>> {
         let messages = inbox.drain_messages();
         let mut events = Vec::new();
         // Steered user messages advance the cadence once per drain; a due
         // reminder attaches to the last of them before it is stored.
-        let last_user = messages
-            .iter()
-            .rposition(|message| matches!(message, InboxMessage::User(_)));
+        let last_user = messages.iter().rposition(|message| {
+            matches!(
+                message,
+                InboxMessage::User(_) | InboxMessage::Tracked { user: true, .. }
+            )
+        });
         if last_user.is_some() {
             self.reminder.on_user_turn();
         }
@@ -922,9 +929,30 @@ impl Agent {
                         .await;
                     events.push(AgentEvent::Steered { text: message });
                 }
+                InboxMessage::Tracked { id, text, user } => {
+                    let mut message = Message::User {
+                        content: vec![ContentPart::Text { text: text.clone() }],
+                    };
+                    if user && Some(index) == last_user {
+                        self.reminder.apply_to(&mut message);
+                    }
+                    self.memory
+                        .try_add_message(message)
+                        .await
+                        .map_err(|error| {
+                            inbox.pause();
+                            anyhow::anyhow!(
+                                "input_delivery_failed: {}",
+                                crate::redaction::redact_text(&error.to_string())
+                            )
+                        })?;
+                    inbox.acknowledge_delivery(id.clone());
+                    events.push(AgentEvent::DeliveryConsumed { id });
+                    events.push(AgentEvent::Steered { text });
+                }
             }
         }
-        events
+        Ok(events)
     }
 
     /// The tools this agent can call.

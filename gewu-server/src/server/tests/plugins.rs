@@ -97,7 +97,10 @@ def call(tool, args, context, control):
     Path('call-context.json').write_text(json.dumps(context))
     output = fixture_adapter.call(tool, args, context, control)
     if tool == 'wait':
-        Path('cancel-state').write_text(output['error']['code'])
+        # The parent watches for this marker; publish it only after writing.
+        marker = Path('cancel-state.tmp')
+        marker.write_text(output['error']['code'])
+        marker.replace('cancel-state')
     return output
 
 serve(activate=fixture_adapter.activate, call=call)
@@ -224,12 +227,7 @@ serve(activate=fixture_adapter.activate, call=call)
     if mode == "wait" {
         assert!(interrupted);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            // write_text creates the file before its cancellation payload is readable.
-            while std::fs::read_to_string(workspace.path().join("cancel-state"))
-                .ok()
-                .as_deref()
-                != Some("CANCELLED")
-            {
+            while !workspace.path().join("cancel-state").exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
