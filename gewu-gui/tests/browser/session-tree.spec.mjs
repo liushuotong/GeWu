@@ -109,6 +109,7 @@ test('lazy saved-only child history joins a cross-page tool card without provide
     await prompt.fill('Saved history root');await prompt.press('Enter');
     await expect(page.getByText('Parent saved session',{exact:true})).toBeVisible();
     const db=new DatabaseSync(join(fixture.home,'test.db'));
+    db.exec('PRAGMA busy_timeout = 10000');
     const owner=db.prepare('SELECT session_id FROM memory_messages LIMIT 1').get().session_id;
     db.prepare('INSERT INTO subagent_sessions(session_id,parent_session_id,description) VALUES (?,?,?)').run('saved-tree-child',owner,'explore');
     const insert=db.prepare('INSERT INTO memory_messages(session_id,content) VALUES (?,?)');
@@ -180,6 +181,7 @@ test('saved child summaries page directly without adding a default sidebar entry
     await prompt.fill('Summary root');await prompt.press('Enter');
     await expect(page.getByText('Summary parent',{exact:true})).toBeVisible();
     const db=new DatabaseSync(join(fixture.home,'test.db'));
+    db.exec('PRAGMA busy_timeout = 10000');
     const owner=db.prepare('SELECT session_id FROM memory_messages LIMIT 1').get().session_id;
     const child=db.prepare('INSERT INTO subagent_sessions(session_id,parent_session_id,description) VALUES (?,?,?)');
     const profile=db.prepare('INSERT INTO session_agents(session_id,agent) VALUES (?,?)');
@@ -422,6 +424,7 @@ test('root Close deletes its open child views and drains their real processes',a
     await expect(page.locator('#transcript')).toContainText('connected');
     await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(e){return e.code==='ESRCH';}}).toBe(true);
     const db=new DatabaseSync(join(fixture.home,'test.db'));
+    db.exec('PRAGMA busy_timeout = 10000');
     expect(db.prepare('SELECT COUNT(*) AS count FROM subagent_sessions').get().count).toBe(0);
     db.close();
   } finally {await fixture.close();}
