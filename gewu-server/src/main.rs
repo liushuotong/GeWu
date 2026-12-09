@@ -2,10 +2,12 @@ pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod mcp_loader;
+pub use gewu_server::plugins;
 mod memory_view;
 pub mod registry;
 pub mod server;
 pub mod tool_policy;
+pub mod workflows;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -80,7 +82,7 @@ async fn run_agent(agent: &mut gewu_core::Agent, prompt: &str, inbox: &Steering)
                                 spinner_frame = 0;
                             }
                         }
-                        AgentEvent::ToolStart { tool, input } => {
+                        AgentEvent::ToolStart { tool, input, .. } => {
                             stop_spinner(&mut spinner_active, is_tty)?;
                             if tool == "bash"
                                 && let Some(command) = extract_bash_command(&input)
@@ -139,7 +141,7 @@ async fn run_agent(agent: &mut gewu_core::Agent, prompt: &str, inbox: &Steering)
                         // Live tool progress (e.g. a subagent's activity
                         // inside `task`): overwrite one dim line so long
                         // waits stay visible without stacking up output.
-                        AgentEvent::ToolProgress { tool: _, message } => {
+                        AgentEvent::ToolProgress { tool: _, message, .. } => {
                             stop_spinner(&mut spinner_active, is_tty)?;
                             if is_tty {
                                 print!("\r\x1b[2K{DIM}{message}{RESET}");
@@ -161,6 +163,10 @@ async fn run_agent(agent: &mut gewu_core::Agent, prompt: &str, inbox: &Steering)
                         AgentEvent::Error { error } => {
                             stop_spinner(&mut spinner_active, is_tty)?;
                             error!("Error from agent: {}", error);
+                        }
+                        AgentEvent::Cancelled { reason } => {
+                            stop_spinner(&mut spinner_active, is_tty)?;
+                            println!("\n{DIM}[cancelled] {reason}{RESET}");
                         }
                     },
                     Err(e) => error!("Stream error: {}", e),

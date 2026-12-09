@@ -28,6 +28,16 @@ pub enum ClientMsg {
     Settings {
         tab: u64,
     },
+    Workflow {
+        tab: u64,
+        request: u64,
+        workflow: gewu_protocol::workflow::WorkflowAction,
+    },
+    Plugin {
+        tab: u64,
+        request: u64,
+        plugin: gewu_protocol::plugin::HostAction,
+    },
     RevertChat {
         tab: u64,
         block: Option<usize>,
@@ -216,6 +226,27 @@ pub enum ServerMsg {
         models: Vec<gewu_protocol::ModelSummary>,
         efforts: Vec<String>,
         workspaces: Vec<gewu_protocol::WorkspaceSummary>,
+    },
+    /// A durable workflow completion, independent of the current turn.
+    WorkflowCompleted {
+        tab: Option<u64>,
+        notification_id: String,
+        run_id: String,
+        outcome: String,
+        summary: String,
+        loops: serde_json::Value,
+    },
+    Workflow {
+        request: u64,
+        result: Option<serde_json::Value>,
+        graph: Option<String>,
+        error: Option<String>,
+    },
+    Plugin {
+        request: u64,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+        session_id: Option<String>,
     },
     /// Replace only the tool panel; leave transcript and sidebar tabs intact.
     Tools {

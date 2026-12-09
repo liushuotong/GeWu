@@ -1,6 +1,6 @@
 use anyhow::Result;
 use gewu_client::Client;
-use gewu_server::bootstrap::{CommonArgs, bootstrap_with_config, new_session_id};
+use gewu_server::bootstrap::{CommonArgs, bootstrap_with_config_and_host_version, new_session_id};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 pub(crate) struct Endpoint {
@@ -15,6 +15,7 @@ impl Endpoint {
         server: Option<String>,
         token: Option<String>,
         args: &CommonArgs,
+        host_version: &str,
     ) -> Result<Self> {
         if let Some(url) = server {
             return Ok(Self {
@@ -29,7 +30,7 @@ impl Endpoint {
         for endpoint in loaded.config.endpoints.values_mut() {
             endpoint.api_key.get_or_insert_with(String::new);
         }
-        let boot = bootstrap_with_config(args, &loaded).await?;
+        let boot = bootstrap_with_config_and_host_version(args, &loaded, host_version).await?;
         let keys = crate::key_entry::LocalKeys::load(args, &boot, &loaded);
         let ws = TcpListener::bind(("127.0.0.1", 0)).await?;
         let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;

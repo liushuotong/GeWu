@@ -34,6 +34,8 @@
 
       <main id="transcript" class="transcript" aria-live="polite"></main>
 
+      <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize panels" tabindex="0"></div>
+
       <footer class="footer">
         <div id="status" class="status" aria-live="polite"></div>
         <form id="composer" class="composer">
@@ -61,6 +63,19 @@
   </div>
 
   <div id="alerts" class="alerts" role="alert" aria-live="assertive" hidden></div>
+
+  <section id="plugin-host" class="plugin-host" aria-label="Application panels" hidden></section>
+  <div id="canvas-controls" class="canvas-controls" hidden>
+    <button id="canvas-expand" type="button" aria-pressed="false">Expand editor</button>
+    <label id="canvas-dock-label" hidden>Conversation
+      <select id="canvas-dock" aria-label="Conversation position">
+        <option value="right">Right</option><option value="bottom">Bottom</option><option value="hidden">Hidden</option>
+      </select>
+    </label>
+    <button id="canvas-history" type="button" aria-expanded="false" hidden>Show conversation</button>
+    <span id="canvas-notice" role="status" hidden></span>
+    <button id="canvas-stop" type="button" hidden>Stop conversation</button>
+  </div>
 
   <div id="toasts" class="toasts" aria-live="assertive"></div>
 
@@ -105,6 +120,6 @@
     </form>
   </div>
 
-  <script src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

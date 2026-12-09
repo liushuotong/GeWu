@@ -5,7 +5,6 @@ members = ["gewu", "gewu-cli",
     "gewu-client", "gewu-gui", "gewu-protocol", "gewu-providers", "gewu-storage",
     "gewu-tools",
     "gewu-graph",
-    "gewu-lab",
     "gewu-update",
 ]
 exclude = ["opencode"]

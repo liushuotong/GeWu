@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "gewu.runtime/v1",
+  "id": "paper-runtime",
+  "version": "0.2.0",
+  "plugin": "paper",
+  "target": {"os": "linux", "arch": "x86_64", "libc": "glibc"},
+  "launcher": "bin/launch",
+  "launcherMode": "interpreter",
+  "probe": "bin/probe",
+  "capabilities": ["html", "docx", "pdf"],
+  "installation": {"kind":"ready"}
+}

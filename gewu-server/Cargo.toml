@@ -4,17 +4,28 @@ version = "0.1.1"
 edition = "2024"
 
 [dependencies]
+libc = "0.2"
 gewu-core = { path = "../gewu-core" }
 gewu-providers = { path = "../gewu-providers" }
 gewu-protocol = { path = "../gewu-protocol" }
 gewu-tools = { path = "../gewu-tools" }
+gewu-graph = { path = "../gewu-graph", features = ["sqlite"] }
 gewu-storage = { path = "../gewu-storage" }
 anyhow = "1.0"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+jsonschema = { version = "0.46", default-features = false }
+reqwest = { version = "0.12", features = ["stream"] }
+url = "2"
+mime_guess = "2"
+similar = "2.7"
+sha2 = "0.10"
+hex = "0.4"
+ring = "0.17"
+time = { version = "0.3", features = ["formatting"] }
 percent-encoding = "2"
 json-strip-comments = "3.1"
 async-trait = "0.1"
@@ -27,7 +38,6 @@ sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio-native-tls"] }
 uuid = { version = "1.10", features = ["v4"] }
 dirs = "6.0.0"
 futures = "0.3.32"
-sha2 = "0.10"
 schemars = "0.8"
 atty = "0.2"
 ignore = "0.4"

@@ -43,6 +43,8 @@
 //! SqliteMemory maintains an in-memory cache of messages for fast access
 //! during a session. writes are immediately persisted to the database.
 
+pub mod workflows;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use gewu_core::traits::{Memory, SessionStateStore};
@@ -656,38 +658,40 @@ async fn memory_table_exists(pool: &SqlitePool) -> Result<bool> {
 
 /// List persisted conversation sessions, newest first.
 ///
-/// Sessions are derived from the `memory_messages` table, so a session exists
-/// once it has at least one stored message. Subagent sessions recorded via
+/// Sessions start with a stored message or a persisted application binding.
+/// Subagent sessions recorded via
 /// [`record_subagent_session`] are excluded: they belong to their parent
 /// conversation, not the session list.
 pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::SessionSummary>> {
     session_agent(pool, "").await?;
     ensure_subagents(pool).await?;
     ensure_workspaces(pool).await?;
+    ensure_session_state(pool).await?;
     if !memory_table_exists(pool).await? {
         return Ok(Vec::new());
     }
-    ensure_session_state(pool).await?;
     let rows = sqlx::query(
         r#"
         WITH activity AS (
-            SELECT session_id, created_at, 1 AS messages FROM memory_messages
+            SELECT session_id, created_at AS time, 1 AS message_count FROM memory_messages
             UNION ALL
-            SELECT session_id, json_extract(value, '$.updated_at'), 0 FROM session_state WHERE key='workflow_draft'
+            SELECT session_id, json_extract(value, '$.updated_at'), 0 FROM session_state WHERE key = 'workflow_draft'
+            UNION ALL
+            SELECT session_id, CAST(value AS INTEGER), 0 FROM session_state WHERE key = 'gewu.plugin.session'
         )
         SELECT
-            memory_messages.session_id,
-            COALESCE((SELECT agent FROM session_agents WHERE session_agents.session_id = memory_messages.session_id), 'build') AS agent,
+            activity.session_id,
+            COALESCE((SELECT agent FROM session_agents WHERE session_agents.session_id = activity.session_id), 'build') AS agent,
             CASE WHEN session_workspaces.workspace = '' THEN '' ELSE session_workspace_paths.path END AS workspace_path,
-            SUM(memory_messages.messages) AS message_count,
-            datetime(MAX(memory_messages.created_at), 'unixepoch', 'localtime') AS updated_at
-        FROM activity AS memory_messages
-        LEFT JOIN session_workspaces ON session_workspaces.session_id = memory_messages.session_id
-        LEFT JOIN session_workspace_paths ON session_workspace_paths.session_id = memory_messages.session_id
-        LEFT JOIN subagent_sessions ON subagent_sessions.session_id = memory_messages.session_id
+            SUM(activity.message_count) AS message_count,
+            datetime(MAX(activity.time), 'unixepoch', 'localtime') AS updated_at
+        FROM activity
+        LEFT JOIN session_workspaces ON session_workspaces.session_id = activity.session_id
+        LEFT JOIN session_workspace_paths ON session_workspace_paths.session_id = activity.session_id
+        LEFT JOIN subagent_sessions ON subagent_sessions.session_id = activity.session_id
         WHERE subagent_sessions.session_id IS NULL
-        GROUP BY memory_messages.session_id
-        ORDER BY MAX(memory_messages.created_at) DESC, memory_messages.session_id ASC
+        GROUP BY activity.session_id
+        ORDER BY MAX(activity.time) DESC, activity.session_id ASC
         "#,
     )
     .fetch_all(pool)
@@ -1064,6 +1068,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_session_restores_without_chat_and_deletes_cleanly() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        SqliteMemory::new(pool.clone(), "app-only".into()).await?;
+        let store = SqliteSessionStateStore::new(pool.clone());
+        store
+            .save("app-only", "gewu.plugin.session", "123".into())
+            .await?;
+        let sessions = list_sessions(&pool).await?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "app-only");
+        assert_eq!(sessions[0].message_count, 0);
+        assert_eq!(delete_session(&pool, "app-only").await?, 0);
+        assert!(list_sessions(&pool).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_session_markers_do_not_double_count_chat_or_expose_subagents() -> Result<()> {
+        use gewu_core::traits::Memory;
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let mut memory = SqliteMemory::new(pool.clone(), "chat".into()).await?;
+        memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Text {
+                    text: "hello".into(),
+                }],
+            })
+            .await;
+        let store = SqliteSessionStateStore::new(pool.clone());
+        for session in ["chat", "child", "app-only"] {
+            store
+                .save(session, "gewu.plugin.session", "123".into())
+                .await?;
+        }
+        record_subagent_session(&pool, "child", "chat", "explore").await?;
+        let sessions = list_sessions(&pool).await?;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            sessions
+                .iter()
+                .find(|s| s.session_id == "chat")
+                .unwrap()
+                .message_count,
+            1
+        );
+        assert_eq!(
+            sessions
+                .iter()
+                .find(|s| s.session_id == "app-only")
+                .unwrap()
+                .message_count,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_model_round_trips() -> Result<()> {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         assert_eq!(session_model(&pool, "s1").await?, None);
@@ -1211,6 +1272,7 @@ mod tests {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         let mut memory = SqliteMemory::new(pool.clone(), "compact".into()).await?;
         let original = Message::Tool {
+            invocation_id: None,
             tool_call_id: "call".into(),
             tool_name: None,
             content: "original".repeat(10_000),

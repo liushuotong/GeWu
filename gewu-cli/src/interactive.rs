@@ -36,7 +36,12 @@ impl Drop for Restore {
     }
 }
 
-pub async fn cli(args: CliArgs, common: &CommonArgs, token: Option<String>) -> Result<()> {
+pub async fn cli(
+    args: CliArgs,
+    common: &CommonArgs,
+    token: Option<String>,
+    host_version: &str,
+) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "gewu cli requires a terminal; use gewu exec for scripts"
@@ -44,7 +49,7 @@ pub async fn cli(args: CliArgs, common: &CommonArgs, token: Option<String>) -> R
     // The fullscreen renderer owns the terminal while its private server runs.
     let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
     let external = args.server.is_some();
-    let endpoint = Endpoint::open(args.server.clone(), token, common).await?;
+    let endpoint = Endpoint::open(args.server.clone(), token, common, host_version).await?;
     let mut session = None;
     let mut saved = None;
     let result = async {

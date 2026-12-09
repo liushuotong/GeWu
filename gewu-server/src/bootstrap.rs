@@ -64,6 +64,8 @@ pub struct CommonArgs {
 /// One switchable model: a ready provider plus the settings agents need.
 #[derive(Clone)]
 pub struct ModelEntry {
+    /// Hash of the non-secret endpoint identity; credentials stay host-side.
+    pub configuration_id: String,
     /// Provider for the model's configured default effort.
     pub provider: Arc<dyn LlmProvider>,
     pub provider_name: String,
@@ -108,6 +110,7 @@ pub struct Bootstrap {
     pub provider: Arc<dyn LlmProvider>,
     pub pool: SqlitePool,
     pub mcp_tools: Vec<Arc<dyn gewu_core::traits::Tool>>,
+    pub plugins: Arc<crate::plugins::PluginHost>,
     pub skills: Vec<gewu_tools::SkillInfo>,
     pub log_writer: Option<RequestLog>,
     pub model: String,
@@ -121,6 +124,8 @@ pub struct Bootstrap {
     pub enforcement: PathEnforcement,
     /// Image limits applied by `read_file` before media reaches the model.
     pub image_limits: gewu_tools::ImageLimits,
+    /// Host-wide workflow execution admission limit.
+    pub workflow_max_concurrency: usize,
     /// Model context window (tokens) forwarded to agents for compaction;
     /// `None` keeps the agent's built-in default.
     pub context_limit: Option<usize>,
@@ -268,15 +273,17 @@ pub fn build_provider(
             )
         })?;
 
-    let base_url = args
-        .base_url
-        .clone()
-        .or_else(|| env::var("OPENAI_BASE_URL").ok())
-        .or(args.endpoint.clone())
-        .or_else(|| env::var("OPENAI_ENDPOINT").ok())
-        .or_else(|| settings.map(|settings| settings.base_url.clone()))
-        .or_else(|| profile.base_url().map(str::to_string))
-        .with_context(|| format!("providers.{}.base_url is required", profile.id()))?;
+    gewu_core::redaction::register_secret(api_key.clone());
+    for endpoint in file_config.endpoints.values() {
+        if let Some(key) = endpoint.api_key.as_deref() {
+            gewu_core::redaction::register_secret(key);
+        }
+    }
+    if let Some(key) = args.api_key.as_deref() {
+        gewu_core::redaction::register_secret(key);
+    }
+
+    let base_url = provider_base_url(args, profile, settings)?;
 
     let provider_name = profile.id().to_string();
 
@@ -367,6 +374,26 @@ fn construct_provider(
     Ok(provider)
 }
 
+fn provider_base_url(
+    args: &CommonArgs,
+    profile: ProviderProfile,
+    settings: Option<&crate::config::EndpointConfig>,
+) -> Result<String> {
+    args.base_url
+        .clone()
+        .or_else(|| env::var("OPENAI_BASE_URL").ok())
+        .or(args.endpoint.clone())
+        .or_else(|| env::var("OPENAI_ENDPOINT").ok())
+        .or_else(|| settings.map(|s| s.base_url.clone()))
+        .or_else(|| profile.base_url().map(str::to_string))
+        .with_context(|| format!("providers.{}.base_url is required", profile.id()))
+}
+
+fn endpoint_identity(base_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(base_url.as_bytes()))
+}
+
 /// Build a provider for every configured endpoint model so sessions can
 /// switch models at runtime. Models whose API key cannot be resolved (or
 /// whose options fail provider construction) are skipped with a warning;
@@ -454,6 +481,7 @@ pub fn build_model_catalog(
                     catalog.insert(
                         selector.clone(),
                         ModelEntry {
+                            configuration_id: endpoint_identity(&settings.base_url),
                             provider,
                             provider_name: profile.id().to_string(),
                             label,
@@ -505,13 +533,25 @@ pub fn open_request_log(file_config: &crate::config::Config) -> Result<Option<Re
 
 /// Perform the full startup sequence shared by `run` and `serve`.
 pub async fn bootstrap(args: &CommonArgs) -> Result<Bootstrap> {
+    bootstrap_with_host_version(args, env!("CARGO_PKG_VERSION")).await
+}
+
+pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Result<Bootstrap> {
     let loaded = LoadedConfig::load(args.llm_config.as_deref())?;
-    bootstrap_with_config(args, &loaded).await
+    bootstrap_with_config_and_host_version(args, &loaded, version).await
 }
 
 pub async fn bootstrap_with_config(
     args: &CommonArgs,
     loaded_config: &LoadedConfig,
+) -> Result<Bootstrap> {
+    bootstrap_with_config_and_host_version(args, loaded_config, env!("CARGO_PKG_VERSION")).await
+}
+
+pub async fn bootstrap_with_config_and_host_version(
+    args: &CommonArgs,
+    loaded_config: &LoadedConfig,
+    version: &str,
 ) -> Result<Bootstrap> {
     init_tracing(&args.log_level)?;
     if let Some(path) = &loaded_config.path {
@@ -520,6 +560,12 @@ pub async fn bootstrap_with_config(
         info!("No config file found");
     }
     let file_config = &loaded_config.config;
+    let plugins = crate::plugins::PluginHost::from_config(
+        &file_config.plugins,
+        loaded_config.path.as_deref(),
+        file_config.plugin_host.clone(),
+    )?
+    .with_host_version(version);
     let startup_directory = env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     let workspace_roots = Arc::new(crate::config::resolve_workspace_roots(
         file_config,
@@ -532,6 +578,22 @@ pub async fn bootstrap_with_config(
 
     let context_limit = selected_context_limit(args, file_config)?;
     let mut models = build_model_catalog(args, file_config);
+    let selected = args
+        .model
+        .clone()
+        .or_else(|| env::var("OPENAI_MODEL").ok())
+        .or_else(|| file_config.model.clone());
+    let settings = selected.as_ref().and_then(|s| {
+        file_config
+            .resolve_model(s)
+            .ok()
+            .map(|(endpoint, _, _)| endpoint)
+    });
+    let configuration_id = endpoint_identity(&provider_base_url(
+        args,
+        provider_name.parse().map_err(anyhow::Error::msg)?,
+        settings,
+    )?);
     // The default model's catalog selector. Direct CLI use (no configured
     // endpoints) has no selector, so the default joins the catalog under its
     // display name.
@@ -540,6 +602,7 @@ pub async fn bootstrap_with_config(
         models.insert(
             selector.clone(),
             ModelEntry {
+                configuration_id: configuration_id.clone(),
                 provider: provider.clone(),
                 provider_name: provider_name.clone(),
                 label: model.clone(),
@@ -561,6 +624,7 @@ pub async fn bootstrap_with_config(
         models
             .entry(selected.clone())
             .or_insert_with(|| ModelEntry {
+                configuration_id: configuration_id.clone(),
                 provider: provider.clone(),
                 provider_name: provider_name.clone(),
                 label: model.clone(),
@@ -608,8 +672,9 @@ pub async fn bootstrap_with_config(
 
     Ok(Bootstrap {
         provider,
-        pool,
+        pool: pool.clone(),
         mcp_tools,
+        plugins: Arc::new(plugins.with_store(pool)),
         skills,
         log_writer,
         model,
@@ -618,6 +683,7 @@ pub async fn bootstrap_with_config(
         workspace_roots,
         enforcement: loaded_config.config.sandbox,
         image_limits: (&loaded_config.config.attachment.image).into(),
+        workflow_max_concurrency: loaded_config.config.workflows.max_concurrency,
         context_limit,
         models,
         model_selector,

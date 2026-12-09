@@ -23,6 +23,9 @@ use tracing::warn;
 /// Maximum number of companion files sampled into the skill output.
 const SKILL_FILE_LIMIT: usize = 10;
 
+/// Maximum depth walked below a skill root, bounding symlink traversal.
+const MAX_DEPTH: usize = 6;
+
 /// A discovered skill.
 #[derive(Debug, Clone)]
 pub struct SkillInfo {
@@ -55,6 +58,10 @@ fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
 
 /// Scans directories for `SKILL.md` files and parses their frontmatter.
 ///
+/// Symbolic links are followed, so a skill may live outside the configured
+/// root as long as it is reachable through it. Traversal is bounded to
+/// [`MAX_DEPTH`] levels below each root.
+///
 /// The `name` frontmatter key is required and files with invalid frontmatter
 /// are skipped. Directories are processed in the given order and entries
 /// within each directory are sorted, so duplicate names deterministically
@@ -64,7 +71,8 @@ pub fn discover(directories: &[PathBuf]) -> Vec<SkillInfo> {
     for directory in directories {
         for entry in ignore::WalkBuilder::new(directory)
             .hidden(false)
-            .follow_links(false)
+            .follow_links(true)
+            .max_depth(Some(MAX_DEPTH))
             .sort_by_file_path(|a, b| a.cmp(b))
             .build()
         {
@@ -155,7 +163,8 @@ fn list_skill_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in ignore::WalkBuilder::new(dir)
         .hidden(false)
-        .follow_links(false)
+        .follow_links(true)
+        .max_depth(Some(MAX_DEPTH))
         .sort_by_file_path(|a, b| a.cmp(b))
         .build()
     {
@@ -629,5 +638,118 @@ mod tests {
             schema["properties"]["name"]["enum"],
             serde_json::json!(["beta"])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_follows_symlinked_skill_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let external = dir.path().join("external");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        write_skill(
+            &external,
+            "linked",
+            "name: linked\ndescription: Outside the root",
+            "Linked body",
+        );
+        symlink(external.join("linked"), root.join("linked")).unwrap();
+
+        let skills = discover(std::slice::from_ref(&root));
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "linked");
+        assert_eq!(skills[0].content.trim(), "Linked body");
+        assert_eq!(skills[0].location, root.join("linked").join("SKILL.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_follows_symlinked_skill_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let external = dir.path().join("external");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir_all(root.join("linked")).unwrap();
+        let source = external.join("SKILL.md");
+        fs::write(
+            &source,
+            "---\nname: linked-file\ndescription: Linked file\n---\nFile body",
+        )
+        .unwrap();
+        symlink(&source, root.join("linked").join("SKILL.md")).unwrap();
+
+        let skills = discover(std::slice::from_ref(&root));
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "linked-file");
+        assert_eq!(skills[0].content.trim(), "File body");
+        assert_eq!(skills[0].location, root.join("linked").join("SKILL.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_survives_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        write_skill(&root, "valid", "name: valid\ndescription: Valid", "body");
+        symlink(&root, root.join("loop")).unwrap();
+
+        let skills = discover(&[root]);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "valid");
+    }
+
+    #[test]
+    fn discover_stops_below_max_depth() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        write_skill(&root, "shallow", "name: shallow", "body");
+        let too_deep = (0..MAX_DEPTH).map(|_| "d").collect::<Vec<_>>().join("/");
+        write_skill(&root, &too_deep, "name: too-deep", "body");
+
+        let skills = discover(&[root]);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "shallow");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_samples_files_from_symlinked_skill() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let external = dir.path().join("external");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        write_skill(
+            &external,
+            "linked",
+            "name: linked\ndescription: Linked",
+            "Linked body",
+        );
+        fs::write(external.join("linked").join("run.sh"), "echo hi").unwrap();
+        fs::create_dir_all(external.join("linked").join("references")).unwrap();
+        fs::write(
+            external.join("linked").join("references").join("guide.md"),
+            "guide",
+        )
+        .unwrap();
+        symlink(external.join("linked"), root.join("linked")).unwrap();
+
+        let tool = SkillTool::new(discover(&[root]));
+        let ctx = ToolContext::new("s", "m");
+        let result = tool
+            .execute(serde_json::json!({ "name": "linked" }), &ctx)
+            .await
+            .expect("symlinked skill should load");
+
+        assert!(result.output.contains("Linked body"));
+        assert!(result.output.contains("run.sh"));
+        assert!(result.output.contains("guide.md"));
     }
 }

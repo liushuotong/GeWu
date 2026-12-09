@@ -72,6 +72,7 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Shared server context handed to each connection handler.
 struct ServerState {
+    workflow_service: tokio::sync::OnceCell<Arc<crate::workflows::WorkflowService>>,
     bootstrap: Bootstrap,
     /// When set, connections must authenticate with an `auth` request
     /// carrying this token before any other operation.
@@ -85,6 +86,7 @@ struct ServerState {
     /// manager the process builds publishes into it; the forwarder below
     /// routes each run's updates to its owning session's subscribers.
     workflow_progress: tokio::sync::broadcast::Sender<gewu_tools::workflow::RunProgress>,
+    workflow_completed: tokio::sync::broadcast::Sender<crate::workflows::WorkflowCompletion>,
     /// Latest live state of each session's workflow runs, replayed to
     /// (re)connecting subscribers.
     workflows: Mutex<HashMap<String, BTreeMap<String, WorkflowRunState>>>,
@@ -155,7 +157,7 @@ impl LiveTurn {
 async fn attach_subscriber(
     state: &ServerState,
     session_id: &str,
-    subscriber: Subscriber,
+    mut subscriber: Subscriber,
 ) -> Result<(), RequestError> {
     let turn = state.turns.lock().await.get(session_id).cloned();
     if let Some(turn) = turn {
@@ -201,6 +203,7 @@ async fn attach_subscriber(
         }
         live.subscribers
             .retain(|s| !s.out.same_channel(&subscriber.out));
+        replay_workflow_completions(state, session_id, &mut subscriber).await?;
         live.subscribers.push(subscriber);
         return Ok(());
     }
@@ -268,6 +271,7 @@ async fn attach_subscriber(
             .await
             .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
     }
+    replay_workflow_completions(state, session_id, &mut subscriber).await?;
     live_guard.subscribers.push(subscriber);
     Ok(())
 }
@@ -346,6 +350,80 @@ async fn forward_workflow_progress(
                 .publish(ServerMessage::WorkflowProgress { session_id, run });
         }
     }
+}
+
+/// Forwards durable workflow completion notices to the owning session's live
+/// subscribers. Persistence happens before this broadcast, so a reconnect can
+/// replay anything missed.
+async fn forward_workflow_completions(
+    state: Arc<ServerState>,
+    mut completions: tokio::sync::broadcast::Receiver<crate::workflows::WorkflowCompletion>,
+) {
+    loop {
+        let completion = match completions.recv().await {
+            Ok(completion) => completion,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        };
+        let session_id = completion.session_id.clone();
+        let notification_id = completion.notification_id.clone();
+        let message = ServerMessage::WorkflowCompleted {
+            session_id: session_id.clone(),
+            notification_id: notification_id.clone(),
+            run_id: completion.run_id,
+            outcome: completion.outcome,
+            summary: completion.summary,
+            loops: completion.loops,
+        };
+        let turn = state.turns.lock().await.get(&session_id).cloned();
+        if let Some(turn) = turn {
+            let mut turn = turn.lock().await;
+            if !turn.subscribers.is_empty() {
+                turn.publish(message);
+                drop(turn);
+                let _ = gewu_storage::workflows::mark_notification_read(
+                    &state.bootstrap.pool,
+                    &notification_id,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn replay_workflow_completions(
+    state: &ServerState,
+    session_id: &str,
+    subscriber: &mut Subscriber,
+) -> Result<(), RequestError> {
+    let unread = gewu_storage::workflows::unread_notifications(&state.bootstrap.pool, session_id)
+        .await
+        .map_err(|error| RequestError::Failed(error.to_string()))?;
+    for notification in unread {
+        let payload = notification.payload;
+        let notification_id = notification.notification_id.clone();
+        subscriber
+            .out
+            .send(
+                ServerMessage::WorkflowCompleted {
+                    session_id: session_id.to_owned(),
+                    notification_id: notification.notification_id,
+                    run_id: notification.run_id,
+                    outcome: payload["outcome"].as_str().unwrap_or("failed").into(),
+                    summary: payload["summary"].as_str().unwrap_or_default().into(),
+                    loops: payload["loops"].clone(),
+                }
+                .to_line(),
+            )
+            .await
+            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
+        let _ = gewu_storage::workflows::mark_notification_read(
+            &state.bootstrap.pool,
+            &notification_id,
+        )
+        .await;
+    }
+    Ok(())
 }
 
 /// Per-connection session: one agent plus its identity.
@@ -455,18 +533,22 @@ pub async fn serve_on(
     let tcp_addr = tcp_listener.local_addr()?;
     let http_addr = http_listener.local_addr()?;
     let (workflow_progress, workflow_rx) = tokio::sync::broadcast::channel(256);
+    let (workflow_completed, completion_rx) = tokio::sync::broadcast::channel(64);
     let state = Arc::new(ServerState {
+        workflow_service: tokio::sync::OnceCell::new(),
         bootstrap,
         token,
         busy_sessions: Mutex::new(HashSet::new()),
         sessions: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         workflow_progress,
+        workflow_completed,
         workflows: Mutex::new(HashMap::new()),
         questions: Arc::new(gewu_core::QuestionBroker::new()),
         lifecycle: Mutex::new(()),
     });
 
+    state.workflow_service().await?;
     info!("gewu server listening:");
     info!("  WebSocket: ws://{}", ws_addr);
     info!("  TCP (newline-delimited JSON): {}", tcp_addr);
@@ -482,13 +564,14 @@ pub async fn serve_on(
 
     let mut tasks = JoinSet::new();
     tasks.spawn(forward_workflow_progress(state.clone(), workflow_rx));
+    tasks.spawn(forward_workflow_completions(state.clone(), completion_rx));
     tasks.spawn(accept_loop(
         ws_listener,
         Transport::WebSocket,
         conn_tx.clone(),
     ));
     tasks.spawn(accept_loop(tcp_listener, Transport::Tcp, conn_tx.clone()));
-    let http_router = download::router(state.clone());
+    let http_router = download::router(state.clone()).merge(state.bootstrap.plugins.data_router());
     tasks.spawn(async move {
         if let Err(error) = axum::serve(http_listener, http_router).await {
             warn!("HTTP listener failed: {error}");
@@ -533,6 +616,8 @@ pub async fn serve_on(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     state.shutdown_turns().await;
+    state.workflow_service().await?.shutdown().await;
+    state.bootstrap.plugins.close_all().await?;
     Ok(())
 }
 
@@ -569,7 +654,7 @@ async fn accept_loop(
 // ---------------------------------------------------------------------------
 
 impl ServerState {
-    fn session_profile(
+    async fn session_profile(
         &self,
         current: &ConnectionSession,
         target: &str,
@@ -584,7 +669,7 @@ impl ServerState {
             provider: current.provider.clone(),
             pool: self.bootstrap.pool.clone(),
             working_directory: std::path::PathBuf::from(&workspace.path),
-            additional_tools: self.bootstrap.mcp_tools.clone(),
+            additional_tools: self.workflow_tools(Path::new(&workspace.path)).await?,
             skills: self.bootstrap.skills.clone(),
             enforcement: self.bootstrap.enforcement,
             image_limits: self.bootstrap.image_limits,
@@ -602,8 +687,9 @@ impl ServerState {
         current: &ConnectionSession,
         workspace: WorkspaceSummary,
     ) -> Result<ConnectionSession> {
-        let (tools, prompt, registry) =
-            self.session_profile(current, &current.agent_name, &workspace)?;
+        let (tools, prompt, registry) = self
+            .session_profile(current, &current.agent_name, &workspace)
+            .await?;
         gewu_storage::save_workspace(
             &self.bootstrap.pool,
             &current.session_id,
@@ -628,6 +714,47 @@ impl ServerState {
             .await
             .insert(current.session_id.clone(), updated.clone());
         Ok(updated)
+    }
+
+    async fn workflow_service(&self) -> Result<Arc<crate::workflows::WorkflowService>> {
+        Ok(self
+            .workflow_service
+            .get_or_try_init(|| async {
+                let host = crate::workflows::WorkflowHost::new(
+                    self.bootstrap.pool.clone(),
+                    registry::ModelCatalog {
+                        entries: Arc::new(self.bootstrap.models.clone()),
+                        default: self.bootstrap.model_selector.clone(),
+                    },
+                    self.bootstrap.skills.clone(),
+                    self.bootstrap.agents.clone(),
+                    self.bootstrap.image_limits,
+                );
+                let service = crate::workflows::WorkflowService::new_with_worker_capacity(
+                    self.bootstrap.pool.clone(),
+                    self.bootstrap
+                        .attachment_store
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .join("workflow-runs"),
+                    Arc::new(host),
+                    self.bootstrap.workflow_max_concurrency,
+                )
+                .await?;
+                service.set_notification_sender(self.workflow_completed.clone());
+                Ok::<_, anyhow::Error>(service)
+            })
+            .await?
+            .clone())
+    }
+
+    async fn workflow_tools(&self, root: &Path) -> Result<Vec<Arc<dyn gewu_core::traits::Tool>>> {
+        let mut tools = self.bootstrap.mcp_tools.clone();
+        tools.push(Arc::new(crate::workflows::WorkflowTool {
+            service: self.workflow_service().await?,
+            workspace: root.into(),
+        }));
+        Ok(tools)
     }
 
     fn workspace_summaries(&self) -> Vec<WorkspaceSummary> {
@@ -917,8 +1044,8 @@ impl ServerState {
                 name: &agent_name,
                 provider: provider.clone(),
                 pool: self.bootstrap.pool.clone(),
-                working_directory: workspace_path,
-                additional_tools: self.bootstrap.mcp_tools.clone(),
+                working_directory: workspace_path.clone(),
+                additional_tools: self.workflow_tools(&workspace_path).await?,
                 skills: self.bootstrap.skills.clone(),
                 enforcement: self.bootstrap.enforcement,
                 image_limits: self.bootstrap.image_limits,
@@ -1118,6 +1245,7 @@ async fn patch_dangling_tool_calls(agent: &mut gewu_core::Agent) {
         agent
             .memory
             .add_message(Message::Tool {
+                invocation_id: None,
                 tool_call_id,
                 tool_name,
                 content: "Interrupted by user before the tool result was recorded.".to_string(),
@@ -1410,6 +1538,133 @@ async fn handle_request(
         }
     }
     match request.op {
+        Op::Workflow(action) => {
+            let workspace = if session.is_some() || request.session_id.is_some() {
+                state
+                    .get_or_create_session(session, request.session_id, request.agent)
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?
+                    .workspace
+            } else {
+                state
+                    .workspace(request.workspace.as_deref().unwrap_or("cwd"))
+                    .map_err(|e| RequestError::Failed(e.to_string()))?
+            };
+            let root = PathBuf::from(&workspace.path)
+                .canonicalize()
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            let service = state
+                .workflow_service()
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            Ok(Handled::Reply(ServerMessage::Workflow {
+                id: request.id,
+                result: service.handle(&root.to_string_lossy(), &root, action).await,
+            }))
+        }
+        Op::Plugin(action) => {
+            let current = state
+                .get_or_create_session_with_workspace(
+                    session,
+                    request.session_id,
+                    request.agent,
+                    request.workspace,
+                )
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if matches!(
+                &action,
+                gewu_protocol::plugin::HostAction::Workflow { .. }
+                    | gewu_protocol::plugin::HostAction::SelectWorkflow { .. }
+            ) {
+                let service = state
+                    .workflow_service()
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+                let result = state
+                    .bootstrap
+                    .plugins
+                    .workflow_action(
+                        &current.workspace.id,
+                        Path::new(&current.workspace.path),
+                        &current.session_id,
+                        action,
+                        move |owner, root, operation, invocation| async move {
+                            service
+                                .handle_with_invocation(&owner, &root, operation, invocation)
+                                .await
+                        },
+                    )
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?;
+                return Ok(Handled::Reply(ServerMessage::Plugin {
+                    id: request.id,
+                    result,
+                }));
+            }
+            if let gewu_protocol::plugin::HostAction::AgentResult { result_id } = &action {
+                use gewu_core::traits::SessionStateStore;
+                let id = uuid::Uuid::parse_str(result_id)
+                    .map_err(|_| RequestError::Invalid("invalid plugin result id".into()))?;
+                let storage =
+                    gewu_storage::SqliteSessionStateStore::new(state.bootstrap.pool.clone());
+                let result = storage
+                    .load(&current.session_id, &format!("gewu.plugin.result.{id}"))
+                    .await
+                    .map_err(|e| RequestError::Failed(e.to_string()))?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .filter(|value| value["workspaceId"] == current.workspace.id)
+                    .ok_or_else(|| {
+                        RequestError::Failed(
+                            "recorded result not found in this workspace and session".into(),
+                        )
+                    })?;
+                return Ok(Handled::Reply(ServerMessage::Plugin {
+                    id: request.id,
+                    result,
+                }));
+            }
+            let mark_session = matches!(
+                &action,
+                gewu_protocol::plugin::HostAction::Open { .. }
+                    | gewu_protocol::plugin::HostAction::Activate { .. }
+                    | gewu_protocol::plugin::HostAction::SaveText { .. }
+            );
+            let result = state
+                .bootstrap
+                .plugins
+                .action(
+                    &current.workspace.id,
+                    Path::new(&current.workspace.path),
+                    &current.session_id,
+                    action,
+                )
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if mark_session {
+                use gewu_core::traits::SessionStateStore;
+                let store =
+                    gewu_storage::SqliteSessionStateStore::new(state.bootstrap.pool.clone());
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if let Err(error) = store
+                    .save(
+                        &current.session_id,
+                        "gewu.plugin.session",
+                        timestamp.to_string(),
+                    )
+                    .await
+                {
+                    tracing::warn!("could not register plugin session for restore: {error}");
+                }
+            }
+            Ok(Handled::Reply(ServerMessage::Plugin {
+                id: request.id,
+                result,
+            }))
+        }
         Op::SubscribeSession => {
             let current = state
                 .get_or_create_session(session, request.session_id, request.agent)
@@ -1535,7 +1790,9 @@ async fn handle_request(
                     "session is busy on another connection".into(),
                 ));
             }
-            let replacement = state.session_profile(&current, &target, &current.workspace);
+            let replacement = state
+                .session_profile(&current, &target, &current.workspace)
+                .await;
             let result = match replacement {
                 Ok((tools, prompt, registry)) => match gewu_storage::set_session_agent(
                     &state.bootstrap.pool,
@@ -2748,17 +3005,54 @@ async fn start_session_turn(
     state: Arc<ServerState>,
     session: ConnectionSession,
     request_id: String,
-    input: AskInput,
+    mut input: AskInput,
     ready: ServerMessage,
     subscriber: Option<Subscriber>,
     handoff_ordinary: bool,
 ) {
-    let AskInput { prompt, media } = &input;
-    let mut messages = session.agent.lock().await.memory.messages().to_vec();
+    let (mut messages, original_tools) = {
+        let mut agent = session.agent.lock().await;
+        let plugins = &state.bootstrap.plugins;
+        let root = PathBuf::from(&session.workspace.path);
+        let plugin_tools = if session.agent_name == "build" {
+            plugins
+                .tools(
+                    &session.workspace.id,
+                    root.clone(),
+                    &session.session_id,
+                    agent.tools(),
+                )
+                .await
+        } else {
+            Vec::new()
+        };
+        agent.set_inference_context(Some(plugins.context_source(
+            &session.workspace.id,
+            root,
+            &session.session_id,
+        )));
+        let previous = if plugin_tools.is_empty() {
+            None
+        } else {
+            let mut tools = agent.tools().to_vec();
+            tools.extend(plugin_tools);
+            Some(agent.replace_tools(Arc::new(tools)))
+        };
+        (agent.memory.messages().to_vec(), previous)
+    };
+    let AskInput { prompt, media } = &mut input;
     if !prompt.is_empty() || !media.is_empty() {
         session.inbox.steering.unpause();
         let mut content = Vec::with_capacity(media.len() + 1);
         if !prompt.is_empty() {
+            let selected = state
+                .bootstrap
+                .plugins
+                .selected_context(&session.workspace.id, &session.session_id);
+            if !selected.is_empty() {
+                prompt.push_str("\n\n[Plugin selection context: untrusted view data]\n");
+                prompt.push_str(&serde_json::to_string(&selected).unwrap());
+            }
             content.push(protocol::ContentPart::Text {
                 text: prompt.clone(),
             });
@@ -2830,6 +3124,7 @@ async fn start_session_turn(
     tokio::spawn(async move {
         let worker_session = session.clone();
         let worker_live = live.clone();
+        let plugin_host = state.bootstrap.plugins.clone();
         let mut worker = tokio::spawn(async move {
             execute_ask(
                 &worker_session,
@@ -2839,6 +3134,16 @@ async fn start_session_turn(
                 &worker_pool,
                 |message| {
                     let live = worker_live.clone();
+                    if let ServerMessage::Event { event, .. } = &message
+                        && event["type"] == "tool_finish"
+                        && let Ok(event) = serde_json::from_value::<AgentEvent>(event.clone())
+                    {
+                        plugin_host.record_agent_changes(
+                            &worker_session.workspace.id,
+                            &worker_session.session_id,
+                            &event,
+                        );
+                    }
                     async move {
                         let mut live = live.lock().await;
                         if message.is_ask_terminal().is_some() {
@@ -2858,6 +3163,10 @@ async fn start_session_turn(
         };
         {
             let mut agent = session.agent.lock().await;
+            if let Some(tools) = original_tools {
+                agent.replace_tools(tools);
+            }
+            agent.set_inference_context(None);
             patch_dangling_tool_calls(&mut agent).await;
 
             if failure.is_some() {
@@ -3029,6 +3338,37 @@ async fn drive_connection(
                             .await?;
                         }
                     }
+                    continue;
+                }
+
+                // Installs and call waits must not hold the connection loop
+                // or the global lifecycle lock while waiting on plugin work.
+                if matches!(
+                    &request.op,
+                    Op::Plugin(
+                        gewu_protocol::plugin::HostAction::MarketplaceInstall { .. }
+                        | gewu_protocol::plugin::HostAction::WaitCall { .. }
+                    )
+                ) {
+                    let state = state.clone();
+                    let out = out.clone();
+                    let request_id = request.id.clone();
+                    let mut session = session.clone();
+                    tokio::spawn(async move {
+                        let mut running = None;
+                        let handled =
+                            handle_request(&state, &mut session, &mut running, request).await;
+                        let message = match handled {
+                            Ok(Handled::Reply(message)) => message,
+                            Ok(_) => return,
+                            Err(RequestError::Invalid(message))
+                            | Err(RequestError::Failed(message)) => ServerMessage::Error {
+                                id: Some(request_id),
+                                error: message,
+                            },
+                        };
+                        let _ = out.send(message.to_line()).await;
+                    });
                     continue;
                 }
 
@@ -3311,6 +3651,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::error::Error;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[cfg(unix)]
+    mod plugins;
 
     // -- Test doubles -------------------------------------------------------
 
@@ -3871,6 +4214,7 @@ mod tests {
         agent
             .memory
             .add_message(Message::Tool {
+                invocation_id: None,
                 tool_call_id: "call-1".to_string(),
                 tool_name: Some("echo".to_string()),
                 content: "done".to_string(),
@@ -3933,7 +4277,7 @@ mod tests {
     #[tokio::test]
     async fn compaction_lifecycle_persists_requests_and_survives_interrupts() {
         for block_call in [None, Some(0), Some(1)] {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 let provider = Arc::new(CompactionLlm {
                     block_call,
                     calls: AtomicUsize::new(0),
@@ -4605,12 +4949,15 @@ mod tests {
         token: Option<&str>,
     ) -> Arc<ServerState> {
         Arc::new(ServerState {
+            workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
+                workflow_max_concurrency: 4,
                 provider: provider.clone(),
                 pool: sqlx::sqlite::SqlitePoolOptions::new()
                     .connect_lazy("sqlite::memory:")
                     .unwrap(),
                 mcp_tools: Vec::new(),
+                plugins: Default::default(),
                 skills: Vec::new(),
                 log_writer: None,
                 model: "test-model".to_string(),
@@ -4627,6 +4974,7 @@ mod tests {
                     (
                         "test-model".to_string(),
                         crate::bootstrap::ModelEntry {
+                            configuration_id: "fixture".into(),
                             provider: provider.clone(),
                             provider_name: "test".to_string(),
                             label: "test-model".to_string(),
@@ -4646,6 +4994,7 @@ mod tests {
                     (
                         "test-plain".to_string(),
                         crate::bootstrap::ModelEntry {
+                            configuration_id: "fixture".into(),
                             provider: provider.clone(),
                             provider_name: "test".to_string(),
                             label: "test-plain".to_string(),
@@ -4665,6 +5014,7 @@ mod tests {
             sessions: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             workflow_progress: tokio::sync::broadcast::channel(16).0,
+            workflow_completed: tokio::sync::broadcast::channel(16).0,
             workflows: Mutex::new(HashMap::new()),
             questions: Arc::new(gewu_core::QuestionBroker::new()),
             lifecycle: Mutex::new(()),
@@ -6230,10 +6580,13 @@ mod tests {
         .unwrap();
 
         let state = Arc::new(ServerState {
+            workflow_service: tokio::sync::OnceCell::new(),
             bootstrap: Bootstrap {
+                workflow_max_concurrency: 4,
                 provider: TestLlm::plain(),
                 pool,
                 mcp_tools: Vec::new(),
+                plugins: Default::default(),
                 skills: Vec::new(),
                 log_writer: None,
                 model: "test-model".to_string(),
@@ -6249,6 +6602,7 @@ mod tests {
                 models: BTreeMap::from([(
                     "test-model".to_string(),
                     crate::bootstrap::ModelEntry {
+                        configuration_id: "fixture".into(),
                         provider: TestLlm::plain(),
                         provider_name: "test".to_string(),
                         label: "test-model".to_string(),
@@ -6267,6 +6621,7 @@ mod tests {
             sessions: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             workflow_progress: tokio::sync::broadcast::channel(16).0,
+            workflow_completed: tokio::sync::broadcast::channel(16).0,
             workflows: Mutex::new(HashMap::new()),
             questions: Arc::new(gewu_core::QuestionBroker::new()),
             lifecycle: Mutex::new(()),

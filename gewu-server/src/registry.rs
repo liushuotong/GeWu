@@ -183,6 +183,7 @@ const MAX_SUBAGENT_DEPTH: usize = 1;
 /// Tools a dynamically composed (workflow) agent must never receive, so
 /// delegation stays one level deep even when its base profile has them.
 const COMPOSED_AGENT_FORBIDDEN_TOOLS: &[&str] = &[
+    "workflow",
     "task",
     "workflow_start",
     "workflow_status",
@@ -886,6 +887,7 @@ mod tests {
                 (
                     key.into(),
                     crate::bootstrap::ModelEntry {
+                        configuration_id: "fixture".into(),
                         provider: provider.clone(),
                         provider_name: key.into(),
                         label: key.into(),

@@ -398,6 +398,7 @@ mod tests {
     #[test]
     fn window_never_starts_inside_a_tool_run() {
         let tool = || Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: String::new(),
@@ -509,6 +510,7 @@ mod tests {
         assert_eq!(info.session_id.as_deref(), Some("s1"));
 
         let _ = tab.model.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "question".into(),
             input: "{}".into(),
         });

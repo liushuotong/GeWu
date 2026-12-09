@@ -1,26 +1,19 @@
-//! Runs one workflow: the spec is compiled into a `gewu-graph`
-//! `StateGraph<WorkflowState>` and executed with `ainvoke`.
-//!
-//! Node handlers drive agents exactly like the task tool does (own
-//! session, streamed to a final response), plus the review/redo loop and
-//! the run-level limits: task budget, concurrency bound, timeout, and
-//! cancel. Progress is mirrored into the shared [`RunState`] as nodes
-//! start and complete, so the manager can snapshot mid-run.
+//! Runs an interactive workflow through the shared graph lifecycle.
 
-use crate::task::{AgentFactory, AgentOverrides};
-use crate::workflow::graph_state::{NodeOutcome, TaskFailure, WorkflowState};
-use crate::workflow::planning::{PlannedEdge, plan_graph, plan_items};
-use crate::workflow::spec::{MAX_TASKS_PER_RUN, NodeSpec, ReviewSpec, WorkflowSpec};
-use crate::workflow::template::{TemplateVars, render};
-use gewu_core::types::AgentEvent;
-use gewu_graph::{CompiledGraph, NodeResult, StateGraph};
-use std::collections::{BTreeMap, HashMap};
+use crate::task::AgentFactory;
+use crate::workflow::graph_state::NodeOutcome;
+use crate::workflow::runtime_adapter::{self, RuntimeState};
+use crate::workflow::spec::WorkflowSpec;
+use gewu_graph::{
+    GraphError,
+    runtime::{GraphRuntime, InvocationContext},
+    store::memory::MemoryStore,
+};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 /// Terminal status of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -53,6 +46,8 @@ impl RunStatus {
 /// Live state of a run, shared between the engine and the manager.
 #[derive(Debug, Clone, Default)]
 pub struct RunState {
+    /// Nodes currently executing, in spec order.
+    pub active_nodes: std::collections::BTreeSet<String>,
     pub status: RunStatus,
     /// Node currently executing (or the last one started).
     pub current_node: Option<String>,
@@ -80,117 +75,7 @@ impl RunState {
     }
 }
 
-/// Resolves an agent name to the (base profile, overrides) pair to spawn:
-/// inline spec agents map onto their base with their overrides, predefined
-/// profiles pass through unchanged.
-fn resolve_agent(name: &str, spec: &WorkflowSpec) -> (String, AgentOverrides) {
-    match spec.agents.get(name) {
-        Some(inline) => (
-            inline.base.clone(),
-            AgentOverrides {
-                instructions: inline.instructions.clone(),
-                tools: inline.tools.clone(),
-            },
-        ),
-        None => (name.to_string(), AgentOverrides::default()),
-    }
-}
-
-/// Compiles the spec into an executable graph. Node handlers reuse the
-/// shared [`RunState`] to mirror progress; the graph state itself carries
-/// node outcomes for templates and routing.
-fn compile(
-    spec: &Arc<WorkflowSpec>,
-    factory: Arc<dyn AgentFactory>,
-    parent_session: String,
-    working_directory: Option<PathBuf>,
-    budget: Arc<AtomicUsize>,
-    cancel: Arc<AtomicBool>,
-    state: Arc<Mutex<RunState>>,
-) -> CompiledGraph<WorkflowState> {
-    let plan = plan_graph(spec);
-    let mut graph: StateGraph<WorkflowState> = StateGraph::new();
-
-    for node in &spec.nodes {
-        let node = node.clone();
-        let node_id = node.id.clone();
-        let spec = spec.clone();
-        let factory = factory.clone();
-        let parent_session = parent_session.clone();
-        let budget = budget.clone();
-        let cancel = cancel.clone();
-        let state = state.clone();
-        let working_directory = working_directory.clone();
-        graph.add_node(&node_id, move |graph_state: WorkflowState| {
-            let node = node.clone();
-            let spec = spec.clone();
-            let factory = factory.clone();
-            let parent_session = parent_session.clone();
-            let budget = budget.clone();
-            let cancel = cancel.clone();
-            let state = state.clone();
-            let working_directory = working_directory.clone();
-            async move {
-                // A canceled run unwinds through the remaining nodes
-                // without recording outcomes (they stay "skipped").
-                if cancel.load(Ordering::SeqCst) {
-                    return NodeResult::Partial(WorkflowState::default());
-                }
-                state.lock().expect("run state mutex poisoned").current_node =
-                    Some(node.id.clone());
-                let outcome = run_node(
-                    &node,
-                    &spec,
-                    graph_state,
-                    factory,
-                    parent_session,
-                    working_directory,
-                    budget,
-                    cancel,
-                    state.clone(),
-                )
-                .await;
-                {
-                    let mut guard = state.lock().expect("run state mutex poisoned");
-                    guard.tasks_done += outcome.outputs.len();
-                    guard.tasks_failed += outcome.failed.len();
-                    guard.nodes.insert(node.id.clone(), outcome.clone());
-                }
-                let mut partial = WorkflowState::default();
-                partial.nodes.insert(node.id.clone(), outcome);
-                NodeResult::Partial(partial)
-            }
-        });
-    }
-
-    for edge in plan.edges {
-        match edge {
-            PlannedEdge::Direct { source, target } => {
-                graph.add_edge(&source, &target);
-            }
-            PlannedEdge::Join { sources, target } => {
-                graph.add_waiting_edge(sources, &target);
-            }
-        }
-    }
-
-    for route in plan.routes {
-        let source = route.source.clone();
-        graph.add_conditional_edges(
-            &source,
-            move |state: &WorkflowState| route.target(state),
-            HashMap::new(),
-        );
-    }
-
-    graph.set_entry_point(&plan.entry);
-    graph.set_max_steps(plan.max_steps);
-    graph.compile()
-}
-
-/// Runs the spec to completion (or cancel/timeout), updating `state` as it
-/// goes. The timeout aborts in-flight tasks; cancel is cooperative between
-/// nodes and immediate at the task level.
+/// Runs the spec to completion, including owned cleanup on cancel/timeout.
 pub async fn run(
     spec: WorkflowSpec,
     factory: Arc<dyn AgentFactory>,
@@ -209,291 +94,66 @@ pub async fn run_in(
     cancel: Arc<AtomicBool>,
     state: Arc<Mutex<RunState>>,
 ) {
-    let timeout = Duration::from_secs(spec.timeout_secs());
-    let budget = Arc::new(AtomicUsize::new(0));
     {
         let mut guard = state.lock().expect("run state mutex poisoned");
         guard.order = spec.nodes.iter().map(|node| node.id.clone()).collect();
     }
-    if timeout.is_zero() {
+    if spec.timeout_secs() == 0 {
         state.lock().expect("run state mutex poisoned").status = RunStatus::TimedOut;
         return;
     }
 
-    let spec = Arc::new(spec);
-    let graph = compile(
-        &spec,
-        factory,
-        parent_session,
-        working_directory,
-        budget.clone(),
-        cancel.clone(),
-        state.clone(),
-    );
-
-    let status = match tokio::time::timeout(timeout, graph.ainvoke(WorkflowState::default())).await
-    {
-        Err(_) => RunStatus::TimedOut,
-        Ok(Err(error)) => {
-            state.lock().expect("run state mutex poisoned").error = Some(error.to_string());
+    let mut adapter = None;
+    let outcome = async {
+        let build = runtime_adapter::executable_identity()
+            .await
+            .map_err(GraphError::ExecutionError)?;
+        adapter = Some(runtime_adapter::compile(
+            &spec,
+            factory,
+            state.clone(),
+            build,
+        )?);
+        let runtime = GraphRuntime::new(adapter.as_ref().unwrap().graph.clone())
+            .with_store(Arc::new(MemoryStore::transient()))
+            .with_invocation(InvocationContext {
+                session_id: Some(parent_session),
+                working_directory,
+                ..Default::default()
+            });
+        let id = uuid::Uuid::new_v4().to_string();
+        let work = runtime.run(&id, RuntimeState::default());
+        tokio::pin!(work);
+        let stopped = async {
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! { biased;
+            _ = stopped => { runtime.cancellation().cancel(); work.await },
+            result = &mut work => result,
+        }
+    }
+    .await;
+    let mut state = state.lock().expect("run state mutex poisoned");
+    state.status = match outcome {
+        Ok(_) if cancel.load(Ordering::SeqCst) => RunStatus::Canceled,
+        Ok(_) => RunStatus::Completed,
+        Err(GraphError::NodeFailed { code, .. }) if code == "TIMEOUT" => RunStatus::TimedOut,
+        Err(GraphError::NodeFailed { code, .. }) if code == "CANCELLED" => RunStatus::Canceled,
+        Err(error) => {
+            state.error = Some(error.to_string());
             RunStatus::Failed
         }
-        Ok(Ok(_)) => RunStatus::Completed,
     };
-
-    let status = if status == RunStatus::Completed && cancel.load(Ordering::SeqCst) {
-        RunStatus::Canceled
-    } else {
-        status
-    };
-
-    let mut guard = state.lock().expect("run state mutex poisoned");
-    guard.status = status;
-    guard.tasks_attempted = budget.load(Ordering::SeqCst);
-}
-
-/// Runs one node: resolves its items from the graph state, renders each
-/// prompt, and executes the tasks in parallel bounded by the spec's
-/// concurrency.
-#[allow(clippy::too_many_arguments)]
-async fn run_node(
-    node: &NodeSpec,
-    spec: &Arc<WorkflowSpec>,
-    graph_state: WorkflowState,
-    factory: Arc<dyn AgentFactory>,
-    parent_session: String,
-    working_directory: Option<PathBuf>,
-    budget: Arc<AtomicUsize>,
-    cancel: Arc<AtomicBool>,
-    state: Arc<Mutex<RunState>>,
-) -> NodeOutcome {
-    let items = plan_items(node, &graph_state);
-
-    let semaphore = Arc::new(Semaphore::new(spec.concurrency()));
-    let mut join_set: JoinSet<(usize, TaskOutcome)> = JoinSet::new();
-
-    for (index, item) in items.iter().enumerate() {
-        let (base, overrides) = resolve_agent(&node.agent, spec);
-        match item.prompt.clone() {
-            Ok(prompt) => join_set.spawn(run_task(
-                factory.clone(),
-                parent_session.clone(),
-                working_directory.clone(),
-                base,
-                overrides,
-                prompt,
-                node.review.clone(),
-                spec.clone(),
-                budget.clone(),
-                cancel.clone(),
-                state.clone(),
-                semaphore.clone(),
-                index,
-            )),
-            Err(error) => join_set.spawn(async move { (index, Err((error, None))) }),
-        };
+    if state.status == RunStatus::Canceled
+        && let Some(adapter) = adapter
+    {
+        adapter.publish_cancelled(&mut state);
     }
-
-    let mut results: Vec<Option<TaskOutcome>> = (0..items.len()).map(|_| None).collect();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok((index, outcome)) = joined {
-            results[index] = Some(outcome);
-        }
-    }
-
-    let mut outcome = NodeOutcome::default();
-    for (index, slot) in results.into_iter().enumerate() {
-        let Some(result) = slot else {
-            outcome.failed.push(TaskFailure {
-                index,
-                item: items[index].item.clone().unwrap_or(serde_json::Value::Null),
-                error: "the task did not produce a result (execution task lost)".to_string(),
-            });
-            outcome.sessions.push(String::new());
-            continue;
-        };
-        outcome.sessions.push(session_of(&result));
-        match result {
-            Ok((output, _)) => outcome.outputs.push(output),
-            Err((error, _)) => outcome.failed.push(TaskFailure {
-                index,
-                item: items[index].item.clone().unwrap_or(serde_json::Value::Null),
-                error,
-            }),
-        }
-    }
-    outcome
-}
-
-/// One task's outcome plus the subagent session id it ran in (the session
-/// is known even when the task failed after agent creation).
-type TaskOutcome = Result<(String, String), (String, Option<String>)>;
-
-/// Extracts the session id recorded alongside the outcome.
-fn session_of(result: &TaskOutcome) -> String {
-    match result {
-        Ok((_, session)) => session.clone(),
-        Err((_, Some(session))) => session.clone(),
-        Err((_, None)) => String::new(),
-    }
-}
-
-/// Executes one task: budget check, agent run, then the optional
-/// review/redo loop.
-#[allow(clippy::too_many_arguments)]
-async fn run_task(
-    factory: Arc<dyn AgentFactory>,
-    parent_session: String,
-    working_directory: Option<PathBuf>,
-    base: String,
-    overrides: AgentOverrides,
-    prompt: String,
-    review: Option<ReviewSpec>,
-    spec: Arc<WorkflowSpec>,
-    budget: Arc<AtomicUsize>,
-    cancel: Arc<AtomicBool>,
-    state: Arc<Mutex<RunState>>,
-    semaphore: Arc<Semaphore>,
-    index: usize,
-) -> (usize, TaskOutcome) {
-    let _permit = semaphore.acquire_owned().await;
-    if cancel.load(Ordering::SeqCst) {
-        return (index, Err(("canceled".to_string(), None)));
-    }
-
-    let result = execute_with_review(
-        &factory,
-        &parent_session,
-        working_directory,
-        &base,
-        &overrides,
-        &prompt,
-        review.as_ref(),
-        &spec,
-        &budget,
-        &cancel,
-    )
-    .await;
-
-    state
-        .lock()
-        .expect("run state mutex poisoned")
-        .tasks_attempted = budget.load(Ordering::SeqCst);
-
-    (index, result)
-}
-
-/// Runs the task agent, then the reviewer loop.
-#[allow(clippy::too_many_arguments)]
-async fn execute_with_review(
-    factory: &Arc<dyn AgentFactory>,
-    parent_session: &str,
-    working_directory: Option<PathBuf>,
-    base: &str,
-    overrides: &AgentOverrides,
-    prompt: &str,
-    review: Option<&ReviewSpec>,
-    spec: &WorkflowSpec,
-    budget: &Arc<AtomicUsize>,
-    cancel: &Arc<AtomicBool>,
-) -> TaskOutcome {
-    let charge = |budget: &AtomicUsize| -> Result<(), (String, Option<String>)> {
-        let attempted = budget.fetch_add(1, Ordering::SeqCst) + 1;
-        if attempted > MAX_TASKS_PER_RUN {
-            return Err((
-                format!("workflow task budget exhausted ({MAX_TASKS_PER_RUN} agent calls per run)"),
-                None,
-            ));
-        }
-        Ok(())
-    };
-
-    let mut prompt = prompt.to_string();
-    let mut attempts = 0u32;
-    let max_attempts = review.map_or(1, |review| 1 + review.max_redos);
-    loop {
-        charge(budget)?;
-        if cancel.load(Ordering::SeqCst) {
-            return Err(("canceled".to_string(), None));
-        }
-        let (mut agent, session) = factory
-            .create_with_in(base, overrides, parent_session, working_directory.clone())
-            .await
-            .map_err(|error| (format!("failed to create agent '{base}': {error}"), None))?;
-        let output = drive_agent(&mut agent, &prompt)
-            .await
-            .map_err(|error| (error, Some(session.clone())))?;
-
-        let Some(review) = review else {
-            return Ok((output, session));
-        };
-
-        charge(budget)?;
-        let (reviewer_base, reviewer_overrides) = resolve_agent(&review.agent, spec);
-        let (mut reviewer, _) = factory
-            .create_with_in(
-                &reviewer_base,
-                &reviewer_overrides,
-                parent_session,
-                working_directory.clone(),
-            )
-            .await
-            .map_err(|error| {
-                (
-                    format!("failed to create reviewer '{}': {error}", review.agent),
-                    Some(session.clone()),
-                )
-            })?;
-        let review_vars = TemplateVars {
-            output: Some(output.clone()),
-            ..Default::default()
-        };
-        let review_prompt = render(&review.prompt, &review_vars).map_err(|error| {
-            (
-                format!("template error in review prompt: {error}"),
-                Some(session.clone()),
-            )
-        })?;
-        let verdict = drive_agent(&mut reviewer, &review_prompt)
-            .await
-            .map_err(|error| (error, Some(session.clone())))?;
-
-        if verdict.trim_start().starts_with(&review.pass_if) {
-            return Ok((output, session));
-        }
-
-        attempts += 1;
-        if attempts >= max_attempts {
-            return Err((
-                format!(
-                    "review rejected after {} redo(s): {verdict}",
-                    review.max_redos
-                ),
-                Some(session),
-            ));
-        }
-        prompt = format!(
-            "{prompt}\n\nA reviewer rejected the previous attempt with this feedback:\n{verdict}\nRedo the task and address the feedback."
-        );
-    }
-}
-
-/// Drives an agent to its final response, collecting the streamed text
-/// (same consumption pattern as the task tool).
-async fn drive_agent(agent: &mut gewu_core::Agent, prompt: &str) -> Result<String, String> {
-    use futures_util::StreamExt;
-    let mut stream = Box::pin(agent.ask(prompt));
-    let mut result = String::new();
-    while let Some(event_result) = stream.next().await {
-        match event_result {
-            Ok(AgentEvent::ContentDelta { delta }) => result.push_str(&delta),
-            Ok(AgentEvent::Finish { response }) => result = response,
-            Ok(AgentEvent::Error { error }) => return Err(error),
-            Err(error) => return Err(error.to_string()),
-            Ok(_) => {}
-        }
-    }
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -895,6 +555,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reviewer_templates_receive_the_item_and_index_allowed_by_the_spec() {
+        let factory = Arc::new(ScriptedFactory::new(Duration::ZERO));
+        factory.script("build", &["answer"]);
+        factory.script("general", &["PASS"]);
+        let state = run_spec(
+            json!({"nodes":[{"id":"a","agent":"build","prompt":"solve {{item}}","for_each":["x"],
+            "review":{"agent":"general","prompt":"check {{item}} #{{index}}: {{output}}"}}]}),
+            &factory,
+        )
+        .await;
+        assert_eq!(state.tasks_done, 1);
+        let prompts: Vec<String> = factory
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|request| {
+                request.iter().rev().find_map(|message| {
+                    if let gewu_core::types::Message::User { content } = message {
+                        Some(
+                            content
+                                .iter()
+                                .filter_map(|part| {
+                                    if let gewu_core::types::ContentPart::Text { text } = part {
+                                        Some(text.as_str())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        assert_eq!(prompts, ["solve x", "check x #0: answer"]);
+    }
+
+    #[tokio::test]
+    async fn the_run_budget_caps_main_review_and_redo_calls_together() {
+        let factory = Arc::new(ScriptedFactory::new(Duration::ZERO));
+        factory.script("general", &["REJECT"]);
+        let state = run_spec(
+            json!({"max_concurrency":1,"nodes":[{"id":"a","agent":"build","prompt":"p",
+            "review":{"agent":"general","prompt":"{{output}}","max_redos":100}}]}),
+            &factory,
+        )
+        .await;
+        assert_eq!(state.status, RunStatus::Completed);
+        assert_eq!(state.tasks_attempted, 50);
+        assert_eq!(factory.calls.lock().unwrap().len(), 50);
+        assert_eq!(state.nodes["a"].failed.len(), 1);
+        assert!(
+            state.nodes["a"].failed[0]
+                .error
+                .contains("budget exhausted")
+        );
+    }
+
+    #[tokio::test]
     async fn review_redo_exhaustion_fails_the_task() {
         let factory = Arc::new(ScriptedFactory::new(Duration::ZERO));
         factory.script("build", &["draft one", "draft two"]);
@@ -918,6 +640,23 @@ mod tests {
         let failed = &state.nodes["write"].failed;
         assert!(failed[0].error.contains("review rejected after 1 redo(s)"));
         assert!(failed[0].error.contains("FAIL no"));
+    }
+
+    #[tokio::test]
+    async fn parallel_nodes_keep_independent_item_concurrency_limits() {
+        let factory = Arc::new(ScriptedFactory::new(Duration::from_millis(30)));
+        let state = run_spec(
+            json!({"max_concurrency":2,"nodes":[
+            {"id":"start","agent":"build","prompt":"p"},
+            {"id":"a","agent":"build","prompt":"p","for_each":[1,2,3,4]},
+            {"id":"b","agent":"build","prompt":"p","for_each":[1,2,3,4]}],
+            "edges":[["start","a"],["start","b"]]}),
+            &factory,
+        )
+        .await;
+        assert_eq!(state.status, RunStatus::Completed);
+        assert_eq!(state.tasks_done, 9);
+        assert_eq!(factory.peak.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -1064,5 +803,35 @@ mod tests {
 
         assert_eq!(state.status, RunStatus::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graph_deadline_drains_owned_tools_and_leaves_the_incomplete_node_unpublished() {
+        let factory = Arc::new(crate::workflow::testutil::DrainingFactory::default());
+        let spec = serde_json::from_value(
+            json!({"timeout_secs":1,"nodes":[{"id":"a","agent":"build","prompt":"p"}]}),
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(RunState::default()));
+        let task = tokio::spawn(run(
+            spec,
+            factory.clone(),
+            "parent".into(),
+            Arc::new(AtomicBool::new(false)),
+            state.clone(),
+        ));
+        factory.entered.notified().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(2), factory.cleaning.notified())
+            .await
+            .expect("deadline must retain owned cleanup");
+        assert!(!task.is_finished());
+        factory.release.notify_one();
+        task.await.unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.status, RunStatus::TimedOut);
+        assert_eq!(state.tasks_attempted, 1);
+        assert!(state.nodes.is_empty());
+        assert!(factory.cleaned.load(Ordering::SeqCst));
     }
 }

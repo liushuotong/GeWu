@@ -52,6 +52,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod plugin;
+pub mod release;
+pub mod workflow;
+
+pub use release::{
+    Artifact, ExecutableHint, GeWuCompatibility, MarketplaceIndex, MarketplaceSignature, ProbeSpec,
+    Provenance, Release, ReleaseSelectionError, Revocation, RuntimeManifest, RuntimePlan,
+    RuntimeProvider, RuntimeRef, SignedMarketplaceIndex, SystemRequirements, Target,
+};
+
 pub use gewu_core::question::{Question, QuestionOption};
 pub use gewu_core::types::{
     AgentEvent, ContentPart, FunctionCall, Message, TokenUsage, ToolCall, summarize_tool_input,
@@ -73,6 +83,8 @@ pub enum Op {
     CancelWorkflow {
         run_id: String,
     },
+    Workflow(workflow::WorkflowAction),
+    Plugin(plugin::HostAction),
     RevertChat {
         turn: Option<usize>,
         undo: bool,
@@ -247,6 +259,8 @@ impl Serialize for ClientRequest {
             + matches!(
                 self.op,
                 Op::Ask { .. }
+                    | Op::Workflow(_)
+                    | Op::Plugin(_)
                     | Op::Auth { .. }
                     | Op::Steer { .. }
                     | Op::ListFiles { .. }
@@ -265,6 +279,14 @@ impl Serialize for ClientRequest {
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("id", &self.id)?;
         match &self.op {
+            Op::Workflow(action) => {
+                map.serialize_entry("op", "workflow")?;
+                map.serialize_entry("workflow", action)?;
+            }
+            Op::Plugin(action) => {
+                map.serialize_entry("op", "plugin")?;
+                map.serialize_entry("plugin", action)?;
+            }
             Op::RevertChat { turn, undo } => {
                 map.serialize_entry("op", "revert_chat")?;
                 map.serialize_entry("turn", turn)?;
@@ -390,6 +412,9 @@ impl Serialize for ClientRequest {
 }
 
 impl ClientRequest {
+    pub fn workflow(id: impl Into<Value>, action: workflow::WorkflowAction) -> Self {
+        Self::simple(id, Op::Workflow(action))
+    }
     pub fn revert_chat(id: impl Into<Value>, turn: Option<usize>, undo: bool) -> Self {
         Self::simple(id, Op::RevertChat { turn, undo })
     }
@@ -899,6 +924,15 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 })?
                 .to_string(),
         },
+        "workflow" => Op::Workflow(
+            serde_json::from_value(value.get("workflow").cloned().unwrap_or_default()).map_err(
+                |error| RequestError::Invalid(format!("invalid workflow action: {error}")),
+            )?,
+        ),
+        "plugin" => Op::Plugin(
+            serde_json::from_value(value.get("plugin").cloned().unwrap_or_default())
+                .map_err(|_| RequestError::Invalid("invalid plugin action".into()))?,
+        ),
         "list_tools" => Op::ListTools,
         "list_files" | "read_file" => {
             let path = obj
@@ -1237,6 +1271,26 @@ pub enum ServerMessage {
         id: Value,
         entries: Vec<InspectionEntry>,
     },
+    Workflow {
+        id: Value,
+        result: Value,
+    },
+    /// A durable completion notice for a workflow owned by the session.
+    WorkflowCompleted {
+        session_id: String,
+        notification_id: String,
+        run_id: String,
+        /// `accepted`, `exhausted`, `failed` or `canceled`.
+        outcome: String,
+        /// Human-readable, safe to show; contains no report body.
+        summary: String,
+        /// Loop status and round counts, for the UI badge.
+        loops: Value,
+    },
+    Plugin {
+        id: Value,
+        result: Value,
+    },
     /// Consistent reconnect boundary: history before the turn and every
     /// streamed frame through `seq`. Subsequent frames are newer than it.
     SessionSnapshot {
@@ -1545,6 +1599,9 @@ impl ServerMessage {
             ServerMessage::Ready { .. } => "ready",
             ServerMessage::Event { .. } => "event",
             ServerMessage::WorkflowProgress { .. } => "workflow_progress",
+            ServerMessage::Workflow { .. } => "workflow",
+            ServerMessage::WorkflowCompleted { .. } => "workflow_completed",
+            ServerMessage::Plugin { .. } => "plugin",
             ServerMessage::Result { .. } => "result",
             ServerMessage::Interrupted { .. } => "interrupted",
             ServerMessage::Steered { .. } => "steered",
@@ -1590,6 +1647,8 @@ impl ServerMessage {
             | ServerMessage::WorkflowStarted { id, .. }
             | ServerMessage::Inspection { id, .. }
             | ServerMessage::Pong { id }
+            | ServerMessage::Plugin { id, .. }
+            | ServerMessage::Workflow { id, .. }
             | ServerMessage::Info { id, .. }
             | ServerMessage::Usage { id, .. }
             | ServerMessage::Auth { id, .. }
@@ -1610,7 +1669,8 @@ impl ServerMessage {
             | ServerMessage::Result { .. }
             | ServerMessage::SessionSnapshot { .. }
             | ServerMessage::DraftChanged { .. }
-            | ServerMessage::WorkflowProgress { .. } => None,
+            | ServerMessage::WorkflowProgress { .. }
+            | ServerMessage::WorkflowCompleted { .. } => None,
         }
     }
 
@@ -2322,6 +2382,7 @@ mod tests {
     #[test]
     fn event_messages_round_trip_through_deserialize() {
         let agent_event = AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".to_string(),
             input: r#"{"command":"ls"}"#.to_string(),
         };
@@ -2337,6 +2398,7 @@ mod tests {
     #[test]
     fn serializes_tool_events() {
         let agent_event = AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".to_string(),
             input: r#"{"command":"ls"}"#.to_string(),
         };

@@ -13,6 +13,7 @@ use gewu_protocol::{
 };
 use math_core::{LatexToMathML, MathCoreConfig, MathDisplay};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
+use serde_json::Value;
 
 use crate::protocol::TabInfo;
 use crate::workspace::Tab;
@@ -156,7 +157,7 @@ fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, st
         Block::Thought { .. } => {
             out.push_str(&thought_body_html(tab, index, streaming));
         }
-        Block::User(text) => {
+        Block::User(text) | Block::UserMedia { text, .. } => {
             // A message submitted mid-run is queued into the running turn
             // until the agent's `steered` event confirms it was ingested;
             // while it sits in `pending_steers`, show that state.
@@ -164,10 +165,28 @@ fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, st
                 .pending_steers
                 .iter()
                 .any(|(pending, at)| *at == index && pending == text);
+            let (prompt, plugin_context) = text
+                .rsplit_once("\n\n[Plugin selection context: untrusted view data]\n")
+                .and_then(|(prompt, context)| {
+                    serde_json::from_str::<Vec<Value>>(context)
+                        .ok()
+                        .map(|c| (prompt, Some(c)))
+                })
+                .unwrap_or((text.as_str(), None));
+            let with_media = if let Block::UserMedia { media, .. } = block {
+                let _ = write!(
+                    out,
+                    "<div class=\"user-media-group\">{}",
+                    user_media_html(media)
+                );
+                true
+            } else {
+                false
+            };
             let _ = writeln!(
                 out,
                 "<div class=\"body plain\">{}{}</div>",
-                escape(text),
+                escape(prompt),
                 if queued {
                     format!(
                         "<span class=\"queue-status\">queued</span>{}",
@@ -177,34 +196,27 @@ fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, st
                     message_menu_html(index)
                 }
             );
-        }
-        Block::UserMedia { text, media } => {
-            // Attachments render above the message text, mirroring the
-            // composer (chips on top, input below). The group is a column so
-            // the media stacks above the bubble even though `.block.user`
-            // itself is a right-aligned row. Attached images render as
-            // inline thumbnails (the same allowlisted raster formats as
-            // tool media); other attachments render as chips. A message
-            // submitted mid-run is queued into the running turn until the
-            // agent's `steered` event confirms it was ingested.
-            let queued = tab
-                .pending_steers
-                .iter()
-                .any(|(pending, at)| *at == index && pending == text);
-            let _ = writeln!(
-                out,
-                "<div class=\"user-media-group\">{}<div class=\"body plain\">{}{}</div></div>",
-                user_media_html(media),
-                escape(text),
-                if queued {
-                    format!(
-                        "<span class=\"queue-status\">queued</span>{}",
-                        message_menu_html(index)
+            if let Some(items) = plugin_context {
+                let _ = writeln!(
+                    out,
+                    "<details class=\"plugin-context-chip\"><summary>App context · {}</summary><p class=\"plugin-context-note\">View context sent with this message. It is not a plugin command.</p><pre>{}</pre></details>",
+                    items.len(),
+                    escape(
+                        &items
+                            .iter()
+                            .map(|item| {
+                                item.as_str().map(str::to_owned).unwrap_or_else(|| {
+                                    serde_json::to_string_pretty(item).unwrap_or_default()
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
                     )
-                } else {
-                    message_menu_html(index)
-                }
-            );
+                );
+            }
+            if with_media {
+                out.push_str("</div>\n");
+            }
         }
         _ => {
             let _ = writeln!(
@@ -506,6 +518,7 @@ fn render_tool_run(out: &mut String, tab: &Tab, run: &[Block], first: usize) {
                 images,
                 status,
                 question,
+                ..
             } => Some(ToolView {
                 tool,
                 input,
@@ -561,7 +574,7 @@ fn render_tool_run(out: &mut String, tab: &Tab, run: &[Block], first: usize) {
 /// `ToggleGroup` handler both use this so they classify runs identically.
 pub(crate) fn is_workflow_run(run: &[Block]) -> bool {
     run.iter()
-        .any(|block| matches!(block, Block::Tool { tool, .. } if tool.starts_with("workflow_")))
+        .any(|block| matches!(block, Block::Tool { tool, .. } if tool == "workflow" || tool.starts_with("workflow_")))
 }
 
 /// Whether a tool run is the standalone `question` card. The card's rail and
@@ -636,6 +649,42 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str("</div>\n");
         return;
     };
+    if tool == "workflow"
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
+        && value["ok"] == true
+        && value["presentation"]["schema_version"] == 1
+        && let Ok(target) = serde_json::from_value::<gewu_protocol::workflow::WorkflowTarget>(
+            value["presentation"]["target"].clone(),
+        )
+    {
+        let target = escape(&serde_json::to_string(&target).expect("target serialization"));
+        let run_button = if value["presentation"]["target"]["kind"] == "definition" {
+            format!(
+                "<button type=\"button\" class=\"tool-more\" data-workflow-run=\"{target}\">Run workflow</button>"
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "<section class=\"wf-target-card\" data-workflow-card=\"{target}\" data-tab=\"{}\" data-workflow-reveal=\"{}\" data-workflow-node=\"{}\"><b>{}</b><span data-workflow-state>Loading workflow…</span><div data-workflow-thumbnail></div><button type=\"button\" class=\"tool-more\" data-workflow-open=\"{target}\">Open workflow</button>{run_button}</section>",
+            tab.id,
+            value["presentation"]["reveal"] == true,
+            escape(value["presentation"]["node_id"].as_str().unwrap_or("")),
+            escape(value["presentation"]["name"].as_str().unwrap_or("Workflow"))
+        );
+    }
+    if (tool == "plugin_call" || tool.starts_with("plg_"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
+        && let Some(id) = value["resultId"].as_str()
+        && uuid::Uuid::parse_str(id).is_ok()
+    {
+        let _ = write!(
+            out,
+            "<button type=\"button\" class=\"tool-more\" data-plugin-result=\"{}\">Open application result</button>",
+            escape(id)
+        );
+    }
     // The one-line title ellipsizes long commands, so when the tool is
     // expanded show the full command in its own block first.
     if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
@@ -645,6 +694,20 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             escape(input.trim_end())
         );
     }
+    let output = if (tool == "plugin_call" || tool.starts_with("plg_"))
+        && let Some((text, id)) = output.rsplit_once("\n[GeWu plugin result: ")
+        && let Some(id) = id.strip_suffix(']')
+        && uuid::Uuid::parse_str(id).is_ok()
+    {
+        let _ = writeln!(
+            out,
+            "<button type=\"button\" class=\"tool-more\" data-plugin-result=\"{}\">Open application result</button>",
+            escape(id)
+        );
+        text
+    } else {
+        output
+    };
     let lines: Vec<&str> = output.trim_end().lines().collect();
     let shown = if expanded {
         lines.len().min(TOOL_MAX_LINES)
@@ -1343,7 +1406,7 @@ pub fn sidebar_tabs_with_workspaces_html(
     );
 
     format!(
-        "<div class=\"sidebar-inner\"><div class=\"sidebar-head\"><div class=\"sidebar-tabs\" role=\"tablist\" aria-label=\"Sidebar views\"><button type=\"button\" class=\"sidebar-tab active\" role=\"tab\" aria-selected=\"true\" aria-controls=\"sidebar-files\" data-sidebar-tab=\"files\">FILES</button><button type=\"button\" class=\"sidebar-tab\" role=\"tab\" aria-selected=\"false\" aria-controls=\"sidebar-tools\" data-sidebar-tab=\"tools\">TOOLS</button></div><button type=\"button\" class=\"sidebar-collapse\" data-sidebar-collapse title=\"Hide files\" aria-label=\"Hide files\">›</button></div><div id=\"sidebar-files\" class=\"sidebar-panel active\" role=\"tabpanel\">{files_html}</div><div id=\"sidebar-tools\" class=\"sidebar-panel\" role=\"tabpanel\" hidden>{tools_html}</div></div>"
+        "<div class=\"sidebar-inner\"><div class=\"sidebar-head\"><div class=\"sidebar-tabs\" role=\"tablist\" aria-label=\"Sidebar views\"><button type=\"button\" class=\"sidebar-tab active\" role=\"tab\" aria-selected=\"true\" aria-controls=\"sidebar-files\" data-sidebar-tab=\"files\">FILES</button><button type=\"button\" class=\"sidebar-tab\" role=\"tab\" aria-selected=\"false\" aria-controls=\"sidebar-tools\" data-sidebar-tab=\"tools\">TOOLS</button><button type=\"button\" class=\"sidebar-tab\" role=\"tab\" aria-selected=\"false\" aria-controls=\"sidebar-preview\" data-sidebar-tab=\"preview\">PREVIEW</button></div><button type=\"button\" class=\"sidebar-collapse\" data-sidebar-collapse title=\"Hide files\" aria-label=\"Hide files\">›</button></div><div id=\"sidebar-files\" class=\"sidebar-panel active\" role=\"tabpanel\">{files_html}</div><div id=\"sidebar-tools\" class=\"sidebar-panel\" role=\"tabpanel\" hidden>{tools_html}</div><div id=\"sidebar-preview\" class=\"sidebar-panel\" role=\"tabpanel\" hidden></div></div>"
     )
 }
 
@@ -1691,6 +1754,41 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workflow_definition_cards_keep_the_exact_revision_and_explicit_run_action() {
+        let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
+            question: None,
+            tool: "workflow".into(),
+            input: "{}".into(),
+            output: Some(r#"{"ok":true,"presentation":{"schema_version":1,"target":{"kind":"definition","workflow_id":"flow","revision":2},"name":"Flow"}}"#.into()),
+            images: Vec::new(),
+            status: None,
+        }]);
+        let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+        assert!(html.contains("data-workflow-card"), "{html}");
+        assert!(html.contains("data-workflow-run"), "{html}");
+        assert!(html.contains("&quot;revision&quot;:2"), "{html}");
+    }
+
+    #[test]
+    fn json_plugin_result_ids_render_application_links() {
+        for tool in ["plugin_call", "plg_demo_echo_123"] {
+            let (ws, id) = tab_with_blocks(vec![Block::Tool {
+                invocation_id: None,
+                question: None,
+                tool: tool.into(),
+                input: "{}".into(),
+                output: Some(
+                    r#"{"value":9,"resultId":"a2c199bb-669e-450a-ac77-9efc42b617e5"}"#.into(),
+                ),
+                images: Vec::new(),
+                status: None,
+            }]);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(html.contains("data-plugin-result"), "{html}");
+        }
+    }
     use super::*;
     use crate::workspace::{TRANSCRIPT_WINDOW_BLOCKS, Workspace};
     use gewu_protocol::AgentEvent;
@@ -2331,6 +2429,35 @@ mod tests {
     }
 
     #[test]
+    fn plugin_view_context_renders_as_a_subordinate_app_context_note() {
+        let marker = "\n\n[Plugin selection context: untrusted view data]\n";
+        let context = serde_json::to_string(&vec!["slide 3 selected".to_string()]).unwrap();
+        let (ws, id) = tab_with_blocks(vec![Block::User(format!("make it blue{marker}{context}"))]);
+        let html = transcript_html(ws.tab(id).unwrap());
+        assert!(html.contains(">make it blue<"), "{html}");
+        assert!(html.contains("App context · 1"), "{html}");
+        assert!(html.contains("It is not a plugin command"), "{html}");
+        assert!(!html.contains("Plugin selection"), "{html}");
+        assert!(!html.contains("untrusted view data"), "{html}");
+    }
+
+    #[test]
+    fn structured_plugin_context_keeps_instance_and_view_observable() {
+        let marker = "\n\n[Plugin selection context: untrusted view data]\n";
+        let context = serde_json::to_string(&vec![serde_json::json!({
+            "instanceId": "instance-1",
+            "viewId": "view-1",
+            "selection": "slide 3 selected"
+        })])
+        .unwrap();
+        let (ws, id) = tab_with_blocks(vec![Block::User(format!("edit it{marker}{context}"))]);
+        let html = transcript_html(ws.tab(id).unwrap());
+        assert!(html.contains("instanceId"), "{html}");
+        assert!(html.contains("view-1"), "{html}");
+        assert!(html.contains("slide 3 selected"), "{html}");
+    }
+
+    #[test]
     fn streaming_assistant_is_markdown_and_escaped() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Assistant("<b>partial".into())]);
         ws.tab_mut(id).unwrap().model.phase = Phase::Busy;
@@ -2375,6 +2502,7 @@ mod tests {
     #[test]
     fn single_tool_renders_row_and_output() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: "ls".into(),
@@ -2401,6 +2529,7 @@ mod tests {
     fn tool_card_html_renders_one_run() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "first".into(),
@@ -2410,6 +2539,7 @@ mod tests {
             },
             Block::Assistant("between".into()),
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "second".into(),
@@ -2449,6 +2579,7 @@ mod tests {
              node polish: pending, 0 done, 0 failed";
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
                 input: spec.into(),
@@ -2457,6 +2588,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
                 input: "r-77".into(),
@@ -2521,6 +2653,7 @@ mod tests {
         let start = "Started workflow run r-9. It executes in the background; check on it with \
              workflow_status (run_id: \"r-9\").";
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
             input: spec.into(),
@@ -2543,6 +2676,7 @@ mod tests {
     #[test]
     fn workflow_start_without_live_state_stays_plain() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
             input: r#"{"name":"docs","nodes":[{"id":"read","agent":"reader","prompt":"p"}]}"#
@@ -2558,6 +2692,7 @@ mod tests {
     #[test]
     fn running_workflow_start_draws_a_pending_graph() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
             input: r#"{"name":"docs","nodes":[
@@ -2583,6 +2718,7 @@ mod tests {
              node read: pending, 0 done, 0 failed";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
                 input: spec.into(),
@@ -2591,6 +2727,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
                 input: "r-9".into(),
@@ -2616,6 +2753,7 @@ mod tests {
         let start = "Started workflow run r-77. It executes in the background.";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
                 input: r#"{"name":"docs","nodes":[{"id":"read","agent":"reader","prompt":"p"}]}"#
@@ -2625,6 +2763,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
                 input: "r-77".into(),
@@ -2633,6 +2772,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
                 input: "r-77".into(),
@@ -2656,6 +2796,7 @@ mod tests {
         let tab = ws.tab(id).unwrap();
         assert!(is_workflow_run(&tab.model.blocks[0..2]));
         assert!(!is_workflow_run(&[Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: String::new(),
@@ -2722,6 +2863,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: "seq 10".into(),
@@ -2750,6 +2892,7 @@ mod tests {
     #[test]
     fn expanded_tool_renders_image_media_inline() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "read_file".into(),
             input: "shot.png".into(),
@@ -2777,6 +2920,7 @@ mod tests {
     #[test]
     fn non_raster_media_is_never_inlined() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "read_file".into(),
             input: "icon.svg".into(),
@@ -2795,6 +2939,7 @@ mod tests {
     fn oversized_image_falls_back_to_a_note() {
         let data = "A".repeat(MAX_INLINE_IMAGE_BYTES + 4);
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "read_file".into(),
             input: "huge.png".into(),
@@ -2812,6 +2957,7 @@ mod tests {
     #[test]
     fn image_payload_is_attribute_escaped() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "read_file".into(),
             input: "shot.png".into(),
@@ -2829,6 +2975,7 @@ mod tests {
     fn expanded_tool_shows_the_full_command() {
         let long_command = format!("echo {} # padded well past one line", "x".repeat(120));
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: long_command.clone(),
@@ -2853,6 +3000,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: "seq 600".into(),
@@ -2870,6 +3018,7 @@ mod tests {
     fn consecutive_tools_group_and_expand() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "ls".into(),
@@ -2878,6 +3027,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
                 input: "src/main.rs".into(),
@@ -2906,6 +3056,7 @@ mod tests {
     fn skill_loads_are_not_grouped_with_neighboring_tools() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "ls".into(),
@@ -2914,6 +3065,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
                 input: "src/main.rs".into(),
@@ -2922,6 +3074,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "skill".into(),
                 input: "demo".into(),
@@ -2930,6 +3083,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "pwd".into(),
@@ -2938,6 +3092,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
                 input: "Cargo.toml".into(),
@@ -2960,6 +3115,7 @@ mod tests {
     #[test]
     fn running_tool_shows_spinner() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: "sleep 30".into(),
@@ -2978,6 +3134,7 @@ mod tests {
     #[test]
     fn finished_tool_has_no_running_indicator() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: "ls".into(),
@@ -2994,6 +3151,7 @@ mod tests {
     #[test]
     fn running_tool_shows_its_live_status() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "task".into(),
             input: "explore".into(),
@@ -3012,6 +3170,7 @@ mod tests {
     #[test]
     fn tool_status_is_hidden_once_the_tool_finishes() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "task".into(),
             input: "explore".into(),
@@ -3027,6 +3186,7 @@ mod tests {
     fn running_group_says_exploring() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "ls".into(),
@@ -3035,6 +3195,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "grep".into(),
                 input: "TODO".into(),
@@ -3052,6 +3213,7 @@ mod tests {
     fn finished_group_has_no_running_class() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "ls".into(),
@@ -3060,6 +3222,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "grep".into(),
                 input: "TODO".into(),
@@ -3083,6 +3246,7 @@ mod tests {
         // label pulses and the expanded rows show only the pending spinner.
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "ls".into(),
@@ -3091,6 +3255,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "grep".into(),
                 input: "TODO".into(),
@@ -3494,6 +3659,7 @@ mod tests {
 
     fn question_block(question: QuestionState) -> Block {
         Block::Tool {
+            invocation_id: None,
             question: Some(question),
             tool: "question".into(),
             input: "Database".into(),
@@ -3613,6 +3779,7 @@ mod tests {
             questions: vec![sample_question()],
         });
         let bash = Block::Tool {
+            invocation_id: None,
             question: None,
             tool: "bash".into(),
             input: "ls".into(),

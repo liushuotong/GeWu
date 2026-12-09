@@ -78,6 +78,7 @@ pub enum Block {
     /// A tool invocation (start; finished output appended when known).
     Tool {
         tool: String,
+        invocation_id: Option<String>,
         /// Rendered input summary (e.g. the bash command).
         input: String,
         output: Option<String>,
@@ -238,10 +239,15 @@ impl SessionModel {
                 }
                 Some(idx)
             }
-            AgentEvent::ToolStart { tool, input } => {
+            AgentEvent::ToolStart {
+                tool,
+                input,
+                invocation_id,
+            } => {
                 self.end_thought();
                 self.blocks.push(Block::Tool {
                     tool: tool.clone(),
+                    invocation_id: invocation_id.clone(),
                     input: summarize_tool_input(tool, input),
                     output: None,
                     images: Vec::new(),
@@ -250,8 +256,24 @@ impl SessionModel {
                 });
                 Some(self.blocks.len() - 1)
             }
-            AgentEvent::ToolProgress { tool, message } => {
-                self.set_tool_status(Some(tool), Some(message.clone()))
+            AgentEvent::ToolProgress {
+                tool,
+                message,
+                invocation_id,
+            } => {
+                if let Some(id) = invocation_id {
+                    let index = self.open_invocation(id)?;
+                    let Block::Tool { status, .. } = &mut self.blocks[index] else {
+                        unreachable!()
+                    };
+                    if status.as_ref() == Some(message) {
+                        return None;
+                    }
+                    *status = Some(message.clone());
+                    Some(index)
+                } else {
+                    self.set_tool_status(Some(tool), Some(message.clone()))
+                }
             }
             AgentEvent::QuestionAsked {
                 request_id,
@@ -261,15 +283,43 @@ impl SessionModel {
                 request_id,
                 answers,
             } => self.resolve_question(request_id, answers.clone()),
-            AgentEvent::ToolFinish { tool, output, .. } => {
-                self.set_tool_status(Some(tool), None);
+            AgentEvent::ToolFinish {
+                tool,
+                output,
+                invocation_id,
+                ..
+            } => {
                 let (text, images) = tool_media(output);
-                let images = match self.fill_open_tool(Some(tool), &text, images) {
-                    Ok(index) => return Some(index),
-                    Err(images) => images,
+                let images = if let Some(id) = invocation_id {
+                    if let Some(index) = self.open_invocation(id) {
+                        let Block::Tool {
+                            output,
+                            images: current,
+                            status,
+                            ..
+                        } = &mut self.blocks[index]
+                        else {
+                            unreachable!()
+                        };
+                        *output = Some(tool_output(&text));
+                        *current = images;
+                        *status = None;
+                        return Some(index);
+                    }
+                    if self.blocks.iter().any(|block| matches!(block, Block::Tool { invocation_id: Some(other), .. } if other == id)) {
+                        return None; // A repeated finish must not fill a different card.
+                    }
+                    images
+                } else {
+                    self.set_tool_status(Some(tool), None);
+                    match self.fill_open_tool(Some(tool), &text, images) {
+                        Ok(index) => return Some(index),
+                        Err(images) => images,
+                    }
                 };
                 self.blocks.push(Block::Tool {
                     tool: tool.clone(),
+                    invocation_id: invocation_id.clone(),
                     input: String::new(),
                     output: Some(text),
                     images,
@@ -292,6 +342,13 @@ impl SessionModel {
                 self.end_thought();
                 self.blocks.push(Block::Error(error.clone()));
                 Some(self.blocks.len() - 1)
+            }
+            AgentEvent::Cancelled { reason } => {
+                // Cancelling is not a failure: close the open thought and
+                // leave the transcript without inventing an error.
+                self.end_thought();
+                self.status = Some(reason.clone());
+                None
             }
             AgentEvent::Steered { text } => {
                 // A user message injected mid-run renders like any other
@@ -400,6 +457,7 @@ impl SessionModel {
                 }
                 for call in tool_calls.iter().flatten() {
                     self.blocks.push(Block::Tool {
+                        invocation_id: None,
                         tool: call.function.name.clone(),
                         input: summarize_tool_input(&call.function.name, &call.function.arguments),
                         output: None,
@@ -411,6 +469,7 @@ impl SessionModel {
             }
             Message::Tool {
                 tool_name,
+                invocation_id,
                 content,
                 media,
                 ..
@@ -424,15 +483,24 @@ impl SessionModel {
                 } else {
                     images
                 };
-                if let Err(images) = self.fill_open_tool(tool_name.as_deref(), &output, images) {
-                    self.blocks.push(Block::Tool {
+                match self.fill_open_tool(tool_name.as_deref(), &output, images) {
+                    Ok(index) => {
+                        if let Block::Tool {
+                            invocation_id: id, ..
+                        } = &mut self.blocks[index]
+                        {
+                            *id = invocation_id.clone();
+                        }
+                    }
+                    Err(images) => self.blocks.push(Block::Tool {
+                        invocation_id: invocation_id.clone(),
                         tool: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
                         input: String::new(),
                         output: Some(output),
                         images,
                         status: None,
                         question: None,
-                    });
+                    }),
                 }
             }
         }
@@ -447,6 +515,14 @@ impl SessionModel {
         for message in messages {
             self.apply_message(message);
         }
+    }
+
+    fn open_invocation(&self, id: &str) -> Option<usize> {
+        self.blocks.iter().position(|block| {
+            matches!(block, Block::Tool {
+            invocation_id: Some(other), output: None, ..
+        } if other == id)
+        })
     }
 
     /// Fill the first still-open tool block matching the name (FIFO, with
@@ -912,10 +988,12 @@ mod tests {
     fn tool_start_then_finish_fills_output() {
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".into(),
             input: r#"{"command":"ls"}"#.into(),
         });
         let _ = m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "bash".into(),
             title: String::new(),
             output: "file.rs".into(),
@@ -924,6 +1002,7 @@ mod tests {
         assert_eq!(
             m.blocks,
             vec![Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "ls".into(),
@@ -951,6 +1030,7 @@ mod tests {
     fn question_events_attach_to_the_question_card_and_resolve() {
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "question".into(),
             input: r#"{"questions":[{"question":"Which database?","header":"Database"}]}"#.into(),
         });
@@ -988,6 +1068,7 @@ mod tests {
 
         // The tool result still lands in the same card.
         let _ = m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "question".into(),
             title: "question".into(),
             output: "answered".into(),
@@ -1009,6 +1090,7 @@ mod tests {
         let mut m = model();
         for _ in 0..2 {
             let _ = m.apply_event(&AgentEvent::ToolStart {
+                invocation_id: None,
                 tool: "question".into(),
                 input: "{}".into(),
             });
@@ -1053,6 +1135,7 @@ mod tests {
     fn finishing_an_ask_settles_a_still_pending_question() {
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "question".into(),
             input: "{}".into(),
         });
@@ -1077,6 +1160,7 @@ mod tests {
         let mut m = model();
         for header in ["First", "Second"] {
             let _ = m.apply_event(&AgentEvent::ToolStart {
+                invocation_id: None,
                 tool: "question".into(),
                 input: format!(r#"{{"questions":[{{"question":"?","header":"{header}"}}]}}"#),
             });
@@ -1114,6 +1198,7 @@ mod tests {
     fn finishing_an_ask_closes_a_question_announced_without_a_form() {
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "question".into(),
             input: r#"{"questions":[{"question":"?","header":"Stale"}]}"#.into(),
         });
@@ -1129,6 +1214,7 @@ mod tests {
 
         // A later turn's form attaches to its own card, not the stale one.
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "question".into(),
             input: r#"{"questions":[{"question":"?","header":"Fresh"}]}"#.into(),
         });
@@ -1153,6 +1239,7 @@ mod tests {
     fn dismissed_questions_keep_their_questions_for_the_summary() {
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "question".into(),
             input: "{}".into(),
         });
@@ -1180,6 +1267,7 @@ mod tests {
         // output must land in the original block, not in a duplicate.
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".into(),
             input: r#"{"command":"ls"}"#.into(),
         });
@@ -1187,6 +1275,7 @@ mod tests {
             text: "focus on tests".into(),
         });
         let affected = m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "bash".into(),
             title: String::new(),
             output: "file.rs".into(),
@@ -1199,6 +1288,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "bash".into(),
                 input: "ls".into(),
@@ -1215,6 +1305,7 @@ mod tests {
         let mut m = model();
         for _ in 0..2 {
             let _ = m.apply_event(&AgentEvent::ToolStart {
+                invocation_id: None,
                 tool: "bash".into(),
                 input: "{}".into(),
             });
@@ -1222,6 +1313,7 @@ mod tests {
         let _ = m.apply_event(&AgentEvent::Steered { text: "go".into() });
         assert_eq!(
             m.apply_event(&AgentEvent::ToolFinish {
+                invocation_id: None,
                 tool: "bash".into(),
                 title: String::new(),
                 output: "first".into(),
@@ -1231,6 +1323,7 @@ mod tests {
         );
         assert_eq!(
             m.apply_event(&AgentEvent::ToolFinish {
+                invocation_id: None,
                 tool: "bash".into(),
                 title: String::new(),
                 output: "second".into(),
@@ -1261,10 +1354,12 @@ mod tests {
             .join("\n");
         assert!(output.len() > 400);
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".into(),
             input: r#"{"command":"seq 60"}"#.into(),
         });
         let _ = m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "bash".into(),
             title: String::new(),
             output: output.clone(),
@@ -1288,10 +1383,12 @@ mod tests {
             delta: "let me check".into(),
         });
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".into(),
             input: "{}".into(),
         });
         let _ = m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "bash".into(),
             title: String::new(),
             output: "ok".into(),
@@ -1396,6 +1493,7 @@ mod tests {
         m.apply_event(&AgentEvent::ReasoningDelta { delta: "hm".into() });
 
         m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".into(),
             input: "{}".into(),
         });
@@ -1420,6 +1518,7 @@ mod tests {
         assert_eq!(m.take_collapsed(), None);
         assert_eq!(
             m.apply_event(&AgentEvent::ToolStart {
+                invocation_id: None,
                 tool: "bash".into(),
                 input: "{}".into(),
             }),
@@ -1428,6 +1527,7 @@ mod tests {
         assert_eq!(m.take_collapsed(), Some(1));
         // Taken once: the next event without a collapse reports nothing.
         m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "bash".into(),
             title: String::new(),
             output: "ok".into(),
@@ -1491,6 +1591,7 @@ mod tests {
         // ToolStart appends block 1; its ToolFinish fills it.
         assert_eq!(
             m.apply_event(&AgentEvent::ToolStart {
+                invocation_id: None,
                 tool: "bash".into(),
                 input: "{}".into(),
             }),
@@ -1498,6 +1599,7 @@ mod tests {
         );
         assert_eq!(
             m.apply_event(&AgentEvent::ToolFinish {
+                invocation_id: None,
                 tool: "bash".into(),
                 title: String::new(),
                 output: "ok".into(),
@@ -1519,6 +1621,7 @@ mod tests {
         // A second ToolStart appends into the same run (block 2).
         assert_eq!(
             m.apply_event(&AgentEvent::ToolStart {
+                invocation_id: None,
                 tool: "grep".into(),
                 input: "{}".into(),
             }),
@@ -1574,6 +1677,7 @@ mod tests {
                 }]),
             },
             Message::Tool {
+                invocation_id: None,
                 tool_call_id: "c1".into(),
                 tool_name: Some("bash".into()),
                 content: "a.rs".into(),
@@ -1587,6 +1691,7 @@ mod tests {
                 Block::User("list files".into()),
                 Block::Assistant("checking".into()),
                 Block::Tool {
+                    invocation_id: None,
                     question: None,
                     tool: "bash".into(),
                     input: "ls".into(),
@@ -1648,12 +1753,14 @@ mod tests {
             tool_calls: Some(vec![call("1", "read_file"), call("2", "bash")]),
         });
         m.apply_message(&Message::Tool {
+            invocation_id: None,
             tool_call_id: "1".into(),
             tool_name: Some("read_file".into()),
             content: "file".into(),
             media: vec![],
         });
         m.apply_message(&Message::Tool {
+            invocation_id: None,
             tool_call_id: "2".into(),
             tool_name: Some("bash".into()),
             content: "cmd".into(),
@@ -1663,6 +1770,7 @@ mod tests {
             m.blocks,
             vec![
                 Block::Tool {
+                    invocation_id: None,
                     question: None,
                     tool: "read_file".into(),
                     input: "{}".into(),
@@ -1671,6 +1779,7 @@ mod tests {
                     status: None,
                 },
                 Block::Tool {
+                    invocation_id: None,
                     question: None,
                     tool: "bash".into(),
                     input: "{}".into(),
@@ -1695,10 +1804,12 @@ mod tests {
     fn tool_finish_keeps_image_media_out_of_the_output_text() {
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "read_file".into(),
             input: r#"{"file_path":"shot.png"}"#.into(),
         });
         let _ = m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "read_file".into(),
             title: "read_file".into(),
             output: IMAGE_PAYLOAD.into(),
@@ -1708,6 +1819,7 @@ mod tests {
         assert_eq!(
             m.blocks,
             vec![Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
                 input: "shot.png".into(),
@@ -1740,6 +1852,7 @@ mod tests {
             }]),
         });
         m.apply_message(&Message::Tool {
+            invocation_id: None,
             tool_call_id: "c1".into(),
             tool_name: Some("read_file".into()),
             content: "Image read successfully".into(),
@@ -1749,6 +1862,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
                 input: "shot.png".into(),
@@ -1778,6 +1892,7 @@ mod tests {
         });
         // Sessions recorded before media was split out kept the payload here.
         m.apply_message(&Message::Tool {
+            invocation_id: None,
             tool_call_id: "c1".into(),
             tool_name: Some("read_file".into()),
             content: IMAGE_PAYLOAD.into(),
@@ -1795,10 +1910,12 @@ mod tests {
     fn non_media_tool_output_is_unchanged() {
         let mut m = model();
         let _ = m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "bash".into(),
             input: r#"{"command":"ls"}"#.into(),
         });
         let _ = m.apply_event(&AgentEvent::ToolFinish {
+            invocation_id: None,
             tool: "bash".into(),
             title: String::new(),
             output: r#"{"type":"media-ish"}"#.into(),
@@ -1815,11 +1932,13 @@ mod tests {
     fn tool_progress_updates_the_open_tool_block_in_place() {
         let mut m = model();
         m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "task".into(),
             input: r#"{"description":"explore","prompt":"p"}"#.into(),
         });
         assert_eq!(
             m.apply_event(&AgentEvent::ToolProgress {
+                invocation_id: None,
                 tool: "task".into(),
                 message: "1s — bash: ls".into(),
             }),
@@ -1828,6 +1947,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "task".into(),
                 input: "explore".into(),
@@ -1840,6 +1960,7 @@ mod tests {
         // A later update replaces the status; no new block appears.
         assert_eq!(
             m.apply_event(&AgentEvent::ToolProgress {
+                invocation_id: None,
                 tool: "task".into(),
                 message: "2s — read src/main.rs".into(),
             }),
@@ -1849,6 +1970,7 @@ mod tests {
         assert_eq!(
             m.blocks[0],
             Block::Tool {
+                invocation_id: None,
                 question: None,
                 tool: "task".into(),
                 input: "explore".into(),
@@ -1863,15 +1985,18 @@ mod tests {
     fn tool_finish_clears_the_status_and_progress_after_finish_is_ignored() {
         let mut m = model();
         m.apply_event(&AgentEvent::ToolStart {
+            invocation_id: None,
             tool: "task".into(),
             input: "{}".into(),
         });
         m.apply_event(&AgentEvent::ToolProgress {
+            invocation_id: None,
             tool: "task".into(),
             message: "1s — bash: ls".into(),
         });
         assert_eq!(
             m.apply_event(&AgentEvent::ToolFinish {
+                invocation_id: None,
                 tool: "task".into(),
                 title: String::new(),
                 output: "done".into(),
@@ -1891,6 +2016,7 @@ mod tests {
         // A stale progress event after the finish has no effect.
         assert_eq!(
             m.apply_event(&AgentEvent::ToolProgress {
+                invocation_id: None,
                 tool: "task".into(),
                 message: "late".into(),
             }),
@@ -1899,10 +2025,37 @@ mod tests {
     }
 
     #[test]
+    fn tool_invocation_ids_keep_parallel_calls_separate() {
+        let mut model = SessionModel::new();
+        for json in [
+            r#"{"type":"tool_start","tool":"task","input":"first","invocation_id":"a"}"#,
+            r#"{"type":"tool_start","tool":"task","input":"second","invocation_id":"b"}"#,
+            r#"{"type":"tool_progress","tool":"task","message":"second progress","invocation_id":"b"}"#,
+        ] {
+            model.apply_event(&serde_json::from_str(json).unwrap());
+        }
+        assert!(matches!(&model.blocks[0], Block::Tool { status: None, .. }));
+        assert!(
+            matches!(&model.blocks[1], Block::Tool { status: Some(s), .. } if s == "second progress")
+        );
+        for json in [
+            r#"{"type":"tool_finish","tool":"task","output":"second done","invocation_id":"b"}"#,
+            r#"{"type":"tool_progress","tool":"task","message":"late progress","invocation_id":"b"}"#,
+            r#"{"type":"tool_finish","tool":"task","output":"first done","invocation_id":"a"}"#,
+        ] {
+            model.apply_event(&serde_json::from_str(json).unwrap());
+        }
+        assert_eq!(model.blocks[0].text(), "first done");
+        assert_eq!(model.blocks[1].text(), "second done");
+        assert_eq!(model.blocks.len(), 2);
+    }
+
+    #[test]
     fn tool_progress_matches_open_tools_fifo_by_name() {
         let mut m = model();
         for _ in 0..2 {
             m.apply_event(&AgentEvent::ToolStart {
+                invocation_id: None,
                 tool: "task".into(),
                 input: "{}".into(),
             });
@@ -1910,6 +2063,7 @@ mod tests {
         // The first open task block gets the update.
         assert_eq!(
             m.apply_event(&AgentEvent::ToolProgress {
+                invocation_id: None,
                 tool: "task".into(),
                 message: "bash: ls".into(),
             }),

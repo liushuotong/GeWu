@@ -256,7 +256,9 @@ impl Tool for TaskTool {
                     AgentEvent::ContentDelta { delta } => {
                         result.push_str(&delta);
                     }
-                    AgentEvent::ToolStart { tool, input: args } => {
+                    AgentEvent::ToolStart {
+                        tool, input: args, ..
+                    } => {
                         let status = format!(
                             "{} — {}: {}",
                             format_elapsed(started_at.elapsed()),
@@ -604,7 +606,7 @@ mod tests {
 
         let mut statuses = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            if let AgentEvent::ToolProgress { tool, message } = event {
+            if let AgentEvent::ToolProgress { tool, message, .. } = event {
                 assert_eq!(tool, "task");
                 statuses.push(message);
             }

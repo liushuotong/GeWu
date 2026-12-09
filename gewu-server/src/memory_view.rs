@@ -113,6 +113,7 @@ fn format_message(message: &Message) -> (&'static str, String) {
             tool_name,
             content,
             media,
+            ..
         } => {
             let mut output = format!(
                 "{} [call: {}]\n{}",
@@ -273,6 +274,7 @@ mod tests {
             }]),
         };
         let tool = Message::Tool {
+            invocation_id: None,
             tool_call_id: "call-1".to_string(),
             tool_name: Some("websearch".to_string()),
             content: "result".to_string(),

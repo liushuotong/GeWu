@@ -106,7 +106,7 @@ impl Output {
                                 );
                                 return Ok(3);
                             }
-                            AgentEvent::ToolStart { tool, input } if !self.json => {
+                            AgentEvent::ToolStart { tool, input, .. } if !self.json => {
                                 eprintln!(
                                     "{tool}: {}",
                                     gewu_client::summarize_tool_input(&tool, &input)
@@ -123,7 +123,12 @@ impl Output {
     }
 }
 
-pub async fn exec(args: ExecArgs, common: &CommonArgs, token: Option<String>) -> u8 {
+pub async fn exec(
+    args: ExecArgs,
+    common: &CommonArgs,
+    token: Option<String>,
+    host_version: &str,
+) -> u8 {
     let mut output = Output {
         json: args.json,
         session: None,
@@ -131,7 +136,7 @@ pub async fn exec(args: ExecArgs, common: &CommonArgs, token: Option<String>) ->
     let result = async {
         let prompt = prompt(args.prompt)?;
         gewu_server::bootstrap::init_tracing_with_writer(&common.log_level, std::io::stderr)?;
-        let endpoint = Endpoint::open(args.server, token, common).await?;
+        let endpoint = Endpoint::open(args.server, token, common, host_version).await?;
         let run = async {
             let client = endpoint.connect().await?;
             let result = output.turn(&client, prompt, &common.agent).await;

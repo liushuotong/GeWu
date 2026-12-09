@@ -4,6 +4,8 @@
 // applies snapshots/deltas, and forwards user actions. Model-authored text is
 // inserted with textContent, never innerHTML.
 
+import {panelHost} from './panels.mjs';
+
 (() => {
   "use strict";
 
@@ -38,6 +40,8 @@
     filePreview: document.getElementById("file-preview"),
     fileMenu: document.getElementById("file-menu"),
     workflowZoom: document.getElementById("workflow-zoom"),
+    pluginHost: document.getElementById("plugin-host"),
+    sidebarResizer: document.getElementById("sidebar-resizer"),
   };
 
   const state = {
@@ -64,6 +68,7 @@
     workflowZoom: { runId: null, scale: 1, x: 0, y: 0 },
     fileMenu: { path: null, entry: null },
     previewWindow: null,
+    sidebarTab: "files",
     // Files attached to the next ask: {name, mime_type, data?|path?} with
     // base64 `data` for inline media or a workspace-relative `path` for
     // uploaded references.
@@ -126,6 +131,7 @@
   }
 
   function setSidebarOpen(open, remember) {
+    if (!open) setCanvasFocus(false);
     el.app.classList.toggle("sidebar-collapsed", !open);
     el.filesExpand.setAttribute("aria-expanded", String(open));
     if (!remember) return;
@@ -134,6 +140,80 @@
     } catch {
       // The state still applies to this page.
     }
+  }
+
+  const PANEL_WIDTH_KEY = "gewu-gui-panel-width";
+  const PANEL_MIN = 240;
+  const PANEL_APP_MIN = 720;
+
+  // The dock can never eat the composer: the transcript keeps its own room,
+  // and hiding the sessions sidebar gives the dock what it frees.
+  const TRANSCRIPT_MIN = 320;
+
+  function panelWidthMax() {
+    const sessions = parseFloat(getComputedStyle(el.app).getPropertyValue("--session-sidebar-width")) || 0;
+    return Math.max(PANEL_MIN, Math.round(window.innerWidth - sessions - TRANSCRIPT_MIN));
+  }
+
+  function setPanelWidth(px, remember) {
+    if (el.app.classList.contains('canvas-focus')) {
+      setCanvasChatWidth(px, remember);
+      return;
+    }
+    const width = Math.min(Math.max(PANEL_MIN, Math.round(px)), panelWidthMax());
+    el.app.style.setProperty("--panel-width", `${width}px`);
+    el.sidebarResizer.setAttribute('aria-valuemin', String(PANEL_MIN));
+    el.sidebarResizer.setAttribute('aria-valuemax', String(panelWidthMax()));
+    el.sidebarResizer.setAttribute('aria-valuenow', String(width));
+    if (!remember) return;
+    try {
+      localStorage.setItem(PANEL_WIDTH_KEY, String(width));
+    } catch {
+      // The width still applies to this page.
+    }
+  }
+
+  function loadPanelWidth() {
+    const saved = Number(localStorage.getItem(PANEL_WIDTH_KEY));
+    return Number.isFinite(saved) && saved >= PANEL_MIN ? saved : 240;
+  }
+
+  function installSidebarResizer() {
+    setPanelWidth(loadPanelWidth(), false);
+    const handle = el.sidebarResizer;
+    if (!handle) return;
+    let startX = 0;
+    let startWidth = 0;
+    const move = (event) => {
+      setPanelWidth(startWidth + (startX - event.clientX), false);
+    };
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+      handle.classList.remove("dragging");
+      el.app.classList.remove("resizing");
+      setPanelWidth(el.app.classList.contains('canvas-focus') ? el.transcript.getBoundingClientRect().width : parseFloat(getComputedStyle(el.app).getPropertyValue("--panel-width")) || 420, true);
+    };
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      startX = event.clientX;
+      startWidth = el.app.classList.contains('canvas-focus') ? el.transcript.getBoundingClientRect().width : el.sidebar.getBoundingClientRect().width;
+      handle.classList.add("dragging");
+      el.app.classList.add("resizing");
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", stop, {once: true});
+    });
+    handle.addEventListener('pointercancel', stop);
+    handle.addEventListener('lostpointercapture', () => { if (handle.classList.contains('dragging')) stop(); });
+    handle.addEventListener("keydown", (event) => {
+      const current = el.app.classList.contains('canvas-focus') ? el.transcript.getBoundingClientRect().width : el.sidebar.getBoundingClientRect().width;
+      if (event.key === "ArrowLeft") setPanelWidth(current + 24, true);
+      else if (event.key === "ArrowRight") setPanelWidth(current - 24, true);
+      else return;
+      event.preventDefault();
+    });
   }
 
   function setSessionsOpen(open, remember) {
@@ -235,6 +315,7 @@
   });
 
   window.matchMedia("(max-width: 800px)").addEventListener("change", (event) => {
+    if (el.app.classList.contains('canvas-focus')) return;
     if (!event.matches) return;
     setSessionsOpen(false, false);
     setSidebarOpen(false, false);
@@ -285,6 +366,8 @@
       if (state.ws !== ws) return;
       state.connected = true;
       state.ready = false;
+      for (const entry of pluginPending.values()) entry.reject(Error('Disconnected'));
+      pluginPending.clear();
       state.attempt = 0;
       state.follow.clear();
       state.loadingEarlier = false;
@@ -503,6 +586,165 @@
     }
   });
 
+  const pluginPending = new Map();
+  let pluginRequest = 0;
+  let pluginTabs = [];
+  let panelSyncTimer;
+  // Bundled runtimes can be hundreds of MB and managed environments may solve
+  // packages for several minutes; the host request remains transactional while
+  // it installs, so the GUI must not discard the response after 65 seconds.
+  const MARKETPLACE_INSTALL_TIMEOUT_MS = 30 * 60 * 1000;
+  const canvasControls = document.getElementById('canvas-controls');
+  const canvasExpand = document.getElementById('canvas-expand');
+  const canvasDock = document.getElementById('canvas-dock');
+  const canvasHistory = document.getElementById('canvas-history');
+  const canvasNotice = document.getElementById('canvas-notice');
+  const canvasStop = document.getElementById('canvas-stop');
+  let canvasAvailable = false;
+
+  function setCanvasFocus(on) {
+    on = Boolean(on && canvasAvailable && state.sidebarTab === 'preview');
+    el.app.classList.toggle('canvas-focus', on);
+    canvasExpand.textContent = on ? 'Restore layout' : 'Expand editor';
+    canvasExpand.setAttribute('aria-pressed', String(on));
+    document.getElementById('canvas-dock-label').hidden = !on;
+    el.sidebarResizer.setAttribute('aria-label', on ? 'Resize conversation' : 'Resize panels');
+    if (!on) {
+      el.app.classList.remove('canvas-history-open');
+      canvasHistory.setAttribute('aria-expanded', 'false');
+      el.sidebarResizer.setAttribute('aria-valuemin', String(PANEL_MIN));
+      el.sidebarResizer.setAttribute('aria-valuemax', String(panelWidthMax()));
+      el.sidebarResizer.setAttribute('aria-valuenow', getComputedStyle(el.app).getPropertyValue('--panel-width').trim().replace('px',''));
+    }
+    syncCanvasDock();
+    return {maximized:on};
+  }
+
+  function syncCanvasDock() {
+    const on = el.app.classList.contains('canvas-focus');
+    el.app.dataset.chatDock = canvasDock.value === 'right' && innerWidth < 900 ? 'bottom' : canvasDock.value;
+    syncCanvasNotice();
+    if (on) {
+      let width = 360;
+      try { width = Number(localStorage.getItem('gewu-gui-canvas-chat-width')) || width; } catch {}
+      setCanvasChatWidth(width, false);
+    }
+  }
+
+  function setCanvasChatWidth(px, remember) {
+    const max = Math.max(320, Math.min(560, innerWidth - 480));
+    const width = Math.round(Math.max(320, Math.min(max, px)));
+    el.app.style.setProperty('--canvas-chat-width', `${width}px`);
+    el.sidebarResizer.setAttribute('aria-valuemin', '320');
+    el.sidebarResizer.setAttribute('aria-valuemax', String(max));
+    el.sidebarResizer.setAttribute('aria-valuenow', String(width));
+    if (remember) { try { localStorage.setItem('gewu-gui-canvas-chat-width', String(width)); } catch {} }
+  }
+
+  try {
+    const saved = localStorage.getItem('gewu-gui-canvas-chat-dock');
+    if (['right','bottom','hidden'].includes(saved)) canvasDock.value = saved;
+  } catch {}
+  canvasExpand.addEventListener('click', () => setCanvasFocus(!el.app.classList.contains('canvas-focus')));
+  canvasDock.addEventListener('change', () => {
+    try { localStorage.setItem('gewu-gui-canvas-chat-dock', canvasDock.value); } catch {}
+    syncCanvasDock();
+  });
+  canvasHistory.addEventListener('click', () => {
+    const wasHidden = el.app.dataset.chatDock === 'hidden';
+    if (wasHidden) {
+      canvasDock.value = 'bottom';
+      syncCanvasDock();
+    }
+    const expanded = el.app.classList.toggle('canvas-history-open', wasHidden || !el.app.classList.contains('canvas-history-open'));
+    canvasHistory.setAttribute('aria-expanded', String(expanded));
+    syncCanvasNotice();
+  });
+  function syncCanvasNotice() {
+    const on = el.app.classList.contains('canvas-focus');
+    const waiting = Boolean(el.transcript.querySelector('.question-form'));
+    canvasNotice.hidden = !on;
+    canvasNotice.textContent = waiting ? 'Waiting for your answer' : state.busy ? 'Running' : 'Idle';
+    canvasStop.hidden = !on || !state.busy;
+    const expanded = el.app.classList.contains('canvas-history-open');
+    canvasHistory.textContent = waiting && (!expanded || el.app.dataset.chatDock === 'hidden') ? 'Answer question' : expanded ? 'Hide conversation' : 'Show conversation';
+    canvasHistory.hidden = !on || el.app.dataset.chatDock === 'right' || (el.app.dataset.chatDock === 'hidden' && !waiting);
+  }
+  canvasStop.addEventListener('click', () => el.interrupt.click());
+  new MutationObserver(syncCanvasNotice).observe(el.transcript,{childList:true,subtree:true});
+  window.addEventListener('resize', syncCanvasDock);
+
+  const panels = panelHost(document.getElementById('plugin-host'), (tab, plugin) => {
+    return new Promise((resolve,reject) => {
+      if (!Number.isSafeInteger(tab) || !state.ready) {reject(Error('No connected workspace'));return;}
+      const request=++pluginRequest;
+      const timeout = plugin.action === 'marketplace_install' ? MARKETPLACE_INSTALL_TIMEOUT_MS : 65000;
+      const timer=setTimeout(()=>{pluginPending.delete(request);reject(Error(timeout === MARKETPLACE_INSTALL_TIMEOUT_MS ? 'Marketplace install timed out; the host may still be finishing the transaction' : 'Plugin request timed out'));},timeout);
+      pluginPending.set(request,{tab,resolve:value=>{clearTimeout(timer);resolve(value);},reject:error=>{clearTimeout(timer);reject(error);}});
+      if (!send({op:'plugin',tab,request,plugin})) {
+        pluginPending.get(request).reject(Error('Disconnected'));
+        pluginPending.delete(request);
+      }
+    });
+  }, {
+    onActiveView: (available) => {
+      canvasAvailable = available;
+      canvasControls.hidden = !available;
+      if (!available) setCanvasFocus(false);
+    },
+    onMaximize: () => setCanvasFocus(!el.app.classList.contains('canvas-focus')),
+    onShow: () => {
+      setSidebarOpen(true, false);
+      setSidebarTab("preview");
+      // An application needs room: at the default Files width its canvas is
+      // unusable. On a narrow window the session list steps aside, since the
+      // application is what the reader just opened. A width the user chose on
+      // purpose is left alone.
+      if (panelWidthMax() < PANEL_APP_MIN) setSessionsOpen(false, false);
+      const dock = parseFloat(getComputedStyle(el.app).getPropertyValue("--panel-width")) || 0;
+      if (dock <= 440) setPanelWidth(Math.min(900, panelWidthMax()), true);
+    },
+    onHide: () => setSidebarTab("files"),
+  });
+
+  // Replacing or moving an iframe's ancestors reloads it and loses its port.
+  // Keep Preview mounted; snapshots only replace the server-rendered panes.
+  function updateSidebar(html) {
+    if (!el.sidebar.querySelector('#sidebar-preview')) {
+      el.sidebar.innerHTML = html;
+      return;
+    }
+    const next = document.createElement('template');
+    next.innerHTML = html;
+    for (const selector of ['.sidebar-head', '#sidebar-files', '#sidebar-tools']) {
+      const current = el.sidebar.querySelector(selector);
+      const fresh = next.content.querySelector(selector);
+      if (current && fresh) current.replaceWith(fresh);
+    }
+  }
+
+  function mountPanels() {
+    const slot = el.sidebar.querySelector('#sidebar-preview');
+    const host = el.pluginHost;
+    if (!slot || !host) return;
+    if (canvasControls.parentNode !== slot) slot.prepend(canvasControls);
+    if (host.parentNode !== slot) slot.append(host);
+    host.hidden = false;
+    setSidebarTab(state.sidebarTab || 'files');
+  }
+
+  function syncPanels(message) {
+    pluginTabs = message.tabs;
+    panels.switchTab(pluginTabs.find(tab=>tab.id===message.active));
+    mountPanels();
+    schedulePanelSync();
+  }
+
+  function schedulePanelSync() {
+    clearTimeout(panelSyncTimer);
+    panelSyncTimer = setTimeout(() => panels.sync(), 120);
+  }
+
   // -- server messages ----------------------------------------------------
 
   function handle(message) {
@@ -561,12 +803,14 @@
         state.transcriptTab = message.active;
         state.loadingEarlier = false;
         setTranscript(message.transcript, true);
+        markWorkflowShows();
         setStatus(message.status);
-        el.sidebar.innerHTML = message.sidebar || "";
+        updateSidebar(message.sidebar || "");
         setSessionSidebarHtml(message.session_sidebar);
         rememberActiveChat(message);
         state.inUseElsewhere = message.tabs.some((tab) => tab.id === message.active && tab.in_use_elsewhere);
         setBusy(message.tabs.some((tab) => tab.id === message.active && tab.busy));
+        syncPanels(message);
         break;
       case "tabs": {
         if (state.active !== message.active) {
@@ -584,6 +828,39 @@
         rememberActiveChat(message);
         state.inUseElsewhere = message.tabs.some((tab) => tab.id === message.active && tab.in_use_elsewhere);
         setBusy(message.tabs.some((tab) => tab.id === message.active && tab.busy));
+        syncPanels(message);
+        break;
+      }
+      case 'plugin': {
+        const entry=pluginPending.get(message.request);
+        if (!entry) break;
+        pluginPending.delete(message.request);
+        const tab=pluginTabs.find(tab=>tab.id===entry.tab);
+        if (tab && !tab.session_id && message.session_id) {
+          const bound={...tab,session_id:message.session_id};
+          pluginTabs=pluginTabs.map(item=>item.id===bound.id ? bound : item);
+          if (state.active===entry.tab) panels.switchTab(bound);
+        }
+        if (message.error) entry.reject(Error(message.error)); else entry.resolve(message.result);
+        break;
+      }
+      case 'workflow':
+        coreWorkflowReply(message);
+        break;
+      case "workflow_completed": {
+        const seenKey = String(message.notification_id || message.run_id);
+        if (workflowCompletionSeen.has(seenKey)) break;
+        workflowCompletionSeen.add(seenKey);
+        const node = document.createElement("button");
+        node.type = "button";
+        node.className = `toast completion ${message.outcome === "accepted" ? "finished" : "failed"}`;
+        node.textContent = message.summary || `Workflow ${message.run_id} · ${message.outcome}`;
+        node.addEventListener("click", () => {
+          node.remove();
+          panels.openWorkflow({kind: "run", run_id: message.run_id}, null).catch(error => toast(error.message));
+        });
+        el.toasts.appendChild(node);
+        setTimeout(() => {node.classList.add("leaving");setTimeout(() => node.remove(), 260);}, 20000);
         break;
       }
       case "session_sidebar":
@@ -592,12 +869,16 @@
       case "transcript":
         state.loadingEarlier = false;
         setTranscript(message.html, false);
+        markWorkflowShows();
         break;
       case "transcript_prepend":
         prependTranscript(message.html);
         break;
       case "tool_card":
         replaceToolCard(message.first, message.html);
+        revealWorkflowShows();
+        // plugin_open can change view intent before the agent turn finishes.
+        schedulePanelSync();
         break;
       case "tool_card_start":
         startToolCard(message.first, message.html, message.assistant);
@@ -806,6 +1087,7 @@
   function setBusy(busy) {
     state.busy = busy;
     updateComposer();
+    syncCanvasNotice();
   }
 
   // -- transcript ---------------------------------------------------------
@@ -1140,6 +1422,61 @@
   });
 
   el.sessionsExpand.addEventListener("click", toggleSessions);
+
+  let coreWorkflowId=1000000000;
+  const coreWorkflowPending=new Map();
+  function coreWorkflow(workflow,tab=state.active) {
+    return new Promise((resolve,reject)=>{
+      const request=coreWorkflowId++;
+      const timer=setTimeout(()=>{coreWorkflowPending.delete(request);reject(Error('Workflow request timed out'));},65000);
+      coreWorkflowPending.set(request,{resolve,reject,timer});
+      if(!send({op:'workflow',tab,request,workflow})) {clearTimeout(timer);coreWorkflowPending.delete(request);reject(Error('Disconnected'));}
+    });
+  }
+  function coreWorkflowReply(message) {
+    const pending=coreWorkflowPending.get(message.request);if(!pending)return false;
+    coreWorkflowPending.delete(message.request);clearTimeout(pending.timer);
+    if(message.error || !message.result?.ok) pending.reject(Error(message.error??message.result?.error?.message??'Workflow unavailable'));
+    else pending.resolve(message);
+    return true;
+  }
+  const workflowCompletionSeen=new Set();
+  const workflowCardCache=new Map();
+  const workflowShows=new Set();
+  function workflowShowKey(card){return JSON.stringify([card.dataset.tab,card.closest('[data-card]')?.dataset.card,card.dataset.workflowCard,card.dataset.workflowNode]);}
+  function markWorkflowShows(){for(const card of document.querySelectorAll('[data-workflow-reveal="true"]'))workflowShows.add(workflowShowKey(card));}
+  function revealWorkflowShows(){for(const card of document.querySelectorAll('[data-workflow-reveal="true"]')){const key=workflowShowKey(card);if(workflowShows.has(key))continue;workflowShows.add(key);panels.openWorkflow(JSON.parse(card.dataset.workflowCard),card.dataset.workflowNode||null).catch(error=>{card.querySelector('[data-workflow-state]').textContent=error.message;});}}
+  async function hydrateWorkflowCard(card) {
+    if(card.dataset.loading || !card.isConnected || !card.getClientRects().length)return;
+    const target=JSON.parse(card.dataset.workflowCard),tab=Number(card.dataset.tab);
+    const key=JSON.stringify([tab,target]);
+    let saved=workflowCardCache.get(key);
+    if(saved && (!saved.active || Date.now()-saved.time<1000) && card.dataset.hydrated)return;
+    card.dataset.loading='true';
+    try {
+      if(!saved || (saved.active && Date.now()-saved.time>=1000)) {
+        const workflow=target.kind==='definition'?{action:'get_definition',workflow_id:target.workflow_id,revision:target.revision}:{action:'get',run_id:target.run_id,compact:true};
+        const promise=coreWorkflow(workflow,tab);
+        saved={promise,time:Date.now(),active:false};workflowCardCache.set(key,saved);
+        const reply=await promise;saved.reply=reply;saved.active=reply.result.data.run?.status==='running';
+      }
+      const reply=saved.reply??await saved.promise;
+      if(!card.isConnected)return;
+      const data=reply.result.data;
+      card.querySelector('[data-workflow-state]').textContent=data.run?`${target.run_id} · ${data.run.status}`:`Revision ${data.revision} · ${data.execution_check}`;
+      const thumbnail=card.querySelector('[data-workflow-thumbnail]');
+      if(reply.graph && thumbnail.dataset.graph!==reply.graph) {thumbnail.innerHTML=reply.graph;thumbnail.dataset.graph=reply.graph;}
+      card.dataset.hydrated='true';
+    } catch(error) {
+      workflowCardCache.set(key,{active:true,time:Date.now(),error:true});
+      if(card.isConnected)card.querySelector('[data-workflow-state]').textContent=error.message;
+      card.dataset.hydrated='true';
+    } finally {delete card.dataset.loading;}
+  }
+  function hydrateWorkflowCards(){for(const card of document.querySelectorAll('[data-workflow-card]'))hydrateWorkflowCard(card);}
+  let workflowCardsQueued=false;
+  new MutationObserver(()=>{if(workflowCardsQueued)return;workflowCardsQueued=true;requestAnimationFrame(()=>{workflowCardsQueued=false;hydrateWorkflowCards();});}).observe(document.body,{childList:true,subtree:true});
+  setInterval(()=>{if(!document.hidden)hydrateWorkflowCards();},1500);
   el.filesExpand.addEventListener("click", toggleSidebar);
   el.status.addEventListener("mousedown", (event) => {
     if (event.target.closest("[data-mode]")) event.preventDefault();
@@ -1170,6 +1507,22 @@
   });
 
   el.transcript.addEventListener("click", (event) => {
+    const pluginResult=event.target.closest('[data-plugin-result]');
+    if (pluginResult) { panels.agentResult(pluginResult.dataset.pluginResult); return; }
+    const workflowRun=event.target.closest('[data-workflow-run]');
+    if(workflowRun){
+      event.stopPropagation();workflowRun.disabled=true;
+      const card=workflowRun.closest('[data-workflow-card]'),target=JSON.parse(workflowRun.dataset.workflowRun),tab=Number(card.dataset.tab);
+      (async()=>{
+        const checked=(await coreWorkflow({action:'check_definition',workflow_id:target.workflow_id,revision:target.revision},tab)).result.data;
+        if(checked.execution_check!=='ready')throw Error(checked.diagnostics?.map(d=>d.message).join('\n')||'Workflow is blocked');
+        const run_id=`wf-${Date.now()}-${Math.random().toString(16).slice(2,10)}`;
+        await coreWorkflow({action:'run',workflow_id:target.workflow_id,revision:target.revision,run_id,expected_package_digest:checked.package_digest},tab);
+        await panels.openWorkflow({kind:'run',run_id});
+      })().catch(error=>{card.querySelector('[data-workflow-state]').textContent=error.message;}).finally(()=>{workflowRun.disabled=false;});return;
+    }
+    const workflowOpen=event.target.closest('[data-workflow-open]');
+    if(workflowOpen){event.stopPropagation();const card=workflowOpen.closest('[data-workflow-card]');panels.openWorkflow(JSON.parse(workflowOpen.dataset.workflowOpen),card.dataset.workflowNode||null).catch(error=>{card.querySelector('[data-workflow-state]').textContent=error.message;});return;}
     const loadEarlier = event.target.closest("[data-load-earlier]");
     if (loadEarlier) {
       if (state.loadingEarlier) return;
@@ -1798,18 +2151,23 @@
   });
 
   function setSidebarTab(name) {
+    if (name !== 'preview') setCanvasFocus(false);
+    state.sidebarTab = name;
     const tabs = el.sidebar.querySelectorAll("[data-sidebar-tab]");
-    const panels = el.sidebar.querySelectorAll(".sidebar-panel");
+    const panes = el.sidebar.querySelectorAll(".sidebar-panel");
     for (const tab of tabs) {
       const active = tab.dataset.sidebarTab === name;
       tab.classList.toggle("active", active);
       tab.setAttribute("aria-selected", String(active));
     }
-    for (const panel of panels) {
-      const active = panel.id === `sidebar-${name}`;
-      panel.classList.toggle("active", active);
-      panel.hidden = !active;
+    for (const pane of panes) {
+      const active = pane.id === `sidebar-${name}`;
+      pane.classList.toggle("active", active);
+      pane.hidden = !active;
     }
+    el.app.classList.toggle("preview-open", name === "preview");
+    el.pluginHost.hidden = name !== "preview";
+    panels.setVisible(name === "preview");
   }
 
   el.filePreview.addEventListener("click", (event) => {
@@ -2078,9 +2436,9 @@
 
   setSessionsOpen(loadSessionsOpen(), false);
   setSidebarOpen(loadSidebarOpen(), false);
+  installSidebarResizer();
   requestAnimationFrame(() => {
     requestAnimationFrame(() => el.app.classList.remove("preload"));
   });
   boot();
 })();
-

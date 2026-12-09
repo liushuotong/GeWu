@@ -70,8 +70,9 @@ use tracing::{info, trace, warn};
 use uuid::Uuid;
 
 use self::execution::{
-    DoomLoopDetector, LlmResponseAggregator, ToolCallPlan, TurnDisposition, classify_turn,
-    execute_tool_call, normalize_tool_result, plan_tool_call, prepare_provider_messages,
+    DoomLoopDetector, LlmResponseAggregator, ToolCallPlan, TurnDisposition,
+    attach_inference_context, classify_turn, execute_tool_call, normalize_tool_result,
+    plan_tool_call, prepare_provider_messages,
 };
 
 /// Maximum number of tool calls from a single LLM turn that execute at the
@@ -116,6 +117,9 @@ pub struct Agent {
     session_state: SessionState,
     /// Session-selected filesystem root, when supplied by the host.
     working_directory: Option<PathBuf>,
+    /// Optional per-request context projection (application-owned).
+    inference_context: Option<Arc<dyn crate::traits::InferenceContextSource>>,
+    tool_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Builder for constructing `Agent` instances.
@@ -146,6 +150,8 @@ pub struct AgentBuilder {
     session_id: Option<String>,
     /// Filesystem root handed to path-sensitive tools.
     working_directory: Option<PathBuf>,
+    /// Optional per-request context projection (application-owned).
+    inference_context: Option<Arc<dyn crate::traits::InferenceContextSource>>,
 }
 
 /// Extracts a readable message from a panic payload.
@@ -188,6 +194,7 @@ impl Default for AgentBuilder {
             session_state: None,
             session_id: None,
             working_directory: None,
+            inference_context: None,
         }
     }
 }
@@ -212,6 +219,25 @@ impl Agent {
     /// state. The caller must ensure the agent is idle.
     pub fn set_llm(&mut self, llm: Arc<dyn LlmProvider>) {
         self.llm = llm;
+    }
+
+    /// Swap the catalog at a turn boundary without resetting its prompt or reminder.
+    pub fn replace_tools(&mut self, tools: Arc<Vec<Arc<dyn Tool>>>) -> Arc<Vec<Arc<dyn Tool>>> {
+        std::mem::replace(&mut self.tools, tools)
+    }
+
+    /// Shares a host-owned cooperative stop flag with subsequent tool calls.
+    /// Set while idle; the host must keep polling the turn to drain active tools.
+    pub fn set_tool_abort(&mut self, abort: Arc<std::sync::atomic::AtomicBool>) {
+        self.tool_abort = Some(abort);
+    }
+
+    /// Bind a source to this agent only; spawned agents must bind their own.
+    pub fn set_inference_context(
+        &mut self,
+        source: Option<Arc<dyn crate::traits::InferenceContextSource>>,
+    ) {
+        self.inference_context = source;
     }
 
     /// Changes the filesystem root used by subsequent tool calls.
@@ -386,8 +412,27 @@ impl Agent {
                     yield event;
                 }
 
+                if let Some(max) = self.max_turns
+                    && turn >= max {
+                        yield AgentEvent::Error { error: "Max turns reached without final answer.".to_string() };
+                        break;
+                    }
+                turn += 1;
+
+                let mut snapshot = crate::traits::InferenceContext::default();
+                if let Some(source) = &self.inference_context {
+                    match source.inference_context().await {
+                        Ok(current) => snapshot = current,
+                        Err(error) => {
+                            yield AgentEvent::Status {
+                                message: format!("application context unavailable: {error}"),
+                            };
+                        }
+                    }
+                }
                 let context_tokens = crate::compaction::active_context(self.memory.messages())
-                    .estimate_tokens();
+                    .estimate_tokens()
+                    .saturating_add(snapshot.text.len().div_ceil(4));
                 let compacting = crate::compaction::is_overflow(context_tokens, self.context_limit);
                 if compacting {
                     yield AgentEvent::Status { message: "Compacting context…".into() };
@@ -404,15 +449,16 @@ impl Agent {
                     yield self.usage_event();
                 }
 
-                if let Some(max) = self.max_turns
-                    && turn >= max {
-                        yield AgentEvent::Error { error: "Max turns reached without final answer.".to_string() };
-                        break;
-                    }
-                turn += 1;
-
                 let mut aggregator = LlmResponseAggregator::new();
-                let messages = prepare_provider_messages(self.memory.messages(), &self.system_prompt);
+                let mut messages =
+                    prepare_provider_messages(self.memory.messages(), &self.system_prompt);
+                // One snapshot per request. It is transient: it never enters
+                // memory, and its metadata is pinned to every tool call the
+                // request produces so an action cannot drift to newer state.
+                let inference_metadata = snapshot.metadata;
+                if !snapshot.text.trim().is_empty() {
+                    attach_inference_context(&mut messages, &snapshot.text);
+                }
                 trace!("LLM request messages: {:?}", messages);
                 let tools_clone = self.tools.clone();
 
@@ -558,12 +604,12 @@ impl Agent {
                 // Validate and announce every call first, then execute them
                 // all concurrently. Doom-loop bookkeeping stays sequential so
                 // the detector state matches the old per-call behavior.
-                let mut pending: Vec<(usize, ToolCall, String)> = Vec::new();
+                let mut pending: Vec<(usize, ToolCall)> = Vec::new();
+                let mut invocation_ids: Vec<Option<String>> = vec![None; tool_calls.len()];
                 // Calls of this turn already announced with `ToolStart`. If
                 // the doom-loop check aborts the turn, each of them must
                 // still receive a `ToolFinish`, or the UI shows a tool card
                 // that never completes.
-                let mut announced: Vec<ToolCall> = Vec::new();
                 for (index, call) in tool_calls.iter().enumerate() {
                     let tool_name = call.function.name.clone();
                     let args = call.function.arguments.clone();
@@ -576,9 +622,10 @@ impl Agent {
                         let not_executed = "Error: not executed because a doom loop was detected \
                                             and the run was stopped."
                             .to_string();
-                        for announced_call in announced.drain(..) {
+                        for (index, announced_call) in pending.drain(..) {
                             yield AgentEvent::ToolFinish {
                                 tool: announced_call.function.name.clone(),
+                                invocation_id: invocation_ids[index].clone(),
                                 title: announced_call.function.name.clone(),
                                 output: not_executed.clone(),
                                 metadata: Default::default(),
@@ -586,9 +633,10 @@ impl Agent {
                         }
                         // Close out every tool call of this turn so the
                         // persisted history has no dangling tool_calls.
-                        for call in &tool_calls {
+                        for (call, invocation_id) in tool_calls.iter().zip(invocation_ids) {
                             self.memory.add_message(Message::Tool {
                                 tool_call_id: call.id.clone(),
+                                invocation_id,
                                 tool_name: Some(call.function.name.clone()),
                                 content: not_executed.clone(),
                                 media: Vec::new(),
@@ -603,9 +651,10 @@ impl Agent {
                         continue;
                     }
 
-                    yield AgentEvent::ToolStart { tool: tool_name.clone(), input: args.clone() };
-                    announced.push(call.clone());
-                    pending.push((index, call.clone(), Uuid::new_v4().to_string()));
+                    let id = Uuid::new_v4().to_string();
+                    invocation_ids[index] = Some(id.clone());
+                    yield AgentEvent::ToolStart { tool: tool_name.clone(), input: args.clone(), invocation_id: Some(id) };
+                    pending.push((index, call.clone()));
                 }
 
                 // Execute every pending call in parallel, bounded by a
@@ -619,7 +668,8 @@ impl Agent {
                 let (progress_tx, mut progress_rx) =
                     tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
                 let mut executing = 0usize;
-                for (index, call, message_id) in pending {
+                for (index, call) in pending {
+                    let message_id = invocation_ids[index].clone().expect("announced invocation id");
                     // Advertised tools can be refused per mode; check before
                     // dispatching so the tool never runs.
                     let denied = self.tool_policy.check(&call.function.name).err();
@@ -631,10 +681,12 @@ impl Agent {
                     let session_id = self.session_id.clone();
                     let session_state = self.session_state.clone();
                     let enforcement = self.enforcement;
+                    let tool_abort = self.tool_abort.clone();
                     let truncation = self.truncation.clone();
                     let semaphore = semaphore.clone();
                     let inbox = inbox.clone();
                     let working_directory = self.working_directory.clone();
+                    let inference_metadata = inference_metadata.clone();
                     let progress_tx = progress_tx.clone();
                     executing += 1;
                     join_set.spawn(async move {
@@ -643,8 +695,10 @@ impl Agent {
                         let mut ctx = ToolContext::new(&session_id, &message_id)
                             .with_enforcement(enforcement)
                             .with_session_state(session_state);
+                        if let Some(abort) = tool_abort { ctx.abort = abort; }
+                        ctx.metadata.extend(inference_metadata.clone());
                         ctx.inbox = Some(inbox);
-                        ctx.progress = Some(ProgressSink::new(&tool_name, progress_tx));
+                        ctx.progress = Some(ProgressSink::new(&tool_name, progress_tx).with_invocation_id(&message_id));
                         if let Some(working_directory) = working_directory {
                             ctx = ctx.with_working_directory(working_directory);
                         }
@@ -694,8 +748,14 @@ impl Agent {
                 // Apply the results in the original call order so the
                 // conversation history stays deterministic regardless of
                 // completion order.
-                for (call, result) in tool_calls.iter().zip(results) {
-                    let normalized = normalize_tool_result(call, result);
+                for ((call, result), invocation_id) in tool_calls.iter().zip(results).zip(invocation_ids) {
+                    let mut normalized = normalize_tool_result(call, result);
+                    if let AgentEvent::ToolFinish { invocation_id: id, .. } = &mut normalized.finish {
+                        *id = invocation_id.clone();
+                    }
+                    if let Message::Tool { invocation_id: id, .. } = &mut normalized.message {
+                        *id = invocation_id;
+                    }
                     if let Some(error) = normalized.error { yield error; }
                     yield normalized.finish;
                     self.memory.add_message(normalized.message).await;
@@ -901,6 +961,8 @@ impl AgentTemplate {
             provider_usage: TokenUsage::default(),
             reminder,
             working_directory: self.working_directory,
+            inference_context: None,
+            tool_abort: None,
         }
     }
 }
@@ -996,6 +1058,19 @@ impl AgentBuilder {
         self
     }
 
+    /// Supplies a bounded work-state projection for every model request.
+    ///
+    /// The text is transient (never stored in memory) and its metadata is
+    /// copied into the tool contexts of the same request, so a decision can be
+    /// pinned to the snapshot it saw.
+    pub fn with_inference_context(
+        mut self,
+        source: Arc<dyn crate::traits::InferenceContextSource>,
+    ) -> Self {
+        self.inference_context = Some(source);
+        self
+    }
+
     /// Sets the request log used to record every LLM request.
     ///
     /// When set, each request sent to the LLM provider is recorded as one JSONL
@@ -1045,6 +1120,14 @@ impl AgentBuilder {
         let llm = self.llm.context("LLM provider is required")?;
 
         let tools = Arc::new((*self.tools).clone());
+        // A confined `read_file`/`grep` can only reach spooled output inside
+        // its working directory; a process-cwd path is otherwise unreachable.
+        let truncation = self
+            .working_directory
+            .as_ref()
+            .map_or_else(TruncationService::new, |dir| {
+                TruncationService::new().with_dir(dir.join(".gewu-truncation"))
+            });
 
         let agent = Agent {
             llm,
@@ -1053,7 +1136,7 @@ impl AgentBuilder {
             max_turns: self.max_turns,
             memory: self.memory.unwrap_or_else(|| Box::new(Vec::new())),
             context_limit: self.context_limit,
-            truncation: TruncationService::new(),
+            truncation,
             session_id: self
                 .session_id
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -1064,6 +1147,8 @@ impl AgentBuilder {
             tool_policy: self.tool_policy,
             session_state: self.session_state.unwrap_or_else(SessionState::in_memory),
             working_directory: self.working_directory,
+            inference_context: self.inference_context,
+            tool_abort: None,
         };
         Ok(agent)
     }
@@ -1305,6 +1390,21 @@ mod tests {
         async fn replace(&mut self, messages: Vec<Message>) {
             self.messages = messages;
         }
+    }
+
+    #[test]
+    fn truncated_output_spools_inside_the_agent_working_directory() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("gewu-truncation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let agent = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("ok")))
+            .working_directory(&dir)
+            .build()?;
+        let result = agent.truncation.truncate(&"x".repeat(60 * 1024));
+        let path = result.output_path.expect("large output must be spooled");
+        assert!(path.starts_with(&dir), "{}", path.display());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1821,6 +1921,7 @@ mod tests {
         agent
             .memory
             .add_message(Message::Tool {
+                invocation_id: None,
                 tool_call_id: "c1".into(),
                 tool_name: Some("read_file".into()),
                 content: "y".repeat(80_000),
@@ -2371,16 +2472,91 @@ mod tests {
                 |e| matches!(e, AgentEvent::ToolFinish { tool, .. } if tool == "progress_probe"),
             )
             .expect("tool must finish");
+        let AgentEvent::ToolStart {
+            invocation_id: Some(id),
+            ..
+        } = events[start]
+        else {
+            panic!("tool start must identify the invocation");
+        };
+        assert_ne!(id, "call_1");
+        assert!(
+            matches!(events[finish], AgentEvent::ToolFinish { invocation_id: Some(other), .. } if other == id)
+        );
+        assert!(
+            agent
+                .memory
+                .messages()
+                .iter()
+                .any(|m| matches!(m, Message::Tool {
+            invocation_id: Some(other), tool_call_id, ..
+        } if other == id && tool_call_id == "call_1"))
+        );
         let progress: Vec<&str> = events[start + 1..finish]
             .iter()
             .filter_map(|e| match e {
-                AgentEvent::ToolProgress { tool, message } if tool == "progress_probe" => {
+                AgentEvent::ToolProgress {
+                    tool,
+                    message,
+                    invocation_id,
+                } if tool == "progress_probe" => {
+                    assert_eq!(invocation_id.as_ref(), Some(id));
                     Some(message.as_str())
                 }
                 _ => None,
             })
             .collect();
         assert_eq!(progress, vec!["halfway there", "almost done"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_abort_flag_reaches_the_agents_tool_context() -> Result<()> {
+        struct AbortProbe;
+        #[async_trait]
+        impl Tool for AbortProbe {
+            fn name(&self) -> &str {
+                "abort_probe"
+            }
+            fn description(&self) -> &str {
+                "checks cooperative cancellation"
+            }
+            fn schema(&self) -> schemars::schema::RootSchema {
+                schemars::schema_for!(Value)
+            }
+            async fn execute(
+                &self,
+                _: Value,
+                ctx: &ToolContext,
+            ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
+                Ok(ToolResult::new(self.name(), ctx.is_aborted().to_string()))
+            }
+        }
+        let provider = MockProvider::new(vec![
+            vec![
+                ProviderEvent::ToolCallStart {
+                    id: "c".into(),
+                    name: "abort_probe".into(),
+                },
+                ProviderEvent::ToolCallDelta {
+                    id: "c".into(),
+                    delta: "{}".into(),
+                },
+                ProviderEvent::Finish {
+                    reason: Some("tool_calls".into()),
+                },
+            ],
+            vec![ProviderEvent::Finish { reason: None }],
+        ]);
+        let mut agent = Agent::builder()
+            .llm(Arc::new(provider))
+            .with_tools(vec![Arc::new(AbortProbe)])
+            .build()?;
+        agent.set_tool_abort(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let events = agent.ask("probe").collect::<Vec<_>>().await;
+        assert!(events.iter().any(
+            |event| matches!(event, Ok(AgentEvent::ToolFinish { output, .. }) if output == "true")
+        ));
         Ok(())
     }
 }

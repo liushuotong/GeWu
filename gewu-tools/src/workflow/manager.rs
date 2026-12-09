@@ -3,7 +3,7 @@
 //! [`WorkflowManager`] validates specs, spawns runs as detached Tokio
 //! tasks, and answers status/cancel queries. Runs are keyed by a
 //! generated `run_id` and owned by the session that started them; dropping
-//! the manager aborts every run it still holds.
+//! the manager signals its runs and leaves their runtimes alive to drain cleanup.
 //!
 //! When the manager is built with a progress channel, a lightweight watcher
 //! publishes a [`RunProgress`] snapshot whenever the shared run state
@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
 
 /// Concurrent runs allowed per session.
 pub const MAX_RUNS_PER_SESSION: usize = 3;
@@ -95,8 +94,8 @@ impl RunProgress {
 struct RunHandle {
     owner_session: String,
     name: Option<String>,
-    handle: JoinHandle<()>,
-    /// Cooperative stop signal; `cancel` also aborts the task directly.
+    finished: tokio::sync::watch::Receiver<bool>,
+    /// The runtime owns cancellation, cleanup and terminal status.
     cancel: Arc<AtomicBool>,
     state: Arc<Mutex<RunState>>,
 }
@@ -222,7 +221,9 @@ impl WorkflowManager {
         }
         let completion_state = state.clone();
         let completion_id = run_id.clone();
-        let handle = tokio::spawn(async move {
+        let completion_cancel = cancel.clone();
+        let (finished_sender, finished) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
             use futures_util::FutureExt;
             let _background_job = background_job;
             let result = std::panic::AssertUnwindSafe(run).catch_unwind().await;
@@ -232,7 +233,7 @@ impl WorkflowManager {
                 state.error = Some("workflow task panicked".into());
             }
             let status = state.status.label();
-            if let Some(inbox) = inbox {
+            if let Some(inbox) = inbox.filter(|_| !completion_cancel.load(Ordering::SeqCst)) {
                 inbox.notify(gewu_core::agent::BackgroundNotification {
                     source: "workflow".into(),
                     id: completion_id,
@@ -246,13 +247,14 @@ impl WorkflowManager {
                     ),
                 });
             }
+            finished_sender.send_replace(true);
         });
         runs.insert(
             run_id.clone(),
             RunHandle {
                 owner_session: owner_session.to_string(),
                 name: spec.name.clone(),
-                handle,
+                finished,
                 cancel,
                 state,
             },
@@ -270,24 +272,21 @@ impl WorkflowManager {
         Ok(snapshot(run_id, run))
     }
 
-    /// Aborts the run and returns whatever partial results exist.
+    /// Signals cancellation and returns partial results after owned cleanup settles.
     pub async fn cancel(&self, run_id: &str, owner_session: &str) -> Result<RunSnapshot, String> {
-        let state = {
+        let mut finished = {
             let runs = self.runs.lock().expect("workflow runs mutex poisoned");
             let run = runs.get(run_id).ok_or_else(unknown_run)?;
             if run.owner_session != owner_session {
                 return Err(unknown_run());
             }
             run.cancel.store(true, Ordering::SeqCst);
-            run.handle.abort();
-            run.state.clone()
+            run.finished.clone()
         };
-        {
-            let mut state_guard = state.lock().expect("run state mutex poisoned");
-            if state_guard.status == RunStatus::Running {
-                state_guard.status = RunStatus::Canceled;
-            }
-        }
+        finished
+            .wait_for(|done| *done)
+            .await
+            .map_err(|_| "workflow completion channel closed".to_string())?;
         let runs = self.runs.lock().expect("workflow runs mutex poisoned");
         let run = runs.get(run_id).expect("checked above");
         Ok(snapshot(run_id, run))
@@ -302,14 +301,7 @@ impl Drop for WorkflowManager {
             .expect("workflow runs mutex poisoned")
             .values()
         {
-            run.handle.abort();
-            // Let the progress watcher observe a terminal state and stop
-            // instead of polling a run whose task was aborted.
-            if let Ok(mut state) = run.state.lock()
-                && state.status == RunStatus::Running
-            {
-                state.status = RunStatus::Canceled;
-            }
+            run.cancel.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -337,16 +329,23 @@ fn snapshot_from(run_id: &str, name: Option<&str>, state: &RunState) -> RunSnaps
             .order
             .iter()
             .map(|id| match state.nodes.get(id) {
-                Some(outcome) => NodeReport {
+                Some(outcome) if !running || !state.active_nodes.contains(id) => NodeReport {
                     id: id.clone(),
                     status: outcome.status().to_string(),
                     done: outcome.outputs.len(),
                     failed: outcome.failed.clone(),
                     sessions: outcome.sessions.clone(),
                 },
-                None => NodeReport {
+                _ => NodeReport {
                     id: id.clone(),
-                    status: if running { "pending" } else { "skipped" }.to_string(),
+                    status: if running && state.active_nodes.contains(id) {
+                        "running"
+                    } else if running {
+                        "pending"
+                    } else {
+                        "skipped"
+                    }
+                    .to_string(),
                     done: 0,
                     failed: Vec::new(),
                     sessions: Vec::new(),
@@ -552,7 +551,15 @@ mod tests {
                 assert_eq!(event.tasks_done, 1);
                 break;
             }
-            assert_eq!(event.nodes[0].status, "pending");
+            // A node can settle while its enclosing graph is still finalizing.
+            assert!(
+                matches!(event.nodes[0].status.as_str(), "pending" | "running" | "ok"),
+                "unexpected live node status: {}",
+                event.nodes[0].status
+            );
+            if event.nodes[0].status == "ok" {
+                assert_eq!(event.nodes[0].done, 1);
+            }
         }
         assert_eq!(seen.first(), Some(&RunStatus::Running));
         assert_eq!(seen.last(), Some(&RunStatus::Completed));
@@ -667,6 +674,64 @@ mod tests {
             manager.status(&run_id, OWNER).unwrap().status,
             RunStatus::Canceled
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_waits_for_owned_tool_cleanup_before_returning_or_freeing_the_run() {
+        let factory = Arc::new(crate::workflow::testutil::DrainingFactory::default());
+        let manager = Arc::new(WorkflowManager::new(factory.clone(), vec!["build".into()]));
+        let id = manager
+            .start(
+                json!({"nodes":[{"id":"a","agent":"build","prompt":"p"}]}),
+                OWNER,
+            )
+            .await
+            .unwrap();
+        factory.entered.notified().await;
+        let task = {
+            let manager = manager.clone();
+            let id = id.clone();
+            tokio::spawn(async move { manager.cancel(&id, OWNER).await.unwrap() })
+        };
+        tokio::time::timeout(Duration::from_secs(2), factory.cleaning.notified())
+            .await
+            .expect("cancel must signal the active tool, not abort its owner");
+        assert!(!task.is_finished());
+        assert_eq!(
+            manager.status(&id, OWNER).unwrap().status,
+            RunStatus::Running
+        );
+        factory.release.notify_one();
+        let snapshot = task.await.unwrap();
+        assert_eq!(snapshot.status, RunStatus::Canceled);
+        assert!(factory.cleaned.load(Ordering::SeqCst));
+        assert_eq!(snapshot.tasks_attempted, 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_manager_signals_and_drains_instead_of_aborting_child_work() {
+        let factory = Arc::new(crate::workflow::testutil::DrainingFactory::default());
+        let manager = WorkflowManager::new(factory.clone(), vec!["build".into()]);
+        manager
+            .start(
+                json!({"nodes":[{"id":"a","agent":"build","prompt":"p"}]}),
+                OWNER,
+            )
+            .await
+            .unwrap();
+        factory.entered.notified().await;
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(2), factory.cleaning.notified())
+            .await
+            .expect("Drop must leave the runtime alive to clean up");
+        factory.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !factory.cleaned.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -786,7 +851,7 @@ mod tests {
         let run = RunHandle {
             owner_session: OWNER.to_string(),
             name: Some("demo".to_string()),
-            handle: tokio::spawn(async {}),
+            finished: tokio::sync::watch::channel(true).1,
             cancel: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(state)),
         };

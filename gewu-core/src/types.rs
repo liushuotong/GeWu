@@ -221,10 +221,17 @@ pub enum AgentEvent {
     /// A delta of text content from the model.
     ContentDelta { delta: String },
     /// The agent has started executing a tool.
-    ToolStart { tool: String, input: String },
+    ToolStart {
+        tool: String,
+        input: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_id: Option<String>,
+    },
     /// A tool has finished executing.
     ToolFinish {
         tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_id: Option<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         title: String,
         output: String,
@@ -275,7 +282,12 @@ pub enum AgentEvent {
     /// Transient like [`AgentEvent::Status`], but tied to the tool's card:
     /// frontends render it on the still-open tool block and clear it when
     /// the tool finishes. Not part of the transcript.
-    ToolProgress { tool: String, message: String },
+    ToolProgress {
+        tool: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_id: Option<String>,
+    },
     /// The agent asked the user a structured question and is waiting for an
     /// answer. Front-ends render a form on the open `question` tool card.
     QuestionAsked {
@@ -304,6 +316,12 @@ pub enum AgentEvent {
     },
     /// An error occurred during agent execution.
     Error { error: String },
+    /// The run was stopped by its owner instead of finishing or failing.
+    ///
+    /// The agent loop itself never emits this: cancelling means dropping the
+    /// stream. A host that owns the cancellation token emits it so the
+    /// frontend can distinguish "stopped by the user" from a real error.
+    Cancelled { reason: String },
 }
 
 impl AgentEvent {
@@ -439,6 +457,9 @@ pub enum Message {
     Tool {
         /// The ID of the tool call this result corresponds to.
         tool_call_id: String,
+        /// Host execution identity, not part of the provider tool result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_id: Option<String>,
         /// The name of the tool that was executed, if known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_name: Option<String>,
@@ -603,6 +624,7 @@ impl SessionStateStore for InMemorySessionStateStore {
 #[derive(Clone, Debug)]
 pub struct ProgressSink {
     tool: String,
+    invocation_id: Option<String>,
     sender: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
 }
 
@@ -613,8 +635,14 @@ impl ProgressSink {
     ) -> Self {
         Self {
             tool: tool.into(),
+            invocation_id: None,
             sender,
         }
+    }
+
+    pub(crate) fn with_invocation_id(mut self, id: &str) -> Self {
+        self.invocation_id = Some(id.to_owned());
+        self
     }
 
     /// Queues a status update; a closed channel (the turn already ended)
@@ -622,13 +650,22 @@ impl ProgressSink {
     pub fn send(&self, message: impl Into<String>) {
         let _ = self.sender.send(AgentEvent::ToolProgress {
             tool: self.tool.clone(),
-            message: message.into(),
+            invocation_id: self.invocation_id.clone(),
+            message: crate::redaction::redact_text(&message.into()),
         });
     }
 
     /// Sends a raw event on the tool's channel. Used for events tied to the
     /// tool call that are not plain progress text.
     pub fn send_event(&self, event: AgentEvent) {
+        let event = match event {
+            AgentEvent::ToolProgress { tool, message, .. } => AgentEvent::ToolProgress {
+                tool,
+                invocation_id: self.invocation_id.clone(),
+                message: crate::redaction::redact_text(&message),
+            },
+            other => other,
+        };
         let _ = self.sender.send(event);
     }
 }

@@ -15,7 +15,9 @@
 //! command: `gewu` starts the agent server on a free loopback port, waits
 //! for it to accept connections, then serves the web GUI pointed at it.
 
+mod plugin;
 mod up;
+mod workflow;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -91,6 +93,16 @@ enum Command {
     Cli(gewu_cli::CliArgs),
     /// Run a single task; read additional input from a pipe
     Exec(gewu_cli::ExecArgs),
+    /// Check, submit and inspect YAML workflows on a running GeWu server
+    Workflow {
+        #[command(flatten)]
+        args: workflow::Args,
+    },
+    /// Install and validate local application plugins
+    Plugin {
+        #[command(subcommand)]
+        action: plugin::Action,
+    },
     /// Run only the agent server (same flags as `gewu-server serve`)
     Serve {
         #[command(flatten)]
@@ -119,15 +131,22 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let no_update_check = cli.no_update_check;
     match cli.command {
-        Some(Command::Cli(args)) => gewu_cli::cli(args, &cli.common, cli.token).await,
+        Some(Command::Cli(args)) => {
+            gewu_cli::cli(args, &cli.common, cli.token, env!("CARGO_PKG_VERSION")).await
+        }
         Some(Command::Exec(args)) => {
-            let code = gewu_cli::exec(args, &cli.common, cli.token).await;
+            let code =
+                gewu_cli::exec(args, &cli.common, cli.token, env!("CARGO_PKG_VERSION")).await;
             if code != 0 {
                 std::process::exit(code.into());
             }
             Ok(())
         }
-        Some(Command::Serve { args }) => gewu_server::cli::serve_command(args).await,
+        Some(Command::Workflow { args }) => workflow::run(args).await,
+        Some(Command::Plugin { action }) => plugin::run(action).await,
+        Some(Command::Serve { args }) => {
+            gewu_server::cli::serve_with_host_version(args, env!("CARGO_PKG_VERSION")).await
+        }
         Some(Command::Gui { args }) => {
             gewu_gui::run_with_updates(args, env!("CARGO_PKG_VERSION"), !no_update_check).await
         }
@@ -158,6 +177,23 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_workflow_commands_without_starting_a_second_host() {
+        assert!(Cli::try_parse_from(["gewu", "workflow", "describe"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "gewu",
+                "workflow",
+                "submit",
+                "flow.yaml",
+                "--run-id",
+                "experiment-1"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["gewu", "workflow", "submit", "flow.yaml"]).is_err());
+    }
 
     #[test]
     fn parses_the_update_subcommand() {
