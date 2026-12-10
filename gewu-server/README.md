@@ -141,8 +141,10 @@ clients can update the usage gauge mid-ask. `used_tokens` is anchored to the
 prompt size the provider reported for the last request plus a local estimate
 of everything added since; `measured` says whether that anchor exists (`false`
 means a purely local estimate, e.g. before the first provider report or after
-a compaction/revert rewrote the history). Streamed `event`/`result` frames
-always carry `id: null`
+a compaction/revert rewrote the history). Estimates count an attachment as an
+attachment — image dimensions, document/audio/video size — never as its
+base64 length, which overstated a photo by two orders of magnitude. Streamed
+`event`/`result` frames always carry `id: null`
 (they come from the background ask task); replies (`ready`, `interrupted`,
 `error`, `pong`, `tools`, `agents`, `auth`, `usage`) echo the request's
 `id`, and `error` echoes it whenever it can be extracted.

@@ -99,6 +99,12 @@ pub struct PromptMeasurement {
     pub usage: TokenUsage,
     /// `Memory::messages().len()` when the request was sent.
     pub message_count: usize,
+    /// Estimated tokens of the application inference context attached to
+    /// that request. The provider's prompt count already includes it, so
+    /// compaction subtracts it before adding the snapshot of the request
+    /// about to be sent.
+    #[serde(default)]
+    pub inference_tokens: usize,
 }
 
 /// The main runtime that orchestrates conversation flow, tool execution, and context management.
@@ -468,9 +474,11 @@ impl Agent {
                         }
                     }
                 }
-                let context_tokens = crate::compaction::active_context(self.memory.messages())
-                    .estimate_tokens()
-                    .saturating_add(snapshot.text.len().div_ceil(4));
+                // Prefer the provider-reported prompt size of the previous
+                // request over the local estimate: it already accounts for
+                // media, the system prompt and tool schemas.
+                let context_tokens = self
+                    .context_usage_for_compaction(snapshot.text.len().div_ceil(4));
                 let compacting = crate::compaction::is_overflow(context_tokens, self.context_limit);
                 if compacting {
                     yield AgentEvent::Status { message: "Compacting context…".into() };
@@ -492,6 +500,7 @@ impl Agent {
                 // exactly this prefix. Anything appended later (this
                 // turn's output, tool results) is reported as an estimate.
                 let memory_len_at_request = self.memory.messages().len();
+                let request_inference_tokens = snapshot.text.len().div_ceil(4);
                 let mut messages =
                     prepare_provider_messages(self.memory.messages(), &self.system_prompt);
                 // One snapshot per request. It is transient: it never enters
@@ -587,6 +596,7 @@ impl Agent {
                             let measurement = PromptMeasurement {
                                 usage: *usage,
                                 message_count: memory_len_at_request,
+                                inference_tokens: request_inference_tokens,
                             };
                             self.last_request = Some(measurement);
                             let session_state = self.session_state.clone();
@@ -944,6 +954,34 @@ impl Agent {
                 crate::compaction::active_context(messages).estimate_tokens(),
                 false,
             ),
+        }
+    }
+
+    /// The figure compaction acts on: the provider-measured prompt of the
+    /// last request (minus the inference context then attached) plus the
+    /// estimate of everything appended since and the inference context of
+    /// the request about to be sent. Without a measurement it is the local
+    /// estimate plus that inference context.
+    ///
+    /// Unlike [`Agent::context_usage`], this includes the system prompt and
+    /// tool schemas the provider bills for, so compaction can fire earlier
+    /// than the meter suggests.
+    pub(crate) fn context_usage_for_compaction(&self, inference_tokens: usize) -> usize {
+        let messages = self.memory.messages();
+        match &self.last_request {
+            Some(measurement) if measurement.message_count <= messages.len() => {
+                let delta =
+                    crate::compaction::active_context(&messages[measurement.message_count..])
+                        .estimate_tokens();
+                usize::try_from(measurement.usage.prompt_tokens())
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(measurement.inference_tokens)
+                    .saturating_add(delta)
+                    .saturating_add(inference_tokens)
+            }
+            _ => crate::compaction::active_context(messages)
+                .estimate_tokens()
+                .saturating_add(inference_tokens),
         }
     }
 
@@ -1502,6 +1540,17 @@ mod tests {
             provider.stream_status = Some(error.to_string());
             provider
         }
+    }
+
+    /// Base64 PNG carrying only an IHDR chunk: enough for header-based
+    /// dimension parsing, small enough to embed in assertions.
+    fn png_base64(width: u32, height: u32) -> String {
+        use base64::Engine as _;
+        let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
     /// The retry notice a mock provider reports: first attempt, fixed 4s
@@ -2365,6 +2414,7 @@ mod tests {
                         ..TokenUsage::default()
                     },
                     message_count: 5,
+                    inference_tokens: 0,
                 }),
             )
             .await?;
@@ -2408,10 +2458,11 @@ mod tests {
             .await;
         agent.last_request = Some(PromptMeasurement {
             usage: TokenUsage {
-                input_tokens: 5_000,
+                input_tokens: 20_000,
                 ..TokenUsage::default()
             },
             message_count: 2,
+            inference_tokens: 0,
         });
 
         assert!(agent.compact_if_needed().await?);
@@ -2419,6 +2470,118 @@ mod tests {
             !agent.context_usage().1,
             "the compacted history cannot reuse the pre-compaction anchor"
         );
+        Ok(())
+    }
+
+    /// A compaction fired by an attachment must not swallow the attachment:
+    /// the model has to receive the image the request was about.
+    #[tokio::test]
+    async fn an_attached_image_survives_compaction() -> Result<()> {
+        let summary = vec![
+            ProviderEvent::ContentDelta {
+                delta: "summary".into(),
+            },
+            ProviderEvent::Finish { reason: None },
+        ];
+        let answer = vec![
+            ProviderEvent::ContentDelta {
+                delta: "answer".into(),
+            },
+            ProviderEvent::Finish { reason: None },
+        ];
+        let provider = Arc::new(MockProvider::new(vec![summary, answer]));
+        let mut agent = Agent::builder()
+            .llm(provider.clone())
+            .context_limit(20_100)
+            .build()?;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Text {
+                    text: "x".repeat(40_400),
+                }],
+            })
+            .await;
+        let image = png_base64(1024, 768);
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![
+                    ContentPart::Text {
+                        text: "what is in this picture?".into(),
+                    },
+                    ContentPart::Image {
+                        data: image.clone(),
+                        mime_type: "image/png".into(),
+                    },
+                ],
+            })
+            .await;
+
+        for event in agent.ask("and now?").collect::<Vec<_>>().await {
+            event?;
+        }
+
+        assert!(
+            agent.memory.messages().iter().any(|message| matches!(
+                message,
+                Message::Compaction { media, .. } if !media.is_empty()
+            )),
+            "the checkpoint must carry the attachment"
+        );
+        let requests = provider.captured_requests.lock().unwrap();
+        let summary_request = serde_json::to_string(&requests[0])?;
+        assert!(
+            !summary_request.contains(&image),
+            "the summarizer keeps the payload out of its own request"
+        );
+        let request = serde_json::to_string(requests.last().unwrap())?;
+        assert!(request.contains("<conversation-checkpoint>"));
+        assert!(
+            request.contains(&image),
+            "the attachment must survive into the compacted request"
+        );
+        Ok(())
+    }
+
+    /// The measured prompt size decides the trigger: a 2 MB base64 image
+    /// makes the local estimate claim overflow long before the provider sees
+    /// a large request.
+    #[tokio::test]
+    async fn a_measured_prompt_size_prevents_a_false_compaction() -> Result<()> {
+        let mut agent = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .context_limit(256_000)
+            .build()?;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Image {
+                    data: "A".repeat(2 * 1024 * 1024),
+                    mime_type: "image/jpeg".into(),
+                }],
+            })
+            .await;
+        let estimated = agent.context_usage_for_compaction(0);
+        assert!(
+            estimated < 5_000,
+            "media is not charged by base64 length, got {estimated}"
+        );
+        assert!(
+            crate::compaction::estimate_tokens(&"A".repeat(2 * 1024 * 1024)) > 256_000,
+            "the old length-based figure is what used to overflow the window"
+        );
+
+        agent.last_request = Some(PromptMeasurement {
+            usage: TokenUsage {
+                input_tokens: 3_000,
+                ..TokenUsage::default()
+            },
+            message_count: 1,
+            inference_tokens: 200,
+        });
+        assert_eq!(agent.context_usage_for_compaction(300), 3_100);
+        assert!(!agent.compact_if_needed().await?);
         Ok(())
     }
 

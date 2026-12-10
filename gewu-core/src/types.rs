@@ -465,7 +465,16 @@ impl<'de> Deserialize<'de> for RetryKind {
 pub enum Message {
     /// Durable context boundary. Earlier messages remain in the transcript,
     /// but only this checkpoint and subsequent messages reach the model.
-    Compaction { summary: String, recent: String },
+    Compaction {
+        summary: String,
+        recent: String,
+        /// Attachments kept from the verbatim tail. A checkpoint is rendered
+        /// as a plain user message, so media has to travel with it or the
+        /// model would never see an image the user attached in the turn
+        /// that triggered the compaction.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<ContentPart>,
+    },
     /// A system message, typically used to set agent behavior/instructions.
     System {
         /// The content of the system message.

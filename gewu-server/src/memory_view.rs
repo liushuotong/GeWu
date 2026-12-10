@@ -75,10 +75,18 @@ async fn print_session(pool: &SqlitePool, session_id: &str) -> Result<()> {
 
 fn format_message(message: &Message) -> (&'static str, String) {
     match message {
-        Message::Compaction { summary, recent } => (
-            "COMPACTION",
-            format!("{summary}\n\nRecent context:\n{recent}"),
-        ),
+        Message::Compaction {
+            summary,
+            recent,
+            media,
+        } => {
+            let mut text = format!("{summary}\n\nRecent context:\n{recent}");
+            if !media.is_empty() {
+                text.push_str("\n\nAttachments:\n");
+                text.push_str(&format_content_parts(media));
+            }
+            ("COMPACTION", text)
+        }
         Message::System { content } => ("SYSTEM", content.clone()),
         Message::User { content } => ("USER", format_content_parts(content)),
         Message::Assistant {
@@ -285,6 +293,22 @@ mod tests {
                 .contains("Tool call: websearch")
         );
         assert!(format_message(&tool).1.contains("websearch [call: call-1]"));
+    }
+
+    #[test]
+    fn checkpoint_listing_shows_carried_attachments() {
+        let checkpoint = Message::Compaction {
+            summary: "the user asked about a picture".to_string(),
+            recent: "[User]: look".to_string(),
+            media: vec![ContentPart::Image {
+                data: "cG5n".to_string(),
+                mime_type: "image/png".to_string(),
+            }],
+        };
+        let text = format_message(&checkpoint).1;
+        assert!(text.contains("the user asked about a picture"));
+        assert!(text.contains("[image: image/png]"));
+        assert!(!text.contains("cG5n"), "payloads stay out of the listing");
     }
 
     #[tokio::test]

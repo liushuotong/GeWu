@@ -6,6 +6,64 @@ use gewu_protocol::plugin::HostAction;
 use gewu_server::plugins::{PluginHost, stdio::Limits};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::sync::{Mutex, MutexGuard};
+
+/// The marketplace tests in this binary share process-wide state: one sets
+/// `HOME` and the marketplace key, the other resolves the host from them.
+/// Running them concurrently made the second one fail against a half-torn
+/// temporary home, so they take turns.
+static ENV: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Sets the marketplace environment for the duration of a test and restores
+/// whatever the process had before.
+struct ScopedEnv {
+    _lock: MutexGuard<'static, ()>,
+    home: Option<OsString>,
+    key: Option<OsString>,
+}
+
+impl ScopedEnv {
+    fn new() -> Self {
+        let lock = env_lock();
+        Self {
+            _lock: lock,
+            home: std::env::var_os("HOME"),
+            key: std::env::var_os("GEWU_MARKETPLACE_PUBLIC_KEY"),
+        }
+    }
+
+    fn set(&self, home: &std::path::Path, key: &str) {
+        // SAFETY: this guard is the only holder of the environment lock in
+        // this binary, and no test thread reads these variables elsewhere.
+        unsafe {
+            std::env::set_var("HOME", home);
+            std::env::set_var("GEWU_MARKETPLACE_PUBLIC_KEY", key);
+        }
+    }
+}
+
+impl Drop for ScopedEnv {
+    fn drop(&mut self) {
+        // SAFETY: as above; the guard keeps other marketplace tests out
+        // until the previous values are back in place.
+        unsafe {
+            match &self.home {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.key {
+                Some(key) => std::env::set_var("GEWU_MARKETPLACE_PUBLIC_KEY", key),
+                None => std::env::remove_var("GEWU_MARKETPLACE_PUBLIC_KEY"),
+            }
+        }
+    }
+}
 
 #[tokio::test]
 async fn marketplace_search_reads_the_signed_offline_cache() {
@@ -34,14 +92,8 @@ async fn marketplace_search_reads_the_signed_offline_cache() {
         BASE64.encode(keypair.sign(&index).as_ref()),
     )
     .unwrap();
-    // SAFETY: this binary has one test, so no other thread reads the environment.
-    unsafe {
-        std::env::set_var("HOME", home.path());
-        std::env::set_var(
-            "GEWU_MARKETPLACE_PUBLIC_KEY",
-            BASE64.encode(keypair.public_key().as_ref()),
-        );
-    }
+    let env = ScopedEnv::new();
+    env.set(home.path(), &BASE64.encode(keypair.public_key().as_ref()));
     let host = PluginHost::from_config(&BTreeMap::new(), None, Limits::default()).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let value = host
@@ -73,6 +125,7 @@ async fn marketplace_search_reads_the_signed_offline_cache() {
 
 #[tokio::test]
 async fn bundled_marketplace_cannot_be_disabled() {
+    let _env = env_lock();
     let host = PluginHost::from_config(&BTreeMap::new(), None, Limits::default()).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let error = host

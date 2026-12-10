@@ -42,7 +42,7 @@
 //! }
 //! ```
 
-use crate::types::{Message, ProviderEvent, TokenUsage, ToolContext, ToolResult};
+use crate::types::{ContentPart, Message, ProviderEvent, TokenUsage, ToolContext, ToolResult};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
@@ -479,9 +479,18 @@ pub trait Memory: Send + Sync {
 
     /// Persist a completed checkpoint before activating its context boundary.
     /// Backends that can fail writes must override this and propagate errors.
-    async fn add_checkpoint(&mut self, summary: String, recent: String) -> anyhow::Result<()> {
-        self.add_message(Message::Compaction { summary, recent })
-            .await;
+    async fn add_checkpoint(
+        &mut self,
+        summary: String,
+        recent: String,
+        media: Vec<ContentPart>,
+    ) -> anyhow::Result<()> {
+        self.add_message(Message::Compaction {
+            summary,
+            recent,
+            media,
+        })
+        .await;
         Ok(())
     }
 

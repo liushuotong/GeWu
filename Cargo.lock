@@ -1160,6 +1160,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "base64",
  "chrono",
  "futures",
  "gewu-providers",

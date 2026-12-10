@@ -121,6 +121,7 @@ pub(super) fn public_message(message: Message) -> Option<Message> {
         Message::Compaction { summary, .. } => Message::Compaction {
             summary: public_text(&summary, TOOL_LIMIT),
             recent: String::new(),
+            media: vec![],
         },
     })
 }

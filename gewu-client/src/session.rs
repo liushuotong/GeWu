@@ -987,6 +987,7 @@ mod tests {
         loaded.apply_message(&Message::Compaction {
             summary: "summary".into(),
             recent: "serialized context".into(),
+            media: vec![],
         });
         assert_eq!(live.blocks, loaded.blocks);
         assert_eq!(

@@ -48,7 +48,7 @@ pub mod workflows;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use gewu_core::traits::{Memory, SessionStateStore};
-use gewu_core::types::Message;
+use gewu_core::types::{ContentPart, Message};
 use sqlx::{Row, sqlite::SqlitePool};
 use tracing::{error, info};
 
@@ -1071,9 +1071,18 @@ impl SqliteMemory {
 
 #[async_trait]
 impl Memory for SqliteMemory {
-    async fn add_checkpoint(&mut self, summary: String, recent: String) -> anyhow::Result<()> {
-        self.try_add_message(Message::Compaction { summary, recent })
-            .await
+    async fn add_checkpoint(
+        &mut self,
+        summary: String,
+        recent: String,
+        media: Vec<ContentPart>,
+    ) -> anyhow::Result<()> {
+        self.try_add_message(Message::Compaction {
+            summary,
+            recent,
+            media,
+        })
+        .await
     }
     async fn try_add_message(&mut self, message: Message) -> anyhow::Result<()> {
         let content = serde_json::to_string(&message)?;
@@ -1181,7 +1190,7 @@ impl Memory for SqliteMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gewu_core::types::{ContentPart, Message};
+    use gewu_core::types::ContentPart;
     use sqlx::sqlite::SqlitePoolOptions;
 
     #[tokio::test]
@@ -1402,7 +1411,7 @@ mod tests {
         memory.add_message(user("first")).await;
         memory.add_message(user("second")).await;
         memory
-            .add_checkpoint("summary".into(), "tail".into())
+            .add_checkpoint("summary".into(), "tail".into(), vec![])
             .await?;
         memory.add_message(user("third")).await;
         let original = memory.messages().to_vec();
@@ -1442,10 +1451,10 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         memory
-            .add_checkpoint("first".into(), "recent".into())
+            .add_checkpoint("first".into(), "recent".into(), vec![])
             .await?;
         memory
-            .add_checkpoint("latest".into(), "tail".into())
+            .add_checkpoint("latest".into(), "tail".into(), vec![])
             .await?;
         let loaded = SqliteMemory::new(pool.clone(), "compact".into()).await?;
         assert_eq!(loaded.messages().len(), 3);
@@ -1458,13 +1467,15 @@ mod tests {
         assert_eq!(
             gewu_core::compaction::active_context(loaded.messages()).to_messages(),
             vec![gewu_core::compaction::build_checkpoint_message(
-                "latest", "tail"
+                "latest",
+                "tail",
+                &[]
             )]
         );
         pool.close().await;
         assert!(
             memory
-                .add_checkpoint("failed".into(), "".into())
+                .add_checkpoint("failed".into(), "".into(), vec![])
                 .await
                 .is_err()
         );
