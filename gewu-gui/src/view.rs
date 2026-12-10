@@ -1560,10 +1560,24 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     if let Some((used, limit)) = tab.context.filter(|(used, limit)| *used > 0 && *limit > 0) {
         let pct = (used * 100 / limit).min(100);
         let class = if pct >= 80 { "usage warn" } else { "usage" };
+        // A measured figure is anchored to the provider-reported prompt of
+        // the last request (the change since is a local estimate); without
+        // an anchor the whole figure is estimated, which the `~` marks.
+        let (marker, basis) = if tab.measured {
+            (
+                "",
+                "provider-measured at the last request plus the change since",
+            )
+        } else {
+            (
+                "~",
+                "estimated locally; the provider has not reported a prompt size yet",
+            )
+        };
         let _ = write!(
             out,
-            "<span class=\"{class}\" title=\"{used} / {limit} tokens\">\
-             <span class=\"v\">{} / {} ({}%)</span></span>",
+            "<span class=\"{class}\" title=\"{used} / {limit} tokens ({basis})\">\
+             <span class=\"v\">{marker}{} / {} ({}%)</span></span>",
             format_k(used),
             format_k(limit),
             pct
@@ -4195,6 +4209,27 @@ mod tests {
         ws.tab_mut(id).unwrap().context = Some((34_000, 128_000));
         let html = status_html(ws.tab(id).unwrap(), &[]);
         assert!(!html.contains("cache"), "{html}");
+    }
+
+    #[test]
+    fn status_marks_whether_context_usage_is_measured() {
+        // No provider measurement yet: the whole figure is an estimate.
+        let (mut ws, id) = tab_with_blocks(vec![]);
+        ws.tab_mut(id).unwrap().context = Some((34_000, 128_000));
+        let html = status_html(ws.tab(id).unwrap(), &[]);
+        assert!(html.contains(">~34k / 128k (26%)</span>"), "{html}");
+        assert!(html.contains("estimated locally"), "{html}");
+
+        // Measured at the last request: no estimate marker; the title says
+        // where the anchor came from.
+        let (mut ws, id) = tab_with_blocks(vec![]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.context = Some((34_000, 128_000));
+        tab.measured = true;
+        let html = status_html(ws.tab(id).unwrap(), &[]);
+        assert!(html.contains(">34k / 128k (26%)</span>"), "{html}");
+        assert!(html.contains("provider-measured"), "{html}");
+        assert!(!html.contains(">~34k"), "{html}");
     }
 
     #[test]

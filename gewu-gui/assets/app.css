@@ -2261,6 +2261,45 @@ body {
   border-left-color: var(--warn);
 }
 
+/* Background-task notices share this component with errors: one tone
+   vocabulary for the transcript row, the live notice and the alert box. */
+.alert.finished {
+  border-left-color: var(--accent);
+}
+
+.alert.failed {
+  border-left-color: var(--error);
+}
+
+.alert.canceled {
+  border-left-color: var(--text-faint);
+}
+
+/* A background-task notice opens its output when the body is clicked. */
+.alert[data-bash-completion] {
+  cursor: pointer;
+}
+
+.alert-action {
+  flex: none;
+  background: transparent;
+  border: 1px solid var(--accent-dim);
+  border-radius: 4px;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  padding: 1px 8px;
+}
+
+.alert-action:hover {
+  background: var(--accent-soft);
+}
+
+.alert-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .alert.leaving {
   opacity: 0;
   transition: opacity 0.25s ease;
@@ -2322,18 +2361,6 @@ body {
   animation: toast-in 0.18s var(--ease);
   overflow-wrap: anywhere;
 }
-
-.toast.completion { border-color: var(--accent); cursor: pointer; text-align: left; }
-.toast.completion.failed { border-color: var(--warn); }
-
-.toast.bash-completion {
-  border-color: var(--line-strong);
-  border-left-color: var(--accent-dim);
-  color: var(--text-dim);
-  font-size: 11px;
-}
-.toast.bash-completion.failed { border-left-color: var(--warn); }
-.toast.bash-completion:hover { color: var(--text); border-color: var(--accent-dim); }
 
 .toast.leaving {
   opacity: 0;

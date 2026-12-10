@@ -132,6 +132,9 @@ impl Agent {
         self.memory
             .add_checkpoint(summary_text.trim().to_string(), plan.recent)
             .await?;
+        // The measured prefix was just replaced by the checkpoint: the meter
+        // must re-anchor on the compacted history, not the old boundary.
+        self.forget_prompt_measurement().await;
         Ok(true)
     }
 }

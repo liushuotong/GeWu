@@ -422,12 +422,14 @@ fn test_agent_event_usage_round_trip() {
             output_tokens: 500,
             reasoning_tokens: 120,
         }),
+        measured: true,
     };
 
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["type"], "usage");
     assert_eq!(json["used_tokens"], 34_000);
     assert_eq!(json["context_limit"], 128_000);
+    assert_eq!(json["measured"], true);
     // Provider usage serializes inline (not skipped) when present.
     assert_eq!(json["provider"]["cached_tokens"], 30_000);
 
@@ -445,6 +447,7 @@ fn test_agent_event_usage_round_trip() {
             used_tokens: 10,
             context_limit: 100,
             provider: None,
+            measured: false,
         }
     );
     let encoded = serde_json::to_string(&legacy).unwrap();

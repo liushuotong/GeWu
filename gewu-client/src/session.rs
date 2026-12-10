@@ -1735,6 +1735,7 @@ mod tests {
                 used_tokens: 10,
                 context_limit: 100,
                 provider: None,
+                measured: false,
             }),
             None
         );

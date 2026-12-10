@@ -370,10 +370,13 @@ impl SqliteAgentFactory {
             Some(limit) => template.with_context_limit(limit),
             None => template,
         };
-        let agent =
+        let mut agent =
             template
                 .with_llm(provider)
                 .spawn(session_id.as_str(), Box::new(memory), reminder);
+        // The context meter's provider-measured anchor is durable: a resumed
+        // session reports the same measured figure it had before the restart.
+        agent.restore_prompt_measurement().await;
         Ok((agent, session_id))
     }
 
@@ -848,7 +851,11 @@ pub async fn create_agent(
     if let Some(log) = log {
         builder = builder.with_log(log);
     }
-    Ok((builder.build()?, registry))
+    let mut agent = builder.build()?;
+    // The context meter's provider-measured anchor is durable: a resumed
+    // session reports the same measured figure it had before the restart.
+    agent.restore_prompt_measurement().await;
+    Ok((agent, registry))
 }
 
 /// Build profile configuration without opening or reloading conversation memory.

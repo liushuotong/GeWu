@@ -32,3 +32,9 @@ opt-level = 3
 
 [profile.dev.package.gif]
 opt-level = 3
+
+# Workflow packages are pinned to a SHA-256 of the running executable, hashed
+# once per process on first use. Unoptimized SHA-256 runs at ~30 MB/s, which
+# turns a debug binary into a ten-second stall; optimized it is memory-bound.
+[profile.dev.package.sha2]
+opt-level = 3

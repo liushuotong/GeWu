@@ -47,6 +47,9 @@ pub struct Tab {
     pub reasoning_effort: Option<String>,
     /// Context usage `(used tokens, context limit)`.
     pub context: Option<(u64, u64)>,
+    /// Whether `context.0` is anchored to a provider-reported prompt size
+    /// rather than a purely local estimate.
+    pub measured: bool,
     /// Provider-reported token accounting accumulated across the session,
     /// from which the status line derives the cache hit rate.
     pub cache: Option<TokenUsage>,
@@ -106,6 +109,7 @@ impl Tab {
             model_selector: None,
             reasoning_effort: None,
             context: None,
+            measured: false,
             cache: None,
             expanded_groups: HashSet::new(),
             collapsed_groups: HashSet::new(),

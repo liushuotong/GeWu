@@ -1528,22 +1528,26 @@ import {mountChat} from '/chat-ui/chat.js';
       if (job.status === 'running') continue;
       const key = JSON.stringify([message.endpoint, job.session_id, job.job_id]);
       if (bashCompletionSeen.has(key)) continue;
-      const node = document.createElement('button');
-      node.type = 'button';
-      node.className = `toast completion bash-completion ${job.status === 'succeeded' ? 'finished' : job.status === 'canceled' ? '' : 'failed'}`;
-      node.dataset.bashCompletion = job.job_id;
       const label = document.querySelector(`[data-session-tab="${message.tab}"] .session-label`)?.textContent || job.session_id.slice(0, 8);
-      node.textContent = `${label.slice(0,48)} · Background task ${job.status.replaceAll('_', ' ')}${job.cleanup_pending ? ' (cleanup pending)' : ''} · View output`;
-      node.addEventListener('click', () => {
-        node.remove();
-        requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
-      });
-      el.toasts.appendChild(node);
-      while (el.toasts.querySelectorAll('.bash-completion').length > 32) el.toasts.querySelector('.bash-completion').remove();
+      const level = job.status === 'succeeded' ? 'finished' : job.status === 'canceled' ? 'canceled' : 'failed';
+      const text = `${label.slice(0,48)} · Background task ${job.status.replaceAll('_', ' ')}${job.cleanup_pending ? ' (cleanup pending)' : ''}`;
+      const open = () => requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
+      showAlert(text, level, `bash:${key}`, {label: 'View output', onClick: open});
+      const notice = el.alerts.querySelector(`.alert[data-alert-key="${CSS.escape(`bash:${key}`)}"]`);
+      if (notice) {
+        notice.dataset.bashCompletion = job.job_id;
+        // The whole notice opens the output, like the badge it replaces; the
+        // action and dismiss buttons keep their own handlers.
+        notice.addEventListener('click', (event) => {
+          if (event.target.closest('button')) return;
+          removeAlert(notice);
+          open();
+        });
+      }
+      while (el.alerts.querySelectorAll('[data-bash-completion]').length > 32) el.alerts.querySelector('[data-bash-completion]').remove();
       bashCompletionSeen.add(key);
       while (bashCompletionSeen.size > 256) bashCompletionSeen.delete(bashCompletionSeen.values().next().value);
       try { sessionStorage.setItem('gewu-bash-completions', JSON.stringify([...bashCompletionSeen])); } catch {}
-      setTimeout(() => node.remove(), 20000);
     }
     syncLiveWork();
   }
@@ -2609,7 +2613,11 @@ import {mountChat} from '/chat-ui/chat.js';
   // Keyed alerts (e.g. retries of one failure) update a single entry in
   // place instead of stacking.
 
-  function showAlert(text, level = "error", key = null) {
+  // Levels decide how long a notice stays: problems and failed background
+  // tasks wait for a dismissal, warnings and routine completions expire.
+  const ALERT_LIFETIME = {warning: 10000, finished: 15000, canceled: 15000};
+
+  function showAlert(text, level = "error", key = null, action = null) {
     const value = String(text || "").trim();
     if (!value) return;
     if (key) {
@@ -2639,6 +2647,17 @@ import {mountChat} from '/chat-ui/chat.js';
     const label = document.createElement("span");
     label.className = "alert-text";
     label.textContent = value;
+    if (action) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "alert-action";
+      button.textContent = action.label;
+      button.addEventListener("click", () => {
+        removeAlert(entry);
+        action.onClick?.();
+      });
+      entry.append(button);
+    }
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.className = "alert-dismiss";
@@ -2649,9 +2668,8 @@ import {mountChat} from '/chat-ui/chat.js';
     el.alerts.appendChild(entry);
     refreshAlerts();
 
-    if (level === "warning") {
-      setTimeout(() => removeAlert(entry), 10000);
-    }
+    const lifetime = ALERT_LIFETIME[level];
+    if (lifetime) setTimeout(() => removeAlert(entry), lifetime);
   }
 
   function removeAlert(entry) {
@@ -2673,7 +2691,6 @@ import {mountChat} from '/chat-ui/chat.js';
       head.className = "alerts-head";
       const title = document.createElement("span");
       title.className = "alerts-title";
-      title.textContent = "Problems";
       const dismissAll = document.createElement("button");
       dismissAll.type = "button";
       dismissAll.className = "alerts-dismiss-all";
@@ -2685,6 +2702,15 @@ import {mountChat} from '/chat-ui/chat.js';
       el.alerts.prepend(head);
     } else if (entries.length <= 1 && head) {
       head.remove();
+      head = null;
+    }
+    if (head) {
+      const problems = [...entries].some((entry) =>
+        entry.classList.contains("error") ||
+        entry.classList.contains("warning") ||
+        entry.classList.contains("failed"),
+      );
+      head.querySelector(".alerts-title").textContent = problems ? "Problems" : "Notifications";
     }
   }
 

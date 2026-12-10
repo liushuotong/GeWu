@@ -1017,6 +1017,7 @@ impl GuiSession {
             Ok(usage) if usage.used_tokens > 0 && usage.context_limit > 0 => {
                 let tab = self.workspace.tab_mut(tab_id).expect("active tab");
                 tab.context = Some((usage.used_tokens, usage.context_limit));
+                tab.measured = usage.measured;
                 tab.cache = usage.provider_usage;
             }
             Ok(_) => {}
@@ -1053,6 +1054,7 @@ impl GuiSession {
             Ok(usage) if usage.used_tokens > 0 && usage.context_limit > 0 => {
                 if let Some(tab) = self.workspace.tab_mut(tab_id) {
                     tab.context = Some((usage.used_tokens, usage.context_limit));
+                    tab.measured = usage.measured;
                     tab.cache = usage.provider_usage;
                 }
             }
@@ -3106,9 +3108,11 @@ impl GuiSession {
                             used_tokens,
                             context_limit,
                             provider,
+                            measured,
                         }) => {
                             if used_tokens > 0 && context_limit > 0 {
                                 tab.context = Some((used_tokens, context_limit));
+                                tab.measured = measured;
                             }
                             if let Some(usage) = provider {
                                 tab.cache = Some(usage);

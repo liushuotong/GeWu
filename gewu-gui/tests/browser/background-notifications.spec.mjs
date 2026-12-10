@@ -38,6 +38,11 @@ test('two read-only observers both see the same completion',async({page,context}
     await writeFile(join(fixture.root,'release'),'go');
     await expect(page.locator('[data-bash-completion]')).toContainText('succeeded');
     await expect(other.locator('[data-bash-completion]')).toContainText('succeeded');
+    // One notice per browser: the durable transcript row carries no
+    // completion marker, so the live alert is the only match.
+    await expect(page.locator('[data-bash-completion]')).toHaveCount(1);
+    await expect(page.locator('[data-bash-completion]')).toHaveClass(/alert finished/);
+    await expect(page.locator('[data-bash-completion]').getByRole('button',{name:'View output',exact:true})).toBeVisible();
     await expect(page.getByText('Continued after background completion.',{exact:true})).toHaveCount(1);
     await expect(other.getByText('Continued after background completion.',{exact:true})).toHaveCount(1);
     expect(completionRequests(fixture)).toHaveLength(1);
@@ -118,12 +123,46 @@ test('Close releases the owned process and keeps the conversation reopenable',as
   } finally {await fixture.close();}
 });
 
+test('routine completions expire while failures wait for dismissal',async({page})=>{
+  const fixture=await startFixture({respond(turn,res){
+    const user=turn.messages.findLastIndex(message=>message.role==='user');
+    const asked=text(turn.messages[user]);
+    const ran=turn.messages.slice(user+1).some(message=>message.role==='tool');
+    const tool=asked.includes('start job')&&!ran;
+    const command=asked.includes('second')?'printf failure; exit 7':'printf first; sleep .1';
+    const delta=tool?{tool_calls:[{index:0,id:'job',type:'function',function:{name:'bash',arguments:JSON.stringify({command,run_in_background:true})}}]}:{content:'Parent is free'};
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    for (const [d,reason] of [[delta,null],[{},tool?'tool_calls':'stop']]) res.write(`data: ${JSON.stringify({id:'fixture',model:'fixture',object:'chat.completion.chunk',choices:[{index:0,delta:d,finish_reason:reason}]})}\n\n`);
+    res.end('data: [DONE]\n\n');
+  }});
+  try {
+    await start(page,fixture);
+    const notices=page.locator('[data-bash-completion]');
+    const succeeded=notices.filter({hasText:'succeeded'});
+    await expect(succeeded).toHaveCount(1);
+    await expect(succeeded).toHaveClass(/finished/);
+    const prompt=page.getByRole('textbox',{name:'Message'});
+    await expect(prompt).toBeEnabled();
+    await prompt.fill('start job second');await prompt.press('Enter');
+    await expect(notices).toHaveCount(2);
+    const failed=notices.filter({hasText:'failed'});
+    await expect(failed).toHaveClass(/failed/);
+    await expect(page.locator('.alerts-head .alerts-title')).toHaveText('Problems');
+    // A routine success clears itself; the failure stays until dismissed.
+    await expect(succeeded).toHaveCount(0,{timeout:25000});
+    await expect(failed).toHaveCount(1);
+    await failed.getByRole('button',{name:'Dismiss',exact:true}).click();
+    await expect(notices).toHaveCount(0);
+  } finally {await fixture.close();}
+});
+
 for (const [status,command,extra] of [['failed','printf failure; exit 7',{}],['timed_out','printf deadline; sleep 60',{timeout:150}]]) {
   test(`${status} completion reaches the agent and inspection adds no provider call`,async({page})=>{
     const fixture=await startFixture({respond:respond(command,extra)});
     try {
       await start(page,fixture,false);
       await expect(page.locator('[data-bash-completion]')).toContainText(status.replaceAll('_',' '));
+      await expect(page.locator('[data-bash-completion]')).toHaveClass(/alert failed/);
       await expect(page.getByText('Continued after background completion.',{exact:true})).toHaveCount(1);
       expect(completionRequests(fixture)).toHaveLength(1);
       const calls=fixture.requests.length;

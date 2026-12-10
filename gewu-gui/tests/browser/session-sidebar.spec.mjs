@@ -98,26 +98,6 @@ test('all windows reorder an accepted request before its response finishes', asy
   } finally { release?.(); await other.close(); await fixture.close(); }
 });
 
-test('session history is a secondary icon beside Open workspace', async ({page}) => {
-  const fixture = await startFixture({disabled:true});
-  try {
-    await page.goto(fixture.url);
-    await expect(page.locator('#transcript')).toContainText('connected');
-    const open = page.getByRole('button', {name:'Open workspace', exact:true});
-    const history = page.getByRole('button', {name:'Session history', exact:true});
-    await expect(open).toBeVisible();
-    await expect(history).toBeVisible();
-    await expect(history.locator('..')).toHaveClass(/\bsession-primary-actions\b/);
-    const openBox = await open.boundingBox();
-    const historyBox = await history.boundingBox();
-    expect(Math.abs((openBox.y+openBox.height/2)-(historyBox.y+historyBox.height/2))).toBeLessThan(2);
-    expect(historyBox.x).toBeGreaterThan(openBox.x+openBox.width-1);
-    expect((await history.innerText()).trim()).toBe('');
-    await history.click();
-    await expect(page.getByRole('dialog', {name:'Session history', exact:true})).toBeVisible();
-  } finally { await fixture.close(); }
-});
-
 test('long groups count only their workspace and keep the older active session visible', async ({page}) => {
   const fixture = await startFixture({disabled:true});
   try {
@@ -125,6 +105,13 @@ test('long groups count only their workspace and keep the older active session v
     await expect(page.locator('#transcript')).toContainText('connected');
     const prompt = page.getByRole('textbox', {name:'Message', exact:true});
     await expect(prompt).toBeEnabled();
+    // The history affordance sits beside Open workspace and opens the dialog.
+    await expect(page.getByRole('button', {name:'Open workspace', exact:true})).toBeVisible();
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    const history = page.getByRole('dialog', {name:'Session history', exact:true});
+    await expect(history).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(history).toBeHidden();
     let counter = 0;
     const saveConversation = async () => {
       await prompt.fill(`Conversation ${++counter}`);

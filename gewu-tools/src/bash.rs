@@ -623,9 +623,12 @@ mod tests {
         };
         let ctx = ToolContext::new("test-session", "test-msg");
         let result = tokio::time::timeout(
-            std::time::Duration::from_millis(2500),
+            // The command must not hit its own timeout before the shell exits:
+            // the point of the test is the pipe drain, and a loaded machine can
+            // otherwise kill the shell first.
+            std::time::Duration::from_millis(5000),
             tool.execute(
-                serde_json::json!({"command": "sleep 3 &", "timeout": 100}),
+                serde_json::json!({"command": "sleep 3 &", "timeout": 5000}),
                 &ctx,
             ),
         )

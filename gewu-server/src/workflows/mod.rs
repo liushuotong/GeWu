@@ -100,11 +100,17 @@ impl WorkflowService {
             (1..=16).contains(&worker_capacity),
             "Workflow worker capacity must be 1..=16"
         );
+        let started = std::time::Instant::now();
         let store = Arc::new(SqliteStore::new(pool.clone()).await?);
+        tracing::debug!("workflow store ready in {:?}", started.elapsed());
+        let init = std::time::Instant::now();
         storage::init(&pool).await?;
+        tracing::debug!("workflow storage init in {:?}", init.elapsed());
+        let identity = std::time::Instant::now();
         let build = gewu_tools::workflow::executable_identity()
             .await
             .map_err(anyhow::Error::msg)?;
+        tracing::debug!("workflow executable identity in {:?}", identity.elapsed());
         Ok(Arc::new(Self {
             notification_sender: std::sync::OnceLock::new(),
             pool,

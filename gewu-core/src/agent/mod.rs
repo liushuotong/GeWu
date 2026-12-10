@@ -61,6 +61,7 @@ use crate::types::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::error::Error;
 use std::path::PathBuf;
@@ -78,6 +79,27 @@ use self::execution::{
 /// Maximum number of tool calls from a single LLM turn that execute at the
 /// same time. Extra calls queue behind the semaphore until a slot frees up.
 const MAX_PARALLEL_TOOL_CALLS: usize = 8;
+
+/// Session-state key the context meter's anchor is persisted under.
+const PROMPT_MEASUREMENT_KEY: &str = "gewu.session.prompt_measurement";
+
+/// Provider-reported size of one request's prompt, used as the anchor for
+/// the context meter.
+///
+/// The meter reports this prompt size plus a local estimate of everything
+/// appended to memory after it. `message_count` is the length of
+/// [`Memory::messages`] at the moment the request was sent, so the estimate
+/// covers exactly the messages the provider has not measured yet. The
+/// anchor is persisted per session: a restarted process can keep reporting
+/// a measured figure as long as the history prefix it was taken over is
+/// still intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptMeasurement {
+    /// Provider-reported accounting for that single request.
+    pub usage: TokenUsage,
+    /// `Memory::messages().len()` when the request was sent.
+    pub message_count: usize,
+}
 
 /// The main runtime that orchestrates conversation flow, tool execution, and context management.
 ///
@@ -110,6 +132,11 @@ pub struct Agent {
     /// Provider-reported token usage accumulated across the whole session
     /// (every completed LLM request, including compaction requests).
     provider_usage: TokenUsage,
+    /// Provider-reported size of the most recent request: the context
+    /// meter's anchor. `None` until a provider reports usage, or after
+    /// history is rewritten (compaction, revert), which invalidates the
+    /// measured prefix.
+    last_request: Option<PromptMeasurement>,
     reminder: Reminder,
     /// Tools that stay advertised but must not execute in this mode.
     tool_policy: ToolPolicy,
@@ -221,6 +248,9 @@ impl Agent {
         self.tools = Arc::new(tools);
         self.reminder = reminder;
         self.tool_policy = tool_policy;
+        // The measured prompt carried the old system prompt and tool
+        // schemas; re-anchor on the next request under the new profile.
+        self.last_request = None;
     }
 
     /// Swap the LLM provider while retaining memory and all other runtime
@@ -458,6 +488,10 @@ impl Agent {
                 }
 
                 let mut aggregator = LlmResponseAggregator::new();
+                // Boundary for the context meter: the provider measures
+                // exactly this prefix. Anything appended later (this
+                // turn's output, tool results) is reported as an estimate.
+                let memory_len_at_request = self.memory.messages().len();
                 let mut messages =
                     prepare_provider_messages(self.memory.messages(), &self.system_prompt);
                 // One snapshot per request. It is transient: it never enters
@@ -546,6 +580,27 @@ impl Agent {
                         ProviderEvent::Finish { reason } => finish_reason = reason.clone(),
                         ProviderEvent::Usage { usage } => {
                             self.provider_usage.add(usage);
+                            // Anchor the context meter to this prompt and
+                            // persist it. The writes borrow only the state
+                            // handle: the provider stream still holds a
+                            // borrow of `self.llm` for the whole turn.
+                            let measurement = PromptMeasurement {
+                                usage: *usage,
+                                message_count: memory_len_at_request,
+                            };
+                            self.last_request = Some(measurement);
+                            let session_state = self.session_state.clone();
+                            let session_id = self.session_id.clone();
+                            if let Err(error) = session_state
+                                .write(
+                                    &session_id,
+                                    PROMPT_MEASUREMENT_KEY,
+                                    &Some(measurement),
+                                )
+                                .await
+                            {
+                                warn!("Failed to persist the context measurement: {error}");
+                            }
                         }
                         _ => {}
                     }
@@ -866,15 +921,80 @@ impl Agent {
         had_batch
     }
 
-    /// Builds the context-usage event from the current conversation estimate
-    /// plus the provider-reported token accounting for the whole session.
+    /// The conversation's context-window usage, and whether it is anchored
+    /// to a provider-reported prompt size.
+    ///
+    /// With an anchor the figure is the measured prompt plus a local
+    /// estimate of the messages appended since that request. Without one it
+    /// is the same local estimate compaction acts on. The anchor lags by at
+    /// most one request: the provider can only report a prompt it has seen.
+    pub fn context_usage(&self) -> (usize, bool) {
+        let messages = self.memory.messages();
+        match &self.last_request {
+            Some(measurement) if measurement.message_count <= messages.len() => {
+                let delta =
+                    crate::compaction::active_context(&messages[measurement.message_count..])
+                        .estimate_tokens();
+                let measured = usize::try_from(measurement.usage.prompt_tokens())
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(delta);
+                (measured, true)
+            }
+            _ => (
+                crate::compaction::active_context(messages).estimate_tokens(),
+                false,
+            ),
+        }
+    }
+
+    /// Builds the context-usage event from [`Agent::context_usage`] plus the
+    /// provider-reported token accounting for the whole session.
     fn usage_event(&self) -> AgentEvent {
-        let used_tokens: usize =
-            crate::compaction::active_context(self.memory.messages()).estimate_tokens();
+        let (used_tokens, measured) = self.context_usage();
         AgentEvent::Usage {
             used_tokens: used_tokens as u64,
             context_limit: self.context_limit as u64,
             provider: Some(self.provider_usage),
+            measured,
+        }
+    }
+
+    /// Restores the context meter's anchor persisted by a previous process.
+    ///
+    /// The anchor names a prefix of the restored history. A stored boundary
+    /// past the end of that history means the conversation was compacted or
+    /// reverted after the measurement; the anchor is then discarded and the
+    /// meter falls back to the local estimate.
+    pub async fn restore_prompt_measurement(&mut self) {
+        match self
+            .session_state
+            .read::<Option<PromptMeasurement>>(&self.session_id, PROMPT_MEASUREMENT_KEY)
+            .await
+        {
+            Ok(Some(Some(measurement)))
+                if measurement.message_count <= self.memory.messages().len() =>
+            {
+                self.last_request = Some(measurement);
+            }
+            Ok(_) => {}
+            Err(error) => warn!("Failed to restore the context measurement: {error}"),
+        }
+    }
+
+    /// Drops the context meter's anchor: the history it measured was
+    /// rewritten (compaction, revert), so the measured prefix is gone.
+    pub async fn forget_prompt_measurement(&mut self) {
+        self.last_request = None;
+        if let Err(error) = self
+            .session_state
+            .write(
+                &self.session_id,
+                PROMPT_MEASUREMENT_KEY,
+                &Option::<PromptMeasurement>::None,
+            )
+            .await
+        {
+            warn!("Failed to clear the context measurement: {error}");
         }
     }
 
@@ -1080,6 +1200,7 @@ impl AgentTemplate {
             log: self.log,
             session_state: self.session_state,
             provider_usage: TokenUsage::default(),
+            last_request: None,
             reminder,
             working_directory: self.working_directory,
             inference_context: None,
@@ -1265,6 +1386,7 @@ impl AgentBuilder {
             log: self.log,
             enforcement: self.enforcement,
             provider_usage: TokenUsage::default(),
+            last_request: None,
             reminder: self.reminder,
             tool_policy: self.tool_policy,
             session_state: self.session_state.unwrap_or_else(SessionState::in_memory),
@@ -2122,6 +2244,181 @@ mod tests {
         assert_eq!(usage["cached_tokens"], 700);
         assert_eq!(usage["reasoning_tokens"], 5);
         assert_eq!(usage["output_tokens"], 20);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_usage_anchors_on_the_provider_prompt_and_estimates_the_delta() -> Result<()> {
+        let mut agent = Agent::builder()
+            .llm(Arc::new(MockProvider::new(vec![vec![
+                ProviderEvent::ContentDelta {
+                    delta: "hello world, this is the reply text".to_string(),
+                },
+                ProviderEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        cached_tokens: 700,
+                        output_tokens: 20,
+                        ..TokenUsage::default()
+                    },
+                },
+                ProviderEvent::Finish { reason: None },
+            ]])))
+            .build()?;
+
+        // No provider report yet: the meter is a local estimate.
+        assert_eq!(agent.context_usage(), (0, false));
+
+        let events = agent.ask("hello").collect::<Vec<_>>().await;
+        assert!(events.iter().all(|e| e.is_ok()));
+
+        // Measured: the reported prompt plus an estimate of everything the
+        // request did not see (here, the assistant reply appended after it).
+        let messages = agent.memory.messages();
+        assert_eq!(messages.len(), 2, "user prompt + assistant reply");
+        let delta = crate::compaction::active_context(&messages[1..]).estimate_tokens();
+        assert_eq!(agent.context_usage(), (800 + delta, true));
+
+        // The usage event carries the same figure and the measured flag.
+        let last = events
+            .into_iter()
+            .filter_map(|event| match event.ok()? {
+                AgentEvent::Usage {
+                    used_tokens,
+                    measured,
+                    ..
+                } => Some((used_tokens, measured)),
+                _ => None,
+            })
+            .next_back()
+            .expect("a usage event");
+        assert_eq!(last, ((800 + delta) as u64, true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prompt_measurement_survives_a_restart() -> Result<()> {
+        let state = SessionState::in_memory();
+        let mut first = Agent::builder()
+            .llm(Arc::new(MockProvider::new(vec![vec![
+                ProviderEvent::ContentDelta {
+                    delta: "reply".to_string(),
+                },
+                ProviderEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        cached_tokens: 700,
+                        ..TokenUsage::default()
+                    },
+                },
+                ProviderEvent::Finish { reason: None },
+            ]])))
+            .session_id("meter-persist")
+            .with_session_state(state.clone())
+            .build()?;
+        let events = first.ask("hello").collect::<Vec<_>>().await;
+        assert!(events.iter().all(|e| e.is_ok()));
+        assert_eq!(first.memory.messages().len(), 2);
+
+        // A fresh process: same session, same store, history reloaded with
+        // the measured prefix. The anchor is restored, so the meter keeps
+        // reporting a measured figure instead of falling back to an estimate.
+        let mut resumed = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .session_id("meter-persist")
+            .with_session_state(state.clone())
+            .memory(Box::new(vec![Message::User {
+                content: vec![ContentPart::Text {
+                    text: "hello".into(),
+                }],
+            }]))
+            .build()?;
+        resumed.restore_prompt_measurement().await;
+        assert_eq!(resumed.context_usage(), (800, true));
+
+        // Clearing the anchor is durable too: the next process must not
+        // resurrect a measurement whose history was rewritten.
+        resumed.forget_prompt_measurement().await;
+        let mut after = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .session_id("meter-persist")
+            .with_session_state(state)
+            .memory(Box::new(vec![Message::User {
+                content: vec![ContentPart::Text {
+                    text: "hello".into(),
+                }],
+            }]))
+            .build()?;
+        after.restore_prompt_measurement().await;
+        assert!(!after.context_usage().1);
+
+        // An anchor naming a prefix the restored history no longer has is
+        // discarded (history was compacted or reverted after the request).
+        let stale = SessionState::in_memory();
+        stale
+            .write::<Option<PromptMeasurement>>(
+                "meter-stale",
+                PROMPT_MEASUREMENT_KEY,
+                &Some(PromptMeasurement {
+                    usage: TokenUsage {
+                        input_tokens: 500,
+                        ..TokenUsage::default()
+                    },
+                    message_count: 5,
+                }),
+            )
+            .await?;
+        let mut truncated = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .session_id("meter-stale")
+            .with_session_state(stale)
+            .build()?;
+        truncated.restore_prompt_measurement().await;
+        assert_eq!(truncated.context_usage(), (0, false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compaction_invalidates_the_measured_anchor() -> Result<()> {
+        let provider = MockProvider::new(vec![vec![
+            ProviderEvent::ContentDelta {
+                delta: "summary".to_string(),
+            },
+            ProviderEvent::Finish { reason: None },
+        ]]);
+        let mut agent = Agent::builder()
+            .llm(Arc::new(provider))
+            .context_limit(20_100)
+            .build()?;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Text {
+                    text: "x".repeat(40_400),
+                }],
+            })
+            .await;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Text {
+                    text: "recent tail".into(),
+                }],
+            })
+            .await;
+        agent.last_request = Some(PromptMeasurement {
+            usage: TokenUsage {
+                input_tokens: 5_000,
+                ..TokenUsage::default()
+            },
+            message_count: 2,
+        });
+
+        assert!(agent.compact_if_needed().await?);
+        assert!(
+            !agent.context_usage().1,
+            "the compacted history cannot reuse the pre-compaction anchor"
+        );
         Ok(())
     }
 

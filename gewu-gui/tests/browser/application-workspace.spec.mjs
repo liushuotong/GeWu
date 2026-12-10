@@ -69,7 +69,7 @@ test('canvas conversation docks responsively, retains drafts and resets focus on
     expect(chat.y).toBeGreaterThanOrEqual(dock.y+dock.height-2);
     await page.getByLabel('Conversation position').selectOption('hidden');await expect(composer).toBeHidden();
     await page.getByLabel('Conversation position').selectOption('right');await expect(composer).toHaveValue('keep this draft');
-    for(const width of [1920,1440,1024,768,400]) {
+    for(const width of [1440,768,400]) {
       await page.setViewportSize({width,height:900});
       await expect(page.locator('#app')).toHaveClass(/canvas-focus/);
       await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);

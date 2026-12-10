@@ -156,5 +156,8 @@ npm --prefix gewu-gui/tests/browser test
 This runs workspace tests, adapter contracts and fixture browser tests. Release
 packers and isolated-install acceptance live in the Marketplace repository.
 The disposable test HOME keeps personal plugin installations out of the fixtures.
+The browser suite runs four journeys in parallel (each owns a temp HOME,
+database and ephemeral ports); set `PLAYWRIGHT_WORKERS` to change the count and
+`GEWU_TEST_TIMING=1` to print per-fixture startup costs.
 Real application packages and native runtimes use the separate
 [application gate](docs/plugins/compatibility.md).

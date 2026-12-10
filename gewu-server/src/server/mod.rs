@@ -1689,6 +1689,9 @@ async fn handle_request(
                 {
                     let mut agent = current.agent.lock().await;
                     agent.memory = Box::new(memory);
+                    // The measured prefix is gone with the reverted messages;
+                    // the meter re-anchors after the next request.
+                    agent.forget_prompt_measurement().await;
                     let next = match restored_reminder {
                         // Undo restores the exact state snapshotted with the messages.
                         Some(restored) => restored,
@@ -2220,9 +2223,12 @@ async fn handle_request(
         }
 
         Op::Usage => {
-            // Measure the conversation against the agent's context window —
-            // the same estimate the compaction logic acts on. With no session
-            // (and none requested) there is nothing to measure; report zeros.
+            // Measure the conversation against the agent's context window:
+            // the provider-measured prompt of the last request plus a local
+            // estimate of the messages added since (or the same local
+            // estimate compaction acts on when nothing was measured yet).
+            // With no session (and none requested) there is nothing to
+            // measure; report zeros.
             if session.is_none() && request.session_id.is_none() {
                 return Ok(Handled::Reply(ServerMessage::Usage {
                     id: request.id,
@@ -2230,6 +2236,7 @@ async fn handle_request(
                     context_limit: 0,
                     busy: false,
                     provider_usage: None,
+                    measured: false,
                 }));
             }
             let conn = state
@@ -2246,10 +2253,10 @@ async fn handle_request(
                     context_limit: 0,
                     busy: true,
                     provider_usage: None,
+                    measured: false,
                 }));
             };
-            let used_tokens: usize =
-                gewu_core::compaction::active_context(agent.memory.messages()).estimate_tokens();
+            let (used_tokens, measured) = agent.context_usage();
             let provider_usage = agent.provider_usage();
             Ok(Handled::Reply(ServerMessage::Usage {
                 id: request.id,
@@ -2259,6 +2266,7 @@ async fn handle_request(
                 provider_usage: (provider_usage.prompt_tokens() > 0
                     || provider_usage.output_tokens > 0)
                     .then_some(provider_usage),
+                measured,
             }))
         }
 
@@ -3758,6 +3766,8 @@ mod tests {
     enum LlmBehavior {
         /// Reply with text only, then finish.
         Plain,
+        /// Reply with text plus a provider-reported usage, then finish.
+        PlainWithUsage,
         /// Ask for one tool call, then (second turn) finish with text.
         ToolCall,
         /// Ask the user a `question`, then (second turn) finish with text.
@@ -3768,6 +3778,13 @@ mod tests {
         fn plain() -> Arc<Self> {
             Arc::new(Self {
                 behavior: LlmBehavior::Plain,
+                delay_ms: 0,
+                calls: AtomicUsize::new(0),
+            })
+        }
+        fn plain_with_usage() -> Arc<Self> {
+            Arc::new(Self {
+                behavior: LlmBehavior::PlainWithUsage,
                 delay_ms: 0,
                 calls: AtomicUsize::new(0),
             })
@@ -3825,6 +3842,21 @@ mod tests {
                 LlmBehavior::Plain => vec![
                     gewu_core::types::ProviderEvent::ContentDelta {
                         delta: "Hello from test".to_string(),
+                    },
+                    gewu_core::types::ProviderEvent::Finish {
+                        reason: Some("stop".to_string()),
+                    },
+                ],
+                LlmBehavior::PlainWithUsage => vec![
+                    gewu_core::types::ProviderEvent::ContentDelta {
+                        delta: "Hello from test".to_string(),
+                    },
+                    gewu_core::types::ProviderEvent::Usage {
+                        usage: gewu_core::types::TokenUsage {
+                            input_tokens: 1_000,
+                            cached_tokens: 2_000,
+                            ..gewu_core::types::TokenUsage::default()
+                        },
                     },
                     gewu_core::types::ProviderEvent::Finish {
                         reason: Some("stop".to_string()),
@@ -6610,6 +6642,52 @@ mod tests {
         );
         assert_eq!(usage["context_limit"], 256_000);
 
+        drop(in_tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_reply_reports_whether_the_figure_is_provider_measured() {
+        // A provider that reports usage anchors the meter: the reply is the
+        // measured prompt plus the estimate of what came after, flagged
+        // `measured`.
+        let state = server_state_with(TestLlm::plain_with_usage());
+        let (in_tx, mut out_rx, handle) = spawn_connection(state).await;
+        in_tx
+            .send(r#"{"id": 1, "op": "ask", "prompt": "hello"}"#.to_string())
+            .await
+            .unwrap();
+        let _ready = recv_json(&mut out_rx).await;
+        let _result = recv_result(&mut out_rx).await;
+        in_tx
+            .send(r#"{"id": 2, "op": "usage"}"#.to_string())
+            .await
+            .unwrap();
+        let usage = recv_json(&mut out_rx).await;
+        assert_eq!(usage["measured"], true, "{usage}");
+        assert!(
+            usage["used_tokens"].as_u64().unwrap() >= 3_000,
+            "the provider prompt (3k) is the anchor: {usage}"
+        );
+        drop(in_tx);
+        handle.await.unwrap().unwrap();
+
+        // No provider report: the same reply is a local estimate.
+        let state = server_state_with(TestLlm::plain());
+        let (in_tx, mut out_rx, handle) = spawn_connection(state).await;
+        in_tx
+            .send(r#"{"id": 1, "op": "ask", "prompt": "hello"}"#.to_string())
+            .await
+            .unwrap();
+        let _ready = recv_json(&mut out_rx).await;
+        let _result = recv_result(&mut out_rx).await;
+        in_tx
+            .send(r#"{"id": 2, "op": "usage"}"#.to_string())
+            .await
+            .unwrap();
+        let usage = recv_json(&mut out_rx).await;
+        assert_eq!(usage["measured"], false, "{usage}");
+        assert!(usage["used_tokens"].as_u64().unwrap() > 0, "{usage}");
         drop(in_tx);
         handle.await.unwrap().unwrap();
     }

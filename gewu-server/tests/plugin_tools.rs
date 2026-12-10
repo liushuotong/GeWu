@@ -63,8 +63,25 @@ async fn every_package_id_uses_the_same_typed_tool_naming() {
     }
 }
 
-#[tokio::test]
-async fn agent_and_ui_validate_against_the_same_catalog_and_reject_stale_generation() {
+#[test]
+fn agent_and_ui_validate_against_the_same_catalog_and_reject_stale_generation() {
+    // The debug-build future for this scenario does not fit libtest's default
+    // thread stack; give it headroom instead of shrinking the scenario.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(agent_and_ui_catalog_scenario());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn agent_and_ui_catalog_scenario() {
     let package = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();

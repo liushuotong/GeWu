@@ -119,7 +119,7 @@ echoed on every reply.
 {"type": "error", "id": "1", "error": "an ask is already in progress"}
 {"type": "pong", "id": "10"}
 {"type": "info", "id": "8", "model": "gpt-4o", "provider": "openai", "working_directory": "/home/me/project"}
-{"type": "usage", "id": "9", "used_tokens": 34_000, "context_limit": 128_000, "busy": false}
+{"type": "usage", "id": "9", "used_tokens": 34_000, "context_limit": 128_000, "busy": false, "measured": true}
 {"type": "auth", "id": "0", "ok": true}
 {"type": "tools", "id": "3", "tools": ["read_file", "bash", "..."]}
 {"type": "agents", "id": "4", "agents": ["build", "explore", "general"]}
@@ -135,9 +135,13 @@ echoed on every reply.
 `question_asked` event carries the `request_id` to answer and the questions;
 `question_resolved` carries the accepted `answers` (`null` when dismissed).
 Questions are live-only and wait until answered or dismissed; interrupting the
-turn unregisters them. The `usage` event carries the running context estimate
+turn unregisters them. The `usage` event carries the running context size
 (`used_tokens`/`context_limit`) and is emitted at each turn boundary so
-clients can update the usage gauge mid-ask. Streamed `event`/`result` frames
+clients can update the usage gauge mid-ask. `used_tokens` is anchored to the
+prompt size the provider reported for the last request plus a local estimate
+of everything added since; `measured` says whether that anchor exists (`false`
+means a purely local estimate, e.g. before the first provider report or after
+a compaction/revert rewrote the history). Streamed `event`/`result` frames
 always carry `id: null`
 (they come from the background ask task); replies (`ready`, `interrupted`,
 `error`, `pong`, `tools`, `agents`, `auth`, `usage`) echo the request's

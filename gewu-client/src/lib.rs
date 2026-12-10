@@ -72,8 +72,10 @@ pub struct ServerInfo {
 /// The session's context usage against the agent's context window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
-    /// Estimated tokens in the conversation (the same estimate compaction
-    /// uses); `0` when the server has no session to measure.
+    /// Tokens the conversation occupies: the provider-reported prompt size
+    /// of the last request plus an estimate of everything added since, or a
+    /// local estimate when nothing was measured yet (see [`Usage::measured`]);
+    /// `0` when the server has no session to measure.
     pub used_tokens: u64,
     /// The agent's context window in tokens; `0` when unknown.
     pub context_limit: u64,
@@ -87,6 +89,9 @@ pub struct Usage {
     /// provider reports usage; from it, `TokenUsage::cache_hit_rate_percent`
     /// gives the session cache-hit rate.
     pub provider_usage: Option<TokenUsage>,
+    /// Whether `used_tokens` is anchored to a provider-reported prompt size.
+    /// `false` means a local character-based estimate.
+    pub measured: bool,
 }
 
 /// Errors produced by the client.
@@ -849,12 +854,14 @@ impl Client {
                 context_limit,
                 busy,
                 provider_usage,
+                measured,
                 ..
             } => Ok(Usage {
                 used_tokens,
                 context_limit,
                 busy,
                 provider_usage,
+                measured,
             }),
             other => Err(unexpected(other, "usage")),
         }

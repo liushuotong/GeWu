@@ -1602,8 +1602,11 @@ pub enum ServerMessage {
     Usage {
         /// Echo of the client request id.
         id: Value,
-        /// Estimated tokens in the conversation (the same estimate compaction
-        /// uses). `0` when the connection has no session to measure.
+        /// Tokens the conversation occupies: the provider-reported prompt
+        /// size of the last request plus an estimate of everything added
+        /// since, or a purely local estimate when nothing was measured yet
+        /// (see `measured`). `0` when the connection has no session to
+        /// measure.
         used_tokens: u64,
         /// The agent's context window in tokens. `0` when unknown.
         context_limit: u64,
@@ -1619,6 +1622,11 @@ pub enum ServerMessage {
         /// when decoding frames from older servers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_usage: Option<TokenUsage>,
+        /// Whether `used_tokens` is anchored to a provider-reported prompt
+        /// size. `false` means a local character-based estimate, which is
+        /// also what frames from older servers decode to.
+        #[serde(default)]
+        measured: bool,
     },
     /// Reply to an `auth` request. When `ok` is `false` the server closes
     /// the connection right after this frame.
@@ -2341,6 +2349,7 @@ mod tests {
                 output_tokens: 500,
                 reasoning_tokens: 120,
             }),
+            measured: true,
         };
         assert_eq!(usage.kind(), "usage");
         assert!(usage.correlation_id().is_some());
@@ -2349,8 +2358,8 @@ mod tests {
         let decoded: ServerMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, usage);
 
-        // `busy`/`provider_usage` default when decoding frames from older
-        // servers.
+        // `busy`/`provider_usage`/`measured` default when decoding frames
+        // from older servers.
         let legacy: ServerMessage =
             serde_json::from_str(r#"{"type":"usage","id":1,"used_tokens":5,"context_limit":6}"#)
                 .unwrap();
@@ -2358,10 +2367,12 @@ mod tests {
             ServerMessage::Usage {
                 busy,
                 provider_usage,
+                measured,
                 ..
             } => {
                 assert!(!busy);
                 assert!(provider_usage.is_none());
+                assert!(!measured, "an unmeasured frame decodes as estimate");
             }
             other => panic!("expected usage, got {}", other.kind()),
         }

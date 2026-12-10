@@ -261,8 +261,10 @@ pub enum AgentEvent {
     /// A context-usage snapshot, emitted at each turn boundary so frontends
     /// can update the usage gauge mid-ask.
     Usage {
-        /// Estimated tokens in the conversation history (the same estimate
-        /// compaction acts on).
+        /// Tokens the conversation occupies: the prompt size the provider
+        /// reported for the last request plus an estimate of everything
+        /// added since, or a purely local estimate when no request has been
+        /// measured yet (see `measured`).
         used_tokens: u64,
         /// The agent's context window in tokens.
         context_limit: u64,
@@ -271,6 +273,11 @@ pub enum AgentEvent {
         /// `None` when the provider reported no usage yet.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<TokenUsage>,
+        /// Whether `used_tokens` is anchored to a provider-reported prompt
+        /// size. `false` means it is a local character-based estimate
+        /// (no provider measurement yet, or history was rewritten since).
+        #[serde(default)]
+        measured: bool,
     },
     /// A transient status message for frontends (e.g. context compaction).
     ///

@@ -138,6 +138,9 @@ and dock preference are remembered locally; refresh starts in the normal layout.
 The transcript streams assistant text and replaces it with rendered Markdown
 when the reply finishes. The status line shows the phase, `provider/model`, the
 short session id, and context usage (`34k (26%)`), turning yellow from 80%.
+The usage figure is anchored to the prompt size the provider reported for the
+last request (the change since is estimated); before any provider report it is
+a purely local estimate and is prefixed with `~`.
 While the agent is blocked on a `question` form the phase reads `WAITING` in
 amber; answering or dismissing the form restores the usual `THINKING`.
 Models that support reasoning effort get an `effort` picker next to the model

@@ -77,4 +77,8 @@ jobs:
 
       - name: Test Chromium journeys
         working-directory: gewu-gui/tests/browser
+        env:
+          # Each journey owns a temp HOME, database and ephemeral ports, so
+          # the suite runs in parallel; the config caps local runs similarly.
+          PLAYWRIGHT_WORKERS: 4
         run: npm test

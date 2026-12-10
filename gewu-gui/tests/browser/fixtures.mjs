@@ -9,12 +9,19 @@ import {join} from 'node:path';
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const binary = process.env.GEWU_BIN ?? join(repo,'target/debug/gewu');
 
+/// Opt-in phase timings (`GEWU_TEST_TIMING=1`) so the per-test fixture cost
+/// can be measured instead of guessed.
+const timing = (label, from) => {
+  if (process.env.GEWU_TEST_TIMING) console.log(`[gewu-fixture] ${label}: ${Date.now() - from}ms`);
+};
+
 export async function port() {
   const server=createTcp(); server.listen(0,'127.0.0.1'); await once(server,'listening');
   const {port}=server.address(); server.close(); await once(server,'close'); return port;
 }
 
 export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off'} = {}) {
+  const startedAt = Date.now();
   const temp=await mkdtemp(join(process.env.GEWU_TEST_TMP ?? process.env.TMPDIR ?? '/tmp','gewu-addon-'));
   const root=join(temp,'workspace');
   const other=join(temp,'other');
@@ -151,34 +158,44 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   const stop=async()=>{
     for (const child of [guiChild,server]) {
       if (!child?.pid || child.exitCode!==null || child.signalCode!==null) continue;
+      const stoppingAt = Date.now();
       const exit=once(child,'exit'); child.kill('SIGINT');
       const kill=setTimeout(()=>child.kill('SIGKILL'),6500);
       await exit; clearTimeout(kill);
+      timing(`stop ${child === guiChild ? 'gui' : 'server'}`, stoppingAt);
     }
   };
   const close=async()=>{
+    const closingAt = Date.now();
     await stop();
     provider.closeAllConnections();
     await new Promise(resolve=>provider.close(resolve));
     await rm(temp,{recursive:true,force:true});
+    timing('close', closingAt);
+    timing('lifetime', startedAt);
   };
   const ready=async()=>{
+  let serverReady = false;
   for (let i=0;i<150;i++) {
     try {
       await fetch(`http://127.0.0.1:${http}/ready`,{signal:AbortSignal.timeout(150)});
-        guiChild ??= start(['gui','--port',`${gui}`,'--server',`ws://127.0.0.1:${socket}`,'--server-http',`http://127.0.0.1:${http}`,...(explicitAppOrigins?['--public-origin',url,'--plugin-app-origin-template',`http://{view}.apps.gewu.localhost:${gui}`]:[])]);
+        if (!serverReady) { serverReady = true; timing('server-http', startedAt); }
+        if (!guiChild) {
+          guiChild = start(['gui','--port',`${gui}`,'--server',`ws://127.0.0.1:${socket}`,'--server-http',`http://127.0.0.1:${http}`,...(explicitAppOrigins?['--public-origin',url,'--plugin-app-origin-template',`http://{view}.apps.gewu.localhost:${gui}`]:[])]);
+          timing('gui-spawned', startedAt);
+        }
        const status=await new Promise((resolve,reject)=>{
           const req=httpRequest({hostname:'127.0.0.1',port:gui,path:'/api/config',headers:{Host:new URL(url).host},timeout:150},res=>{res.resume();resolve(res.statusCode);});
          req.on('error',reject);req.on('timeout',()=>req.destroy(Error('GUI probe timed out')));req.end();
        });
-       if (status===200) return;
+       if (status===200) { timing('gui-http', startedAt); return; }
     } catch {}
     if (server.exitCode!==null || (guiChild && guiChild.exitCode!==null)) break;
     await new Promise(resolve=>setTimeout(resolve,50));
   }
   throw Error(`GeWu fixture could not start:\n${output}`);
   };
-  try { await ready(); } catch (error) { await close(); throw error; }
+  try { await ready(); timing('ready', startedAt); } catch (error) { await close(); throw error; }
   const restart=async({crash=false}={})=>{
     if(crash && server.exitCode===null && server.signalCode===null) {const exited=once(server,'exit');server.kill('SIGKILL');await exited;}
     await stop();

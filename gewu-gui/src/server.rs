@@ -771,6 +771,7 @@ mod tests {
                 "ping" => vec![json!({"type": "pong", "id": id})],
                 "usage" => vec![json!({
                     "type": "usage", "id": id, "used_tokens": 1000, "context_limit": 10000,
+                    "measured": true,
                 })],
                 "ask" => {
                     let request_id = "req-1".to_string();
