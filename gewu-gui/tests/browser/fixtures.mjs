@@ -182,7 +182,18 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     server=serve();
     await ready();
   };
-  return {url,close,restart,root,other,home:temp,start,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+  const openWorkspace=async(page)=>{
+    await page.goto(url);
+    await page.locator('[data-session-new]').waitFor({state:'attached'});
+    const sidebar=page.getByRole('button',{name:'Open sidebar',exact:true});
+    const wasClosed=await sidebar.isVisible();
+    if(wasClosed) await sidebar.click();
+    await page.getByRole('button',{name:'Open workspace',exact:true}).click();
+    await page.locator('[data-new-session-workspace="cwd"]').click();
+    await page.locator('#session-workspace-picker').waitFor({state:'hidden'});
+    if(wasClosed) await page.locator('[data-sessions-collapse]').click();
+  };
+  return {url,openWorkspace,close,restart,root,other,home:temp,start,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
 /// The files sidebar starts closed and remembers being opened, so a reload
