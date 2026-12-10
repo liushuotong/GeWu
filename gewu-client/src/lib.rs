@@ -547,6 +547,23 @@ impl Client {
         }
     }
 
+    /// Release a session's running work (its turn, owned child tasks and
+    /// managed commands) without deleting its stored history, so a later view
+    /// can reopen it and delegate again.
+    pub async fn close_session(&self, session_id: &str) -> Result<()> {
+        match self
+            .request(ClientRequest::close_session(
+                self.next_correlation_id(),
+                session_id,
+            ))
+            .await?
+        {
+            ServerMessage::Interrupted { .. } => Ok(()),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "interrupted")),
+        }
+    }
+
     /// Inject a steering message into this connection's running ask.
     ///
     /// The message joins the conversation at the agent's next round

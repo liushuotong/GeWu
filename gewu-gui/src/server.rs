@@ -762,6 +762,9 @@ mod tests {
                 "interrupt" => {
                     vec![json!({"type": "interrupted", "id": id, "request_id": "req-1"})]
                 }
+                "close_session" => {
+                    vec![json!({"type": "interrupted", "id": id, "request_id": "req-1"})]
+                }
                 "delete_session" => vec![
                     json!({"type":"error", "id":id, "error":"session deletion forbidden by test upstream"}),
                 ],
@@ -1532,7 +1535,7 @@ mod tests {
             while let Ok(op) = ops.try_recv() {
                 observed.push(op);
             }
-            assert!(observed.iter().any(|op| op == "interrupt"));
+            assert!(observed.iter().any(|op| op == "close_session"));
             assert!(!observed.iter().any(|op| op == "delete_session"));
         })
         .await

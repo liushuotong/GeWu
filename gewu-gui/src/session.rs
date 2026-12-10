@@ -2830,7 +2830,7 @@ impl GuiSession {
         {
             self.admin_client()
                 .await?
-                .interrupt_session(&session_id)
+                .close_session(&session_id)
                 .await?;
         }
         if let Some(mut conn) = self.conns.remove(&tab_id) {

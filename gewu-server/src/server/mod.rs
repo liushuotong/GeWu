@@ -530,6 +530,12 @@ struct SessionInbox {
 }
 
 impl SessionInbox {
+    /// A reopened view clears the closing fence so delegation works again.
+    fn resume(&self) {
+        self.closing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn stop(&self) {
         self.closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2553,6 +2559,36 @@ async fn handle_request(
             }))
         }
 
+        Op::CloseSession => {
+            let Some(session_id) = request.session_id else {
+                return Err(RequestError::Invalid(
+                    "op 'close_session' requires a 'session_id' string".to_string(),
+                ));
+            };
+            let request_id = state.cancel_turn(&session_id).await;
+            async {
+                state.close_owned_tasks(&session_id).await?;
+                // Stored history stays intact, so managed commands of the
+                // conversation and its subagents are released without deleting
+                // any conversation rows.
+                let mut owners =
+                    gewu_storage::subagent_descendants(&state.bootstrap.pool, &session_id).await?;
+                owners.push(session_id.clone());
+                state.bash_jobs.cleanup(Some(&owners)).await
+            }
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            // The conversation stays stored and reopenable, so clear the
+            // closing fence once its work has been released.
+            if let Some(session) = state.sessions.lock().await.get(&session_id) {
+                session.inbox.resume();
+            }
+            info!("Released session {}", session_id);
+            Ok(Handled::Reply(ServerMessage::Interrupted {
+                id: Some(request.id),
+                request_id,
+            }))
+        }
         Op::Interrupt => {
             let target = request
                 .session_id
@@ -4988,6 +5024,63 @@ mod tests {
         .await
         .unwrap();
         assert!(state.bash_jobs.summaries("child").is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_releases_its_child_owned_bash_and_keeps_history() {
+        let state = server_state_with(TestLlm::plain());
+        let current = state
+            .get_or_create_session(&mut None, None, None)
+            .await
+            .unwrap();
+        gewu_storage::record_subagent_session(
+            &state.bootstrap.pool,
+            "child",
+            &current.session_id,
+            "review",
+        )
+        .await
+        .unwrap();
+        let mut command = tokio::process::Command::new("bash");
+        command.args(["-c", "sleep 60"]);
+        state.bash_jobs.start("child", command, None, None).unwrap();
+        handle_request(
+            &state,
+            &mut None,
+            &mut None,
+            ClientRequest::close_session(1, &current.session_id),
+        )
+        .await
+        .unwrap();
+        assert!(state.bash_jobs.summaries("child").is_empty());
+
+        let reopened = handle_request(
+            &state,
+            &mut None,
+            &mut None,
+            ClientRequest::get_session(2, &current.session_id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reopened,
+            Handled::Reply(ServerMessage::Session { .. })
+        ));
+
+        let session = state
+            .sessions
+            .lock()
+            .await
+            .get(&current.session_id)
+            .cloned()
+            .expect("closed session stays usable");
+        assert!(
+            !session
+                .inbox
+                .closing
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "closing fence must be cleared so the conversation can reopen"
+        );
     }
 
     #[tokio::test]

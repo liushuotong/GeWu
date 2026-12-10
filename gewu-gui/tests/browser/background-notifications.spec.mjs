@@ -1,7 +1,7 @@
 import {expect,test} from '@playwright/test';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {confirmDelete,startFixture} from './fixtures.mjs';
+import {closeSession,confirmDelete,startFixture} from './fixtures.mjs';
 
 const text=message=>typeof message.content==='string'?message.content:(message.content??[]).map(part=>part.text??'').join('');
 const completionRequests=fixture=>fixture.requests.filter(turn=>turn.messages.some(message=>message.role==='user'&&text(message).startsWith('Background bash ')));
@@ -97,6 +97,24 @@ test('Delete drains the actual owned process and leaves no completion behind',as
     await expect(page.locator('[data-bash-completion]')).toHaveCount(0);
     expect(fixture.requests).toHaveLength(2);
     expect(completionRequests(fixture)).toHaveLength(0);
+  } finally {await fixture.close();}
+});
+
+test('Close releases the owned process and keeps the conversation reopenable',async({page})=>{
+  const fixture=await startFixture({respond:respond(`echo $$ > owned.pid; ${gated}`)});
+  try {
+    await start(page,fixture);
+    await expect.poll(()=>readFile(join(fixture.root,'owned.pid'),'utf8').catch(()=>'' )).toMatch(/^\d+\n$/);
+    const pid=Number(await readFile(join(fixture.root,'owned.pid'),'utf8'));
+    await closeSession(page);
+    await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}}).toBe(true);
+    const before=fixture.requests.length;
+    await page.getByRole('button',{name:'Session history',exact:true}).click();
+    const dialog=page.getByRole('dialog',{name:'Session history',exact:true});
+    await expect(dialog.locator('[data-session-reopen]')).toHaveCount(1);
+    await dialog.locator('[data-session-reopen]').first().click();
+    await expect(page.getByText('Parent is free',{exact:true})).toHaveCount(1);
+    expect(fixture.requests).toHaveLength(before);
   } finally {await fixture.close();}
 });
 

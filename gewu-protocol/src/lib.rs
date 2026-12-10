@@ -171,6 +171,10 @@ pub enum Op {
     /// Delete one persisted session's messages. The session id is carried in
     /// [`ClientRequest::session_id`].
     DeleteSession,
+    /// Release a session's running work (its turn, owned child tasks and
+    /// managed commands) without deleting its stored history. The session id
+    /// is carried in [`ClientRequest::session_id`].
+    CloseSession,
     RenameSession {
         name: String,
     },
@@ -507,6 +511,7 @@ impl Serialize for ClientRequest {
             Op::ListSessions => map.serialize_entry("op", "list_sessions")?,
             Op::GetSession => map.serialize_entry("op", "get_session")?,
             Op::DeleteSession => map.serialize_entry("op", "delete_session")?,
+            Op::CloseSession => map.serialize_entry("op", "close_session")?,
             Op::Info => map.serialize_entry("op", "info")?,
             Op::Usage => map.serialize_entry("op", "usage")?,
             Op::Ping => map.serialize_entry("op", "ping")?,
@@ -764,6 +769,12 @@ impl ClientRequest {
     /// session id is carried in `session_id`, as with `get_session`.
     pub fn delete_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
         Self::simple(id, Op::DeleteSession).with_session(session_id)
+    }
+
+    /// Build a `close_session` request (release running work, keep history).
+    /// The session id is carried in `session_id`, as with `get_session`.
+    pub fn close_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
+        Self::simple(id, Op::CloseSession).with_session(session_id)
     }
 
     /// Build a `ping` request.
@@ -1165,6 +1176,14 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 ));
             }
             Op::DeleteSession
+        }
+        "close_session" => {
+            if obj.get("session_id").and_then(Value::as_str).is_none() {
+                return Err(RequestError::Invalid(
+                    "op 'close_session' requires a 'session_id' string".to_string(),
+                ));
+            }
+            Op::CloseSession
         }
         "subscribe_session" => Op::SubscribeSession,
         "ping" => Op::Ping,
@@ -2244,6 +2263,23 @@ mod tests {
     #[test]
     fn delete_session_requires_a_session_id() {
         let err = parse_request(r#"{"id": 1, "op": "delete_session"}"#).unwrap_err();
+        assert!(err.to_string().contains("session_id"), "{err}");
+    }
+
+    #[test]
+    fn parses_and_serializes_close_session() {
+        let req =
+            parse_request(r#"{"id": "a", "op": "close_session", "session_id": "s1"}"#).unwrap();
+        assert_eq!(req.op, Op::CloseSession);
+        assert_eq!(req.session_id.as_deref(), Some("s1"));
+
+        let line = ClientRequest::close_session("a", "s1").to_line();
+        assert_eq!(line, r#"{"id":"a","op":"close_session","session_id":"s1"}"#);
+    }
+
+    #[test]
+    fn close_session_requires_a_session_id() {
+        let err = parse_request(r#"{"id": 1, "op": "close_session"}"#).unwrap_err();
         assert!(err.to_string().contains("session_id"), "{err}");
     }
 
