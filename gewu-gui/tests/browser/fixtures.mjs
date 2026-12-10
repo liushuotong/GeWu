@@ -203,7 +203,13 @@ export async function openPreview(page) {
   await page.getByRole('tab', {name: 'PREVIEW'}).click();
 }
 
-export async function confirmClose(page) {
-  await page.locator('#close-dialog [data-close-confirm]').click();
-  await page.locator('#close-dialog').waitFor({state:'hidden'});
+export async function confirmDelete(page) {
+  const dialog = page.locator('#delete-dialog');
+  await dialog.getByRole('button', {name:'Delete', exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+}
+
+export async function closeSession(page, row = '.session-row.active') {
+  await page.locator(`${row} [data-session-menu]`).click();
+  await page.locator('#session-menu').getByRole('menuitem', {name:'Close', exact:true}).click();
 }

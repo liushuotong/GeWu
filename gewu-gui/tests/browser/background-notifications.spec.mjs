@@ -1,7 +1,7 @@
 import {expect,test} from '@playwright/test';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {confirmClose,startFixture} from './fixtures.mjs';
+import {confirmDelete,startFixture} from './fixtures.mjs';
 
 const text=message=>typeof message.content==='string'?message.content:(message.content??[]).map(part=>part.text??'').join('');
 const completionRequests=fixture=>fixture.requests.filter(turn=>turn.messages.some(message=>message.role==='user'&&text(message).startsWith('Background bash ')));
@@ -81,15 +81,15 @@ test('completion while disconnected is replayed and reload does not repeat a ren
   } finally {await fixture.close();}
 });
 
-test('Close keeps main deletion semantics and drains the actual owned process',async({page})=>{
+test('Delete drains the actual owned process and leaves no completion behind',async({page})=>{
   const fixture=await startFixture({respond:respond(`echo $$ > owned.pid; ${gated}`)});
   try {
     await start(page,fixture);
-    const tab=await page.locator('[data-session-tab]').first().getAttribute('data-session-tab');
     await expect.poll(()=>readFile(join(fixture.root,'owned.pid'),'utf8').catch(()=>'' )).toMatch(/^\d+\n$/);
     const pid=Number(await readFile(join(fixture.root,'owned.pid'),'utf8'));
-    await page.locator(`[data-session-close="${tab}"]`).click();
-    await confirmClose(page);
+    await page.locator('.session-row.active [data-session-menu]').click();
+    await page.locator('#session-menu').getByRole('menuitem',{name:'Delete',exact:true}).click();
+    await confirmDelete(page);
     await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}}).toBe(true);
     await writeFile(join(fixture.root,'release'),'go');
     await page.reload();

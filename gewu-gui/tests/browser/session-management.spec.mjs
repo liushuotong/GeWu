@@ -3,7 +3,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {once} from 'node:events';
 import {mkdir} from 'node:fs/promises';
-import {confirmClose, startFixture, reply} from './fixtures.mjs';
+import {closeSession, startFixture, reply} from './fixtures.mjs';
 
 function saved(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
@@ -34,29 +34,77 @@ async function serverBusy(page, id) {
   } finally { socket.close(); }
 }
 
-test('Close asks for confirmation and then deletes the stored conversation', async ({page}) => {
+test('Close survives reload without deleting history and reopens the same workspace', async ({page}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {
     await page.goto(fixture.url);
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
     await page.locator('[data-session-new-workspace="other"]').click();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await ask(page, 'Keep this conversation');
+    const before = saved(fixture.home);
+    await closeSession(page);
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(0);
+    expect(saved(fixture.home)).toEqual(before);
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(0);
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await page.locator(`[data-session-reopen="${before[0].session_id}"]`).click();
+    await expect(page.locator('#transcript')).toContainText('Keep this conversation');
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await expect(page.getByRole('dialog', {name:'Session history', exact:true})).toBeVisible();
+    await expect(page.locator(`[data-session-reopen="${before[0].session_id}"]`)).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await page.reload();
+    await expect(page.locator('#transcript')).toContainText('Keep this conversation');
+    expect(saved(fixture.home)).toEqual(before);
+  } finally { await fixture.close(); }
+});
+
+test('Delete confirms once and then removes the conversation for good', async ({page}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
     await ask(page, 'Delete this conversation');
     const before = saved(fixture.home);
     const id = before.at(-1).session_id;
-    const dialog = page.locator('#close-dialog');
-    await page.locator('.session-row.active [data-session-close]').click();
+    const menu = page.locator('#session-menu');
+    const dialog = page.locator('#delete-dialog');
+    await page.locator('.session-row.active [data-session-menu]').click();
+    await expect(menu.getByRole('menuitem', {name:'Delete', exact:true})).toBeVisible();
+    await menu.getByRole('menuitem', {name:'Delete', exact:true}).click();
     await expect(dialog).toBeVisible();
-    await expect(page.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(1);
+    await expect(dialog).toContainText('Delete this conversation');
     await dialog.getByRole('button', {name:'Cancel', exact:true}).click();
     await expect(dialog).toBeHidden();
     expect(saved(fixture.home)).toEqual(before);
-    await page.locator('.session-row.active [data-session-close]').click();
-    await confirmClose(page);
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(1);
+    await page.locator('.session-row.active [data-session-menu]').click();
+    await menu.getByRole('menuitem', {name:'Delete', exact:true}).click();
+    await dialog.getByRole('button', {name:'Delete', exact:true}).click();
+    await expect(dialog).toBeHidden();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(0);
     await expect.poll(() => saved(fixture.home).some(row => row.session_id === id)).toBe(false);
     await page.getByRole('button', {name:'Session history', exact:true}).click();
     await expect(page.locator(`[data-session-reopen="${id}"]`)).toHaveCount(0);
+    await page.keyboard.press('Escape');
+  } finally { await fixture.close(); }
+});
+
+test('a workspace header offers no Delete action', async ({page}) => {
+  const fixture = await startFixture({disabled:true});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await page.locator('[data-session-workspace-menu]').first().click();
+    const menu = page.locator('#session-menu');
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole('menuitem', {name:'Delete', exact:true})).toBeHidden();
+    await expect(menu.getByRole('menuitem', {name:'Close', exact:true})).toBeVisible();
     await page.keyboard.press('Escape');
   } finally { await fixture.close(); }
 });
@@ -114,12 +162,12 @@ test('closing an unread restored view still stops its running turn', async ({pag
     await expect(prompt).toBeEnabled();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
     expect(await serverBusy(page, id)).toBe(true);
-    await page.locator('[data-session-workspace-group="cwd"] [data-session-close]').click();
-    await confirmClose(page);
+    await closeSession(page, '[data-session-workspace-group="cwd"] .session-row');
     await expect(page.locator('[data-session-workspace-group="cwd"] .session-row')).toHaveCount(0);
     expect(await serverBusy(page, id)).toBe(false);
     await page.getByRole('button', {name:'Session history', exact:true}).click();
-    await expect(page.locator(`[data-session-reopen="${id}"]`)).toHaveCount(0);
+    await page.locator(`[data-session-reopen="${id}"]`).click();
+    await expect(page.locator('.session-row.active')).not.toHaveClass(/\bbusy\b/);
   } finally { release?.(); await fixture.close(); }
 });
 
@@ -394,7 +442,7 @@ test('History keeps keyboard focus modal and restores its trigger on dismissal',
   } finally { await fixture.close(); }
 });
 
-test('restored media prompts keep their text label across reload and a confirmed Close', async ({page}) => {
+test('restored media prompts keep their text label across reload and History reopening', async ({page}) => {
   const fixture = await startFixture({disabled:true});
   try {
     seed(fixture.home, 'media-first', 'Describe this attachment', 200);
@@ -407,11 +455,10 @@ test('restored media prompts keep their text label across reload and a confirmed
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');
     await page.reload();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');
-    await page.locator('.session-row.active [data-session-close]').click();
-    await expect(page.locator('#close-dialog')).toContainText('Describe this attachment');
-    await confirmClose(page);
-    await expect(page.locator('.session-row.active .session-label')).toHaveText('new');
-    await expect.poll(() => saved(fixture.home).some(row => row.session_id === 'media-first')).toBe(false);
+    await closeSession(page);
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await page.locator('[data-session-reopen="media-first"]').click();
+    await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');
   } finally { await fixture.close(); }
 });
 

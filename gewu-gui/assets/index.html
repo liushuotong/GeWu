@@ -98,6 +98,7 @@
     <button type="button" role="menuitem" data-session-action="new">New session</button>
     <button type="button" role="menuitem" data-session-action="rename">Rename</button>
     <button type="button" role="menuitem" data-session-action="close">Close</button>
+    <button type="button" role="menuitem" data-session-action="delete">Delete</button>
   </div>
 
   <dialog id="rename-dialog" class="rename-dialog" aria-labelledby="rename-title">
@@ -113,13 +114,13 @@
     </form>
   </dialog>
 
-  <dialog id="close-dialog" class="rename-dialog" aria-labelledby="close-title">
-    <form id="close-form">
-      <h2 id="close-title">Close session</h2>
-      <p id="close-message">Closing this session deletes the stored conversation.</p>
+  <dialog id="delete-dialog" class="rename-dialog" aria-labelledby="delete-title">
+    <form id="delete-form">
+      <h2 id="delete-title">Delete session</h2>
+      <p id="delete-message">Deleting this session permanently removes the stored conversation and its subagent sessions.</p>
       <div class="rename-actions">
-        <button type="button" data-close-cancel>Cancel</button>
-        <button type="submit" data-close-confirm>Close session</button>
+        <button type="button" data-delete-cancel>Cancel</button>
+        <button type="submit" data-delete-confirm>Delete</button>
       </div>
     </form>
   </dialog>

@@ -1,7 +1,7 @@
 import {expect, test} from '@playwright/test';
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
-import {confirmClose,startFixture,reply} from './fixtures.mjs';
+import {closeSession, startFixture, reply} from './fixtures.mjs';
 const isTitle = turn => turn.messages.some(m => m.role==='system' && String(m.content).startsWith('Name this conversation'));
 
 function savedMessages(home) {
@@ -58,10 +58,9 @@ test('a late title survives a newer turn without replacing the transcript or dra
     await page.reload();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Session navigation');
     expect(savedMessages(fixture.home)).toEqual(before);
-    await page.locator('.session-row.active [data-session-close]').click();
-    await confirmClose(page);
+    await closeSession(page);
     await expect(page.locator('.session-row.active .session-label')).toHaveText('new');
-    await expect.poll(() => savedMessages(fixture.home).length).toBe(0);
+    expect(savedMessages(fixture.home)).toEqual(before);
     await page.reload();
     await expect(page.locator('.session-row.active .session-label')).toHaveText('new');
     expect(fixture.requests).toHaveLength(3);

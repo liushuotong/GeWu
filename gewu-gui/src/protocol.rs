@@ -169,7 +169,12 @@ pub enum ClientMsg {
     /// Open a fresh session in a new tab.
     OpenTab,
     /// Close a view, keeping its saved history.
+    /// Release a view; the stored conversation stays on the server.
     CloseTab {
+        tab: u64,
+    },
+    /// Delete the tab's stored conversation, after the browser confirmed it.
+    DeleteSession {
         tab: u64,
     },
     OpenSessionHistory,

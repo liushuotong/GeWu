@@ -1759,13 +1759,11 @@ pub fn session_sidebar_html_with_update(
             };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session and delete its conversation\" aria-label=\"Close {}\">×</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
                 spinner,
-                tab.id,
-                escape(&tab.label),
                 tab.id,
                 escape(&tab.label),
             );
@@ -1790,12 +1788,21 @@ pub fn session_sidebar_html_with_update(
                     } else {
                         child.title.clone()
                     };
-                    let _ = write!(out,
-                        "<div class=\"session-row child-row{}\"><button type=\"button\" class=\"session-select\" data-open-child=\"{}\" data-parent-tab=\"{}\" title=\"{} · {}\"><span class=\"session-label\">{}</span><span class=\"child-badge\">{}</span></button>{}</div>",
-                        if selected {" active"} else {""},escape(&child.session_id),tab.id,
-                        escape(&child.profile),escape(&child.session_id),escape(&label),
-                        escape(opened.and_then(|t| t.task_status.as_deref()).unwrap_or("saved / unobserved")),
-                        opened.map(|t| format!("<button type=\"button\" class=\"session-close\" data-session-close=\"{}\" aria-label=\"Close {}\">×</button>",t.id,escape(&t.label))).unwrap_or_default());
+                    let _ = write!(
+                        out,
+                        "<div class=\"session-row child-row{}\"><button type=\"button\" class=\"session-select\" data-open-child=\"{}\" data-parent-tab=\"{}\" title=\"{} · {}\"><span class=\"session-label\">{}</span><span class=\"child-badge\">{}</span></button></div>",
+                        if selected { " active" } else { "" },
+                        escape(&child.session_id),
+                        tab.id,
+                        escape(&child.profile),
+                        escape(&child.session_id),
+                        escape(&label),
+                        escape(
+                            opened
+                                .and_then(|t| t.task_status.as_deref())
+                                .unwrap_or("saved / unobserved")
+                        )
+                    );
                 }
                 if let Some(cursor) = tab.next_child_cursor {
                     let _ = write!(
@@ -2663,7 +2670,8 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(html.contains("data-session-close=\"2\""), "{html}");
+        assert!(!html.contains("data-session-close"), "{html}");
+        assert!(html.contains("data-session-menu=\"2\""), "{html}");
         assert!(
             html.contains("class=\"session-compose\" data-session-new-workspace=\"tachyon\""),
             "{html}"

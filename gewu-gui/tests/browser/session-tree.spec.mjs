@@ -2,7 +2,7 @@ import {expect,test} from '@playwright/test';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {confirmClose,startFixture} from './fixtures.mjs';
+import {confirmDelete,startFixture} from './fixtures.mjs';
 
 const text=m=>typeof m.content==='string'?m.content:(m.content??[]).map(p=>p.text??'').join('');
 const call=(name,args,id)=>({tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
@@ -401,7 +401,7 @@ test('following child output stays windowed and Load earlier first reveals cache
   } finally {release();await fixture.close();}
 });
 
-test('root Close deletes its open child views and drains their real processes',async({page})=>{
+test('deleting a root removes its open child views and drains their real processes',async({page})=>{
   const fixture=await startFixture({respond(turn,res){
     const child=turn.messages.some(m=>m.role==='user'&&text(m)==='TREE_DELETE_CHILD');
     const ran=turn.messages.some(m=>m.role==='tool');
@@ -419,8 +419,9 @@ test('root Close deletes its open child views and drains their real processes',a
     await page.getByRole('button',{name:'View subagent',exact:true}).first().click();
     await expect(page.locator('#status')).toContainText('running');
     await page.getByRole('button',{name:'Return to parent',exact:true}).click();
-    await page.getByRole('button',{name:'Close Delete tree root',exact:true}).click();
-    await confirmClose(page);
+    await page.locator('.session-row.active [data-session-menu]').click();
+    await page.locator('#session-menu').getByRole('menuitem',{name:'Delete',exact:true}).click();
+    await confirmDelete(page);
     await expect(page.locator('[data-open-child]')).toHaveCount(0);
     await expect(page.locator('#transcript')).toContainText('connected');
     await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(e){return e.code==='ESRCH';}}).toBe(true);

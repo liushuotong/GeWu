@@ -2858,7 +2858,6 @@ body {
   display: none;
 }
 
-.session-close,
 .session-workspace-menu-trigger {
   border: 0;
   background: transparent;
@@ -2868,7 +2867,6 @@ body {
   line-height: 1;
 }
 
-.session-close:hover,
 .session-workspace-menu-trigger:hover {
   color: var(--accent);
 }
@@ -3061,26 +3059,8 @@ body {
 .rename-actions button[type="submit"] { color: var(--accent); border-color: var(--accent-dim); }
 .rename-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-.session-close {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  opacity: 0;
-  font-size: 14px;
-  transition: opacity 0.12s var(--ease), background 0.12s var(--ease), color 0.12s var(--ease);
-}
-
-.session-close:hover {
-  background: var(--bg-hover);
-}
-
-.session-row:hover .session-close,
-.session-row:focus-within .session-close,
-.session-row.active .session-close {
-  opacity: 1;
-}
 @media (hover: none) {
-  .session-menu-trigger, .session-close { opacity: 1; }
+  .session-menu-trigger { opacity: 1; }
 }
 
 .session-spinner {

@@ -1956,6 +1956,18 @@ impl GuiSession {
                 self.send_active_full(sender).await?;
                 self.activate_active(sender).await?;
             }
+            ClientMsg::DeleteSession { tab } => {
+                self.close_zoom_for_tab(tab, sender).await?;
+                if let Err(error) = self.delete_session(tab).await {
+                    return self
+                        .send_error(sender, format!("could not delete session: {error}"))
+                        .await;
+                }
+                self.ensure_history(self.workspace.active_id()).await?;
+                self.refresh_tree_cache().await?;
+                self.send_active_full(sender).await?;
+                self.activate_active(sender).await?;
+            }
             ClientMsg::OpenSessionHistory => match self.admin_client().await {
                 Ok(admin) => match admin.list_sessions().await {
                     Ok(sessions) => {
@@ -2731,9 +2743,9 @@ impl GuiSession {
         }
     }
 
-    /// Close a tab: stop any running ask, release its connection, delete the
-    /// saved conversation, then remove the tab. The browser confirms first. If
-    /// deletion fails the tab stays open with an error note.
+    /// Close the view, not the saved conversation: stop any running ask,
+    /// release its connections, then drop the tab. The conversation stays on
+    /// the server and can be reopened from History.
     async fn close_tab(&mut self, tab_id: u64) -> Result<()> {
         if let Some(owner) = self
             .workspace
@@ -2756,7 +2768,18 @@ impl GuiSession {
             self.ensure_blank_tab();
             return Ok(());
         }
-        let _ = self.stop_tab(tab_id).await;
+        self.stop_tab(tab_id).await?;
+
+        self.workspace.close(tab_id);
+        self.ensure_blank_tab();
+        Ok(())
+    }
+
+    /// Delete the tab's stored conversation from the server, then drop the tab.
+    /// Subagent sessions it spawned go with it; a failed deletion keeps the tab
+    /// open with a note instead of losing the view.
+    async fn delete_session(&mut self, tab_id: u64) -> Result<()> {
+        self.stop_tab(tab_id).await?;
 
         let session_id = self
             .workspace

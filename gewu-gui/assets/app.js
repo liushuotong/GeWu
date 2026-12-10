@@ -46,9 +46,9 @@ import {mountChat} from '/chat-ui/chat.js';
     renameDialog: document.getElementById("rename-dialog"),
     renameForm: document.getElementById("rename-form"),
     renameName: document.getElementById("rename-name"),
-    closeDialog: document.getElementById("close-dialog"),
-    closeForm: document.getElementById("close-form"),
-    closeMessage: document.getElementById("close-message"),
+    deleteDialog: document.getElementById("delete-dialog"),
+    deleteForm: document.getElementById("delete-form"),
+    deleteMessage: document.getElementById("delete-message"),
     workflowZoom: document.getElementById("workflow-zoom"),
     pluginHost: document.getElementById("plugin-host"),
     sidebarResizer: document.getElementById("sidebar-resizer"),
@@ -494,7 +494,7 @@ import {mountChat} from '/chat-ui/chat.js';
       state.pendingStops.clear();
       closeSessionMenu();
       el.renameDialog.close();
-      el.closeDialog.close();
+      el.deleteDialog.close();
       document.getElementById("session-history")?.close();
       updateComposer();
       if (state.authRequired && !state.token) {
@@ -1884,7 +1884,7 @@ import {mountChat} from '/chat-ui/chat.js';
 
   let sessionMenuTarget = null;
   let renameTarget = null;
-  let closeTarget = null;
+  let deleteTarget = null;
 
   function sessionTarget(node) {
     const group = node.closest("[data-session-workspace-group]");
@@ -1927,6 +1927,7 @@ import {mountChat} from '/chat-ui/chat.js';
     sessionMenuTarget = target;
     el.sessionMenu.setAttribute("aria-label", target.tab === null ? "Workspace actions" : "Session actions");
     el.sessionMenu.querySelector('[data-session-action="new"]').hidden = target.tab !== null;
+    el.sessionMenu.querySelector('[data-session-action="delete"]').hidden = target.tab === null;
     el.sessionMenu.hidden = false;
     const rect = el.sessionMenu.getBoundingClientRect();
     el.sessionMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth-rect.width-8))}px`;
@@ -2014,8 +2015,8 @@ import {mountChat} from '/chat-ui/chat.js';
       event.stopImmediatePropagation();
       return;
     }
-    if (event.key === "Escape" && el.closeDialog.open) {
-      el.closeDialog.close();
+    if (event.key === "Escape" && el.deleteDialog.open) {
+      el.deleteDialog.close();
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
@@ -2076,8 +2077,9 @@ import {mountChat} from '/chat-ui/chat.js';
       el.renameName.focus();
       el.renameName.select();
     } else if (action === "close") {
-      if (target.tab === null) send({op:"close_workspace", workspace:target.workspace});
-      else confirmClose(target.tab, target.name);
+      send(target.tab === null ? {op:"close_workspace", workspace:target.workspace} : {op:"close_tab", tab:target.tab});
+    } else if (action === "delete") {
+      if (target.tab !== null) confirmDelete(target.tab, target.name);
     } else if (action === "new") {
       expandWorkspace(target.workspace);
       send({op:"create_tab", workspace:target.workspace, path:target.path});
@@ -2094,22 +2096,22 @@ import {mountChat} from '/chat-ui/chat.js';
   el.renameDialog.querySelector("[data-rename-cancel]").addEventListener("click", () => el.renameDialog.close());
   el.renameDialog.addEventListener("close", () => { focusSessionTarget(renameTarget); renameTarget = null; });
 
-  function confirmClose(tab, label) {
-    closeTarget = {tab, label: label || ""};
-    el.closeMessage.textContent = closeTarget.label
-      ? `Closing ${closeTarget.label} deletes its stored conversation.`
-      : "Closing this session deletes its stored conversation.";
-    el.closeDialog.showModal();
-    el.closeDialog.querySelector("[data-close-cancel]").focus();
+  function confirmDelete(tab, label) {
+    deleteTarget = {tab, label: label || ""};
+    el.deleteMessage.textContent = deleteTarget.label
+      ? `Deleting ${deleteTarget.label} permanently removes its stored conversation and its subagent sessions.`
+      : "Deleting this session permanently removes its stored conversation and its subagent sessions.";
+    el.deleteDialog.showModal();
+    el.deleteDialog.querySelector("[data-delete-cancel]").focus();
   }
-  el.closeForm.addEventListener("submit", (event) => {
+  el.deleteForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const target = closeTarget;
-    el.closeDialog.close();
-    if (target) send({op:"close_tab", tab:target.tab});
+    const target = deleteTarget;
+    el.deleteDialog.close();
+    if (target) send({op:"delete_session", tab:target.tab});
   });
-  el.closeDialog.querySelector("[data-close-cancel]").addEventListener("click", () => el.closeDialog.close());
-  el.closeDialog.addEventListener("close", () => { focusSessionTarget(closeTarget); closeTarget = null; });
+  el.deleteDialog.querySelector("[data-delete-cancel]").addEventListener("click", () => el.deleteDialog.close());
+  el.deleteDialog.addEventListener("close", () => { focusSessionTarget(deleteTarget); deleteTarget = null; });
   window.addEventListener("resize", () => closeSessionMenu());
   el.sessionSidebar.addEventListener("scroll", () => closeSessionMenu(), true);
 
@@ -2201,12 +2203,6 @@ import {mountChat} from '/chat-ui/chat.js';
         const rect = workspaceMenu.getBoundingClientRect();
         openSessionMenu(workspaceMenu, rect.left, rect.bottom);
       }
-      return;
-    }
-    const close = event.target.closest("[data-session-close]");
-    if (close) {
-      event.stopPropagation();
-      confirmClose(Number(close.dataset.sessionClose), close.getAttribute("aria-label")?.replace(/^Close /, ""));
       return;
     }
     const workspaceToggle = event.target.closest("[data-session-workspace-toggle]");
