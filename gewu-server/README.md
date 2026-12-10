@@ -105,6 +105,7 @@ echoed on every reply.
 {"id": "10", "op": "ping"}
 {"id": "11", "op": "question_reply", "request_id": "que_...", "answers": [["SQLite"]]}
 {"id": "12", "op": "question_reject", "request_id": "que_..."}
+{"id": "13", "op": "remember_workspace", "path": "/srv/wiki"}  // keep a folder in the picker; opens nothing
 {"id": "0", "op": "auth", "token": "secret"}  // required first on token-protected servers
 ```
 

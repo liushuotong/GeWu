@@ -63,6 +63,46 @@ test('Close survives reload without deleting history and reopens the same worksp
   } finally { await fixture.close(); }
 });
 
+test('a new browser tab reopens the last window\'s tabs and workspaces', async ({page}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await ask(page, 'First window conversation');
+    const tabs = await page.locator('[data-session-tab]').count();
+    const reopened = await page.context().newPage();
+    try {
+      await reopened.goto(fixture.url);
+      await expect(reopened.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+      await expect(reopened.locator('[data-session-tab]')).toHaveCount(tabs);
+      await expect(reopened.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+      await expect(reopened.locator('#transcript')).toContainText('First window conversation');
+    } finally { await reopened.close(); }
+  } finally { await fixture.close(); }
+});
+
+test('this tab\'s own views win over the window snapshot', async ({page}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off'});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    // Another window's leftover snapshot must not replace this tab's views.
+    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
+    await page.evaluate(endpoint => {
+      localStorage.setItem(`gewu-last-views.v1:${endpoint}`, JSON.stringify({
+        tabs:[{session_id:null, workspace:'cwd'}], active:0,
+      }));
+    }, endpoint);
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+  } finally { await fixture.close(); }
+});
+
 test('Delete confirms once and then removes the conversation for good', async ({page}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {
@@ -105,7 +145,7 @@ test('Delete confirms once and then removes the conversation for good', async ({
   } finally { await fixture.close(); }
 });
 
-test('reload remembers the active view while a new browser tab starts with one recent view', async ({page, context}) => {
+test('reload restores the active view and a new browser tab keeps it', async ({page, context}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {
     await page.goto(fixture.url);
@@ -122,15 +162,10 @@ test('reload remembers the active view while a new browser tab starts with one r
     try {
       await other.goto(fixture.url);
       await expect(other.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-      await expect(other.locator('[data-session-tab]')).toHaveCount(1);
-      await other.getByRole('button', {name:'Session history', exact:true}).click();
-      const dialog = other.getByRole('dialog', {name:'Session history', exact:true});
-      await expect(dialog).toBeVisible();
-      await expect(dialog.locator('[data-session-reopen]')).toHaveCount(1);
-      const activeLabel = await other.locator('.session-row.active .session-label').innerText();
-      const entry = dialog.locator('[data-session-reopen]');
-      await expect(entry.locator('.session-history-workspace')).toHaveText(/^(cwd|other)$/);
-      await expect(dialog).not.toContainText(activeLabel);
+      await expect(other.locator('[data-session-tab]')).toHaveCount(2);
+      await expect(other.locator('#transcript')).toContainText('First conversation');
+      await expect(other.locator('[data-session-workspace-group="cwd"] .session-row.active')).toHaveCount(1);
+      await expect(other.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(0);
     } finally { await other.close(); }
   } finally { await fixture.close(); }
 });

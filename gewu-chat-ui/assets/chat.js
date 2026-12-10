@@ -20,12 +20,21 @@ export function mountChat(root, {onSend} = {}) {
     if (statusNode && status !== undefined) statusNode.textContent = status;
   }
 
-  function appendMessage(speaker, text, error = false) {
+  function appendMessage(speaker, text, options = {}) {
     if (!log) return;
+    const {error = false, html} = typeof options === 'boolean' ? {error: options} : options;
     const entry = el('p', '', 'chat-entry');
     entry.dataset.speaker = speaker;
     if (error) entry.dataset.error = 'true';
-    entry.append(el('span', `${speaker}:`, 'chat-speaker'), doc.createTextNode(text));
+    entry.append(el('span', `${speaker}:`, 'chat-speaker'));
+    if (html) {
+      entry.dataset.format = 'html';
+      const body = el('div', '', 'chat-body chat-html');
+      body.innerHTML = html;
+      entry.append(body);
+    } else {
+      entry.append(doc.createTextNode(text));
+    }
     log.append(entry);
   }
 

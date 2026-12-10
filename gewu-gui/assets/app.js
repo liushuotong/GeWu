@@ -17,6 +17,8 @@ import {mountChat} from '/chat-ui/chat.js';
   const SESSION_PAGE = 5;
   const SESSIONS_WIDTH_KEY = "gewu-gui-session-sidebar-width";
   const MAX_RECONNECT_MS = 60000;
+  const OPEN_VIEWS_KEY = endpoint => `gewu-open-views.v1:${endpoint}`;
+  const LAST_VIEWS_KEY = endpoint => `gewu-last-views.v1:${endpoint}`;
 
   const el = {
     app: document.getElementById("app"),
@@ -409,19 +411,29 @@ import {mountChat} from '/chat-ui/chat.js';
 
   // -- connection ---------------------------------------------------------
 
+  // Accepts a stored view snapshot, or null when it is unusable.
+  function storedViews(saved) {
+    if (Array.isArray(saved?.tabs) && saved.tabs.length <= 256
+        && Number.isSafeInteger(saved.active) && saved.active >= 0
+        && saved.tabs.every(tab => tab && typeof tab.workspace === "string"
+          && (tab.session_id === null || typeof tab.session_id === "string"))) return saved;
+    return null;
+  }
+
+  function readViews(storage, key) {
+    try { return storedViews(JSON.parse(storage.getItem(key))); } catch { return null; }
+  }
+
   async function boot() {
     try {
       const response = await fetch("/api/config", { cache: "no-store" });
       const config = await response.json();
       state.authRequired = Boolean(config.auth_required);
       state.endpoint = config.server || "";
-      try {
-        const saved = JSON.parse(sessionStorage.getItem(`gewu-open-views.v1:${state.endpoint}`));
-        if (Array.isArray(saved?.tabs) && saved.tabs.length <= 256
-            && Number.isSafeInteger(saved.active) && saved.active >= 0
-            && saved.tabs.every(tab => tab && typeof tab.workspace === "string"
-              && (tab.session_id === null || typeof tab.session_id === "string"))) state.openViews = saved;
-      } catch {}
+      // This browser tab's live views win; a fresh tab or window reopens the
+      // last set any window left behind instead of a default view.
+      state.openViews = readViews(sessionStorage, OPEN_VIEWS_KEY(state.endpoint))
+        || readViews(localStorage, LAST_VIEWS_KEY(state.endpoint));
     } catch (error) {
       showAlert(`Could not reach gewu-gui: ${error.message}`);
     }
@@ -712,7 +724,9 @@ import {mountChat} from '/chat-ui/chat.js';
       tabs: tabs.map(tab => ({session_id: tab.session_id, workspace: tab.workspace})),
       active: tabs.findIndex(tab => tab.id === active),
     };
-    try { sessionStorage.setItem(`gewu-open-views.v1:${state.endpoint}`, JSON.stringify(state.openViews)); } catch {}
+    const serialized = JSON.stringify(state.openViews);
+    try { sessionStorage.setItem(OPEN_VIEWS_KEY(state.endpoint), serialized); } catch {}
+    try { localStorage.setItem(LAST_VIEWS_KEY(state.endpoint), serialized); } catch {}
   }
 
   function syncPanels(message) {

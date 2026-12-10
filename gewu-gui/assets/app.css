@@ -777,6 +777,18 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Pulldown's table alignment arrives as classes: the GUI's CSP blocks
+ * inline `style` attributes. */
+.markdown .align-left {
+  text-align: left;
+}
+.markdown .align-center {
+  text-align: center;
+}
+.markdown .align-right {
+  text-align: right;
+}
+
 .markdown > :first-child {
   margin-top: 0;
 }

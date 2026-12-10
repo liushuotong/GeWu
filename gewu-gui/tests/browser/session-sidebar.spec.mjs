@@ -66,6 +66,11 @@ test('all windows reorder an accepted request before its response finishes', asy
   const labels = browser => browser.locator('[data-session-workspace-group="cwd"] .session-label');
   try {
     for (const browser of [page, other]) {
+      if (browser === other) {
+        // Each window starts its own views here so both exercise History.
+        const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
+        await page.evaluate(key => localStorage.removeItem(key), `gewu-last-views.v1:${endpoint}`);
+      }
       await browser.goto(fixture.url);
       await expect(browser.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
       await browser.getByRole('button', {name:'Session history', exact:true}).click();

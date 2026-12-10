@@ -119,6 +119,29 @@ impl Endpoint {
             Self::Tcp { host, port } => format!("tcp://{host}:{port}"),
         }
     }
+
+    /// Whether the upstream listens on this machine, so its `runtime:`
+    /// workspace paths can be checked against the local filesystem.
+    pub fn is_loopback(&self) -> bool {
+        let host = match self {
+            Self::Websocket(url) => {
+                let authority = url
+                    .split_once("://")
+                    .map_or(url.as_str(), |(_, rest)| rest)
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                match authority.split_once('[') {
+                    Some((_, rest)) => rest.split_once(']').map_or(rest, |(host, _)| host),
+                    None => authority
+                        .rsplit_once(':')
+                        .map_or(authority, |(host, _)| host),
+                }
+            }
+            Self::Tcp { host, .. } => host.trim_matches(['[', ']']),
+        };
+        matches!(host, "127.0.0.1" | "::1" | "localhost")
+    }
 }
 
 fn split_host_port(value: &str) -> Result<(String, u16)> {
@@ -263,6 +286,26 @@ mod tests {
         assert!(Endpoint::parse("tcp://127.0.0.1").is_err());
         assert!(Endpoint::parse("tcp://:8421").is_err());
         assert!(Endpoint::parse("tcp://127.0.0.1:notaport").is_err());
+    }
+
+    #[test]
+    fn only_local_endpoints_expose_the_local_filesystem() {
+        for local in [
+            "ws://127.0.0.1:8420",
+            "ws://localhost:8420/ws",
+            "ws://[::1]:8420",
+            "tcp://127.0.0.1:8421",
+            "tcp://[::1]:8421",
+        ] {
+            assert!(Endpoint::parse(local).unwrap().is_loopback(), "{local}");
+        }
+        for remote in [
+            "wss://example.org/socket",
+            "ws://192.0.2.10:8420",
+            "tcp://example.org:8421",
+        ] {
+            assert!(!Endpoint::parse(remote).unwrap().is_loopback(), "{remote}");
+        }
     }
 
     #[test]

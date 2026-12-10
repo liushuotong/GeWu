@@ -91,12 +91,18 @@ On startup the GUI opens **every stored session** in the left sidebar, grouped
 by workspace, and focuses the newest. Titles come from the first user prompt,
 falling back to the short session id or `new`. Each session has its own
 upstream connection, so an ask can keep streaming while you work in another.
+Open tabs and their workspaces are remembered: a reload restores the same
+window, and a new browser tab or window reopens the last set any window left
+behind. Windows keep independent live views; the last change wins for the
+snapshot used on the next launch.
 **Open workspace** at the top of the left sidebar opens the workspace picker;
-choosing a directory starts a fresh session there. `×` next to a session closes
-it **and permanently deletes that session from the server's store**, with no
-confirmation. Subagent sessions spawned by the `task` tool are not listed:
-they belong to the conversation that launched them and are deleted together
-with it. Subagents cannot spawn further subagents.
+choosing a directory starts a fresh session there and remembers the folder, so
+the picker offers it again after a restart. A remembered folder whose
+directory has disappeared is dropped from the picker. `×` next to a session
+closes it **and permanently deletes that session from the server's store**,
+with no confirmation. Subagent sessions spawned by the `task` tool are not
+listed: they belong to the conversation that launched them and are deleted
+together with it. Subagents cannot spawn further subagents.
 
 The left sessions sidebar and the right files sidebar collapse independently
 with an animated transition. When the sessions sidebar is collapsed, the brand
@@ -196,6 +202,8 @@ Assistant Markdown supports LaTeX math: `$…$` and `\(…\)` render inline,
 Core (`math-core`) so no JavaScript or external fonts are needed. Math inside
 code spans and fenced blocks stays literal; TeX that fails to convert shows
 its escaped source instead. Prices like `$5 and $10` are left as plain text.
+The Markdown-to-HTML pipeline lives in the shared `gewu-markdown` crate, so
+the GUI and Lab render identical, already-sanitized HTML.
 
 ## Layout
 
@@ -206,7 +214,7 @@ gewu-gui
   src/download.rs   short-lived HTTP download and HTML preview tickets
   src/workspace.rs  tabs over the shared SessionModel
   src/session.rs    per-browser workspace, upstream connections, event loop
-  src/view.rs       transcript/Markdown/tool/status rendering to HTML
+  src/view.rs       transcript/tool/status rendering to HTML
   src/server.rs     axum router, static assets, token auth, /ws, /download
   src/lib.rs        startup, security checks, listener
   assets/           index.html, app.js, app.css (embedded at build time)

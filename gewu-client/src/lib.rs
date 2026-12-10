@@ -837,6 +837,17 @@ impl Client {
         }
     }
 
+    /// Record a directory for future workspace pickers without touching any
+    /// session.
+    pub async fn remember_workspace(&self, path: impl Into<String>) -> Result<WorkspaceSummary> {
+        let request = ClientRequest::remember_workspace(self.next_correlation_id(), path);
+        match self.request(request).await? {
+            ServerMessage::WorkspaceRemembered { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_remembered")),
+        }
+    }
+
     /// The session's context usage against the agent's context window.
     ///
     /// Pass the session id to have the server create/load that session before

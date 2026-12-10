@@ -276,6 +276,27 @@ enum Incoming {
     Out(Option<Deferred>),
 }
 
+/// A restored view keeps its workspace only while the server can still open
+/// it. `info` lists configured roots plus labelled runtime roots, so an
+/// unlisted runtime root is checked on disk instead of assumed gone.
+fn restored_workspace(root: &str, workspaces: &[WorkspaceSummary], local_files: bool) -> String {
+    if workspaces.iter().any(|workspace| workspace.id == root) {
+        return root.to_string();
+    }
+    let Some(path) = root.strip_prefix("runtime:") else {
+        return "cwd".into();
+    };
+    // A remote server's paths are not on this machine; trust its snapshot.
+    if !local_files
+        || std::fs::canonicalize(path)
+            .map(|path| path.is_dir())
+            .unwrap_or(false)
+    {
+        return root.to_string();
+    }
+    "cwd".into()
+}
+
 impl GuiSession {
     /// Connect upstream and load the stored sessions into tabs.
     pub async fn new(
@@ -330,6 +351,7 @@ impl GuiSession {
         }
 
         let mut workspace = Workspace::new();
+        let local_files = endpoint.is_loopback();
 
         match admin.list_sessions().await {
             Ok(sessions) => {
@@ -354,22 +376,33 @@ impl GuiSession {
                         {
                             continue;
                         }
-                        let Some(summary) = sessions
+                        match sessions
                             .iter()
                             .find(|summary| summary.session_id == session_id)
-                        else {
-                            continue;
-                        };
-                        workspace.open_pending(summary)
-                    } else {
-                        let root = if workspaces.iter().any(|root| root.id == view.workspace)
-                            || view.workspace.starts_with("runtime:")
                         {
-                            view.workspace
-                        } else {
-                            "cwd".into()
-                        };
-                        workspace.open_blank_in_workspace(root)
+                            Some(summary) => {
+                                let id = workspace.open_pending(summary);
+                                let tab = workspace.tab_mut(id).expect("just added");
+                                // The stored session may point at a runtime
+                                // root that has since been deleted.
+                                tab.workspace =
+                                    restored_workspace(&tab.workspace, &workspaces, local_files);
+                                id
+                            }
+                            // Empty or deleted sessions keep their view: a
+                            // blank tab in the workspace the window had open.
+                            None => workspace.open_blank_in_workspace(restored_workspace(
+                                &view.workspace,
+                                &workspaces,
+                                local_files,
+                            )),
+                        }
+                    } else {
+                        workspace.open_blank_in_workspace(restored_workspace(
+                            &view.workspace,
+                            &workspaces,
+                            local_files,
+                        ))
                     };
                     if index == views.active {
                         selected = Some(id);
@@ -1834,6 +1867,16 @@ impl GuiSession {
                     || workspace.starts_with("runtime:");
                 if !known || path.trim().is_empty() {
                     return self.send_error(sender, "invalid session workspace").await;
+                }
+                // Best effort: the folder should still be offered after a
+                // restart, but a slow server must not hold up the new tab.
+                if let Ok(admin) = self.admin_client().await {
+                    let path = path.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = admin.remember_workspace(path).await {
+                            debug!("could not remember workspace: {error}");
+                        }
+                    });
                 }
                 if !self.workspaces.iter().any(|root| root.id == workspace) {
                     self.workspaces.push(WorkspaceSummary {

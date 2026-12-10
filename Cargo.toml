@@ -7,6 +7,7 @@ members = ["gewu",
     "gewu-graph",
     "gewu-update",
     "gewu-chat-ui",
+    "gewu-markdown",
 ]
 exclude = ["opencode"]
 resolver = "2"

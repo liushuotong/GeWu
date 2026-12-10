@@ -103,8 +103,10 @@ always available; add named roots in `config.jsonc`:
 Relative paths resolve against the startup directory. In the web UI, pick a
 root in the FILES panel (`ROOT`), use `＋` to browse and add any directory on
 the server host at runtime, or choose a workdir when creating a session from
-the left sidebar. Each session remembers its root across restarts; switching
-is rejected while a turn is running.
+the left sidebar. Each session remembers its root across restarts, and
+directories opened from the picker stay in it for later launches (entries
+whose directory has disappeared are dropped). Switching is rejected while a
+turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 

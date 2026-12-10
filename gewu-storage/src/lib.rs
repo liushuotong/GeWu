@@ -52,6 +52,13 @@ use gewu_core::types::{ContentPart, Message};
 use sqlx::{Row, sqlite::SqlitePool};
 use tracing::{error, info};
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 async fn ensure_reverts(pool: &SqlitePool) -> Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS chat_reverts (session_id TEXT PRIMARY KEY, messages TEXT NOT NULL)").execute(pool).await?;
     // Reminders became durable after chat_reverts existed; add the column
@@ -575,6 +582,50 @@ pub async fn set_session_workspace(
     ensure_workspaces(pool).await?;
     sqlx::query("INSERT INTO session_workspaces(session_id, workspace) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET workspace = excluded.workspace")
         .bind(session_id)
+        .bind(workspace)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn ensure_workspace_roots(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS workspace_roots(workspace_id TEXT PRIMARY KEY, path TEXT NOT NULL, added_ms INTEGER NOT NULL)").execute(pool).await?;
+    Ok(())
+}
+
+/// Record a workspace the picker offered so it survives a server restart.
+///
+/// Re-remembering a root keeps its original `added_ms`, so the picker order
+/// stays stable instead of reshuffling on every switch.
+pub async fn remember_workspace(pool: &SqlitePool, workspace: &str, path: &str) -> Result<()> {
+    ensure_workspace_roots(pool).await?;
+    sqlx::query(
+        "INSERT INTO workspace_roots(workspace_id, path, added_ms) VALUES (?, ?, ?)
+        ON CONFLICT(workspace_id) DO UPDATE SET path = excluded.path",
+    )
+    .bind(workspace)
+    .bind(path)
+    .bind(now_ms())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Remembered workspace roots, oldest first.
+pub async fn known_workspaces(pool: &SqlitePool) -> Result<Vec<(String, String)>> {
+    ensure_workspace_roots(pool).await?;
+    let rows = sqlx::query_as(
+        "SELECT workspace_id, path FROM workspace_roots ORDER BY added_ms, workspace_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Drop a remembered root, e.g. once its directory disappears.
+pub async fn forget_workspace(pool: &SqlitePool, workspace: &str) -> Result<()> {
+    ensure_workspace_roots(pool).await?;
+    sqlx::query("DELETE FROM workspace_roots WHERE workspace_id = ?")
         .bind(workspace)
         .execute(pool)
         .await?;
@@ -1265,6 +1316,28 @@ mod tests {
             Some("east/m2")
         );
         assert_eq!(session_model(&pool, "other").await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remembered_workspaces_round_trip_in_insertion_order() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        assert!(known_workspaces(&pool).await?.is_empty());
+        remember_workspace(&pool, "runtime:/one", "/one").await?;
+        remember_workspace(&pool, "runtime:/two", "/two").await?;
+        remember_workspace(&pool, "runtime:/one", "/one-moved").await?;
+        assert_eq!(
+            known_workspaces(&pool).await?,
+            vec![
+                ("runtime:/one".into(), "/one-moved".into()),
+                ("runtime:/two".into(), "/two".into()),
+            ]
+        );
+        forget_workspace(&pool, "runtime:/one").await?;
+        assert_eq!(
+            known_workspaces(&pool).await?,
+            vec![("runtime:/two".into(), "/two".into())]
+        );
         Ok(())
     }
 

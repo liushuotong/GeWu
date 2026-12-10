@@ -969,6 +969,7 @@ impl ServerState {
                     .expect("cwd workspace is always configured")
             })
         };
+        remember_runtime_workspace(self, &workspace).await;
         let workspace_path = std::path::PathBuf::from(&workspace.path);
 
         // Resolve the session's model: the persisted selector when it still
@@ -1402,6 +1403,19 @@ fn resolve_workspace_path(
             }
             Ok(canonical_file)
         }
+    }
+}
+
+/// Persist a runtime root so the picker still offers it after a restart.
+async fn remember_runtime_workspace(state: &ServerState, workspace: &WorkspaceSummary) {
+    if !workspace.id.starts_with("runtime:") {
+        return;
+    }
+    if let Err(error) =
+        gewu_storage::remember_workspace(&state.bootstrap.pool, &workspace.id, &workspace.path)
+            .await
+    {
+        warn!("could not remember workspace '{}': {error}", workspace.id);
     }
 }
 
@@ -1903,6 +1917,7 @@ async fn handle_request(
                             .lock()
                             .await
                             .insert(current.session_id.clone(), replacement);
+                        remember_runtime_workspace(state, &workspace).await;
                         Ok(Handled::Reply(ServerMessage::WorkspaceSwitched {
                             id: request.id,
                             session_id: current.session_id.clone(),
@@ -1967,6 +1982,7 @@ async fn handle_request(
                             .lock()
                             .await
                             .insert(current.session_id.clone(), replacement);
+                        remember_runtime_workspace(state, &workspace).await;
                         Ok(Handled::Reply(ServerMessage::WorkspaceAdded {
                             id: request.id,
                             session_id: current.session_id.clone(),
@@ -1978,6 +1994,27 @@ async fn handle_request(
             };
             state.release_session(&current.session_id).await;
             result
+        }
+        Op::RememberWorkspace { path } => {
+            let workspace = state
+                .workspace_for_path(path)
+                .map_err(|e| RequestError::Invalid(e.to_string()))?;
+            // Configured roots are already offered; only runtime roots need
+            // remembering.
+            if workspace.id.starts_with("runtime:")
+                && let Err(error) = gewu_storage::remember_workspace(
+                    &state.bootstrap.pool,
+                    &workspace.id,
+                    &workspace.path,
+                )
+                .await
+            {
+                return Err(RequestError::Failed(error.to_string()));
+            }
+            Ok(Handled::Reply(ServerMessage::WorkspaceRemembered {
+                id: request.id,
+                workspace,
+            }))
         }
         Op::SwitchModel { model: target } => {
             if running.is_some() {
@@ -2196,6 +2233,35 @@ async fn handle_request(
             let mut workspaces = state.workspace_summaries();
             if !workspaces.iter().any(|workspace| workspace.id == active.id) {
                 workspaces.push(active.clone());
+            }
+            // Folders opened from the picker survive restarts; prune the ones
+            // whose directory is gone instead of offering a dead root.
+            let remembered = gewu_storage::known_workspaces(&state.bootstrap.pool)
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            for (id, path) in remembered {
+                if workspaces.iter().any(|workspace| workspace.id == id)
+                    || state
+                        .bootstrap
+                        .workspace_roots
+                        .values()
+                        .any(|root| root.as_path() == Path::new(&path))
+                {
+                    continue;
+                }
+                if !Path::new(&path).is_dir() {
+                    if let Err(error) =
+                        gewu_storage::forget_workspace(&state.bootstrap.pool, &id).await
+                    {
+                        warn!("could not forget stale workspace '{id}': {error}");
+                    }
+                    continue;
+                }
+                workspaces.push(WorkspaceSummary {
+                    id,
+                    path,
+                    name: None,
+                });
             }
             let names = gewu_storage::workspace_labels(&state.bootstrap.pool)
                 .await
@@ -5762,6 +5828,112 @@ mod tests {
             .unwrap()
             .as_deref(),
             Some(workspace.id.as_str())
+        );
+        assert_eq!(
+            gewu_storage::known_workspaces(&state.bootstrap.pool)
+                .await
+                .unwrap(),
+            vec![(workspace.id.clone(), workspace.path.clone())]
+        );
+    }
+
+    #[tokio::test]
+    async fn remembering_a_workspace_opens_nothing_and_creates_no_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let opened = tempfile::tempdir().unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        {
+            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.pool = pool;
+            bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
+            bootstrap.workspace_roots =
+                Arc::new(BTreeMap::from([("cwd".into(), cwd.path().to_path_buf())]));
+        }
+        let mut session = None;
+        let mut running = None;
+        let result = handle_request(
+            &state,
+            &mut session,
+            &mut running,
+            ClientRequest::remember_workspace(1, opened.path().to_string_lossy().to_string()),
+        )
+        .await
+        .unwrap();
+        let workspace = match result {
+            Handled::Reply(ServerMessage::WorkspaceRemembered { workspace, .. }) => workspace,
+            _ => panic!("expected workspace_remembered"),
+        };
+        assert!(workspace.id.starts_with("runtime:"));
+        assert_eq!(
+            workspace.path,
+            opened.path().canonicalize().unwrap().to_string_lossy()
+        );
+        assert!(session.is_none(), "remembering must not bind a session");
+        assert!(
+            gewu_storage::list_sessions(&state.bootstrap.pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn info_offers_remembered_roots_and_prunes_missing_directories() {
+        let cwd = tempfile::tempdir().unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let gone = tempfile::tempdir().unwrap();
+        let kept_path = kept.path().canonicalize().unwrap();
+        let kept_id = format!("runtime:{}", kept_path.display());
+        let gone_path = gone.path().canonicalize().unwrap();
+        let gone_id = format!("runtime:{}", gone_path.display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        {
+            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.pool = pool;
+            bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
+            bootstrap.workspace_roots =
+                Arc::new(BTreeMap::from([("cwd".into(), cwd.path().to_path_buf())]));
+        }
+        gewu_storage::remember_workspace(
+            &state.bootstrap.pool,
+            &kept_id,
+            &kept_path.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        gewu_storage::remember_workspace(
+            &state.bootstrap.pool,
+            &gone_id,
+            &gone_path.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        drop(gone);
+
+        let mut session = None;
+        let mut running = None;
+        let result = handle_request(&state, &mut session, &mut running, ClientRequest::info(1))
+            .await
+            .unwrap();
+        let workspaces = match result {
+            Handled::Reply(ServerMessage::Info { workspaces, .. }) => workspaces,
+            _ => panic!("expected info"),
+        };
+        assert!(workspaces.iter().any(|workspace| workspace.id == kept_id));
+        assert!(!workspaces.iter().any(|workspace| workspace.id == gone_id));
+        assert_eq!(
+            gewu_storage::known_workspaces(&state.bootstrap.pool)
+                .await
+                .unwrap(),
+            vec![(kept_id, kept_path.to_string_lossy().to_string())]
         );
     }
 

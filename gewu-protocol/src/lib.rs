@@ -163,6 +163,11 @@ pub enum Op {
     AddWorkspace {
         path: String,
     },
+    /// Record a server-host directory for the workspace picker without
+    /// creating or switching a session.
+    RememberWorkspace {
+        path: String,
+    },
     /// List persisted conversation sessions, newest first.
     ListSessions,
     /// Load one persisted session's messages. The session id is carried in
@@ -359,6 +364,7 @@ impl Serialize for ClientRequest {
                     | Op::SwitchWorkspace { .. }
                     | Op::BrowseWorkspace { .. }
                     | Op::AddWorkspace { .. }
+                    | Op::RememberWorkspace { .. }
                     | Op::RenameSession { .. }
                     | Op::RenameWorkspace { .. }
             )) as usize
@@ -450,6 +456,10 @@ impl Serialize for ClientRequest {
             }
             Op::AddWorkspace { path } => {
                 map.serialize_entry("op", "add_workspace")?;
+                map.serialize_entry("path", path)?;
+            }
+            Op::RememberWorkspace { path } => {
+                map.serialize_entry("op", "remember_workspace")?;
                 map.serialize_entry("path", path)?;
             }
             Op::Ask { prompt } => {
@@ -590,6 +600,9 @@ impl ClientRequest {
     }
     pub fn add_workspace(id: impl Into<Value>, path: impl Into<String>) -> Self {
         Self::simple(id, Op::AddWorkspace { path: path.into() })
+    }
+    pub fn remember_workspace(id: impl Into<Value>, path: impl Into<String>) -> Self {
+        Self::simple(id, Op::RememberWorkspace { path: path.into() })
     }
     /// Build an `ask` request.
     pub fn ask(id: impl Into<Value>, prompt: impl Into<String>) -> Self {
@@ -1014,6 +1027,13 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RequestError::Invalid("add_workspace requires path".into()))?
+                .to_string(),
+        },
+        "remember_workspace" => Op::RememberWorkspace {
+            path: obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RequestError::Invalid("remember_workspace requires path".into()))?
                 .to_string(),
         },
         "ask" => {
@@ -1490,6 +1510,11 @@ pub enum ServerMessage {
         session_id: String,
         workspace: WorkspaceSummary,
     },
+    /// A directory was recorded for the workspace picker.
+    WorkspaceRemembered {
+        id: Value,
+        workspace: WorkspaceSummary,
+    },
     /// Sent when an `ask` begins; carries the server-assigned request id
     /// and the session handling the request.
     Ready {
@@ -1745,6 +1770,7 @@ impl ServerMessage {
             ServerMessage::WorkspaceSwitched { .. } => "workspace_switched",
             ServerMessage::Directories { .. } => "directories",
             ServerMessage::WorkspaceAdded { .. } => "workspace_added",
+            ServerMessage::WorkspaceRemembered { .. } => "workspace_remembered",
             ServerMessage::Ready { .. } => "ready",
             ServerMessage::Event { .. } => "event",
             ServerMessage::WorkflowProgress { .. } => "workflow_progress",
@@ -1792,6 +1818,7 @@ impl ServerMessage {
             ServerMessage::WorkspaceSwitched { id, .. } => Some(id),
             ServerMessage::Directories { id, .. } => Some(id),
             ServerMessage::WorkspaceAdded { id, .. } => Some(id),
+            ServerMessage::WorkspaceRemembered { id, .. } => Some(id),
             ServerMessage::Ready { id, .. }
             | ServerMessage::Pong { id }
             | ServerMessage::Plugin { id, .. }
@@ -2739,6 +2766,18 @@ mod tests {
                 .to_line(),
             r#"{"id":"b","op":"add_workspace","path":"/tmp/project","session_id":"s1"}"#
         );
+        let remember =
+            parse_request(r#"{"id":"c","op":"remember_workspace","path":"/tmp/other"}"#).unwrap();
+        assert_eq!(
+            remember.op,
+            Op::RememberWorkspace {
+                path: "/tmp/other".into()
+            }
+        );
+        assert_eq!(
+            ClientRequest::remember_workspace("c", "/tmp/other").to_line(),
+            r#"{"id":"c","op":"remember_workspace","path":"/tmp/other"}"#
+        );
     }
 
     #[test]
@@ -2799,6 +2838,20 @@ mod tests {
         let decoded: ServerMessage =
             serde_json::from_str(&serde_json::to_string(&added).unwrap()).unwrap();
         assert_eq!(decoded, added);
+
+        let remembered = ServerMessage::WorkspaceRemembered {
+            id: Value::from(7),
+            workspace: WorkspaceSummary {
+                id: "runtime:/work/other".into(),
+                path: "/work/other".into(),
+                name: None,
+            },
+        };
+        assert_eq!(remembered.kind(), "workspace_remembered");
+        assert_eq!(remembered.correlation_id(), Some(&Value::from(7)));
+        let decoded: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&remembered).unwrap()).unwrap();
+        assert_eq!(decoded, remembered);
 
         let dirs = ServerMessage::Directories {
             id: Value::from(6),

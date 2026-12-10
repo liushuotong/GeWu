@@ -1544,7 +1544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remembered_views_load_history_only_when_focused_and_skip_stale_ids() {
+    async fn remembered_views_load_history_only_when_focused_and_keep_stale_ids_blank() {
         timeout(Duration::from_secs(5), async {
             let (records, mut requests) = tokio::sync::mpsc::unbounded_channel();
             let (ops, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1585,11 +1585,14 @@ mod tests {
             .await;
             let snapshot = next_json(&mut socket).await;
             assert_eq!(snapshot["type"], "snapshot");
-            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 2);
-            assert_eq!(snapshot["tabs"][0]["session_id"], "sess-1");
-            assert!(snapshot["tabs"][1]["session_id"].is_null());
-            let blank = snapshot["tabs"][1]["id"].as_u64().unwrap();
-            let saved = snapshot["tabs"][0]["id"].as_u64().unwrap();
+            // A vanished session keeps its view as a blank tab; the duplicate
+            // view is dropped.
+            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 3);
+            assert!(snapshot["tabs"][0]["session_id"].is_null());
+            assert_eq!(snapshot["tabs"][1]["session_id"], "sess-1");
+            assert!(snapshot["tabs"][2]["session_id"].is_null());
+            let blank = snapshot["tabs"][2]["id"].as_u64().unwrap();
+            let saved = snapshot["tabs"][1]["id"].as_u64().unwrap();
             assert_eq!(snapshot["active"], blank);
             while let Ok(record) = requests.try_recv() {
                 assert!(!matches!(
