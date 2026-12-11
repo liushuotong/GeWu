@@ -446,10 +446,27 @@ mod revert_tests {
         }
         let original = memory.messages().to_vec();
         let reminder = gewu_core::agent::Reminder::switch("FULL", Some("SPARSE".into()));
+        let gone = revert_chat(&pool, "chat", Some(9), false, Some(&reminder))
+            .await
+            .expect_err("an out-of-range turn must be rejected");
+        let gone = gone
+            .downcast_ref::<super::TurnGone>()
+            .expect("callers need the typed error to resynchronise the client");
+        assert_eq!(
+            *gone,
+            super::TurnGone {
+                turn: 9,
+                available: 2
+            }
+        );
         assert!(
-            revert_chat(&pool, "chat", Some(9), false, Some(&reminder))
+            SqliteMemory::new(pool.clone(), "chat".into())
                 .await
-                .is_err()
+                .unwrap()
+                .messages()
+                .len()
+                == original.len(),
+            "a rejected revert must not touch stored history"
         );
         let (reverted, restored) = revert_chat(&pool, "chat", None, false, Some(&reminder))
             .await
@@ -511,6 +528,32 @@ pub async fn commit_chat_revert(pool: &SqlitePool, session_id: &str) -> Result<(
     Ok(())
 }
 
+/// Error for a revert whose requested user turn is no longer in the stored
+/// conversation: the client's transcript and durable history have drifted
+/// (for example, an interrupted turn dropped its unanswered prompt).
+///
+/// Kept as a typed error so a caller can tell it apart from a storage failure
+/// and resynchronise the client instead of reporting a generic error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnGone {
+    /// The turn index the client asked for.
+    pub turn: usize,
+    /// User turns actually present in the stored history.
+    pub available: usize,
+}
+
+impl std::fmt::Display for TurnGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "turn {} is no longer in the conversation ({} turns available)",
+            self.turn, self.available
+        )
+    }
+}
+
+impl std::error::Error for TurnGone {}
+
 /// Revert to the zero-based user turn, or restore the last staged revert.
 /// Only conversation rows are touched, never workspace files.
 ///
@@ -554,9 +597,10 @@ pub async fn revert_chat(
             .filter_map(|(i, m)| matches!(m, Message::User { .. }).then_some(i))
             .collect();
         let target = turn.unwrap_or_else(|| users.len().saturating_sub(1));
-        let boundary = *users
-            .get(target)
-            .ok_or_else(|| anyhow::anyhow!("user turn not found"))?;
+        let boundary = *users.get(target).ok_or(TurnGone {
+            turn: target,
+            available: users.len(),
+        })?;
         sqlx::query("INSERT INTO chat_reverts(session_id, messages, reminder_state) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET messages = excluded.messages, reminder_state = excluded.reminder_state")
             .bind(session_id).bind(serde_json::to_string(&current)?).bind(reminder.map(serde_json::to_string).transpose()?).execute(&mut *tx).await?;
         (current[..boundary].to_vec(), None)
@@ -864,6 +908,52 @@ pub async fn session_title(pool: &SqlitePool, session_id: &str) -> Result<Option
     SqliteSessionStateStore::new(pool.clone())
         .load(session_id, "gewu.session.title")
         .await
+}
+
+/// Key under which a session's declared tool allowlist is stored.
+pub const SESSION_TOOLS_KEY: &str = "gewu.session.tools";
+
+/// The declared tool allowlist bound to a session, if any.
+///
+/// Built-in profiles expose a fixed tool set; a harness can bind a strict
+/// subset on the session's first ask. Storing it keeps the restriction in
+/// force across restarts and reconnects (a fresh connection rebuilds the
+/// agent, and would otherwise restore the full profile).
+pub async fn session_tools(pool: &SqlitePool, session_id: &str) -> Result<Option<Vec<String>>> {
+    ensure_session_state(pool).await?;
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT value FROM session_state WHERE session_id = ? AND key = ?")
+            .bind(session_id)
+            .bind(SESSION_TOOLS_KEY)
+            .fetch_optional(pool)
+            .await?;
+    match stored {
+        Some(json) => Ok(Some(
+            serde_json::from_str(&json)
+                .context("stored session tool allowlist is not a JSON string array")?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Bind (or replace) a session's declared tool allowlist.
+pub async fn set_session_tools(
+    pool: &SqlitePool,
+    session_id: &str,
+    tools: &[String],
+) -> Result<()> {
+    ensure_session_state(pool).await?;
+    let value = serde_json::to_string(tools)?;
+    sqlx::query(
+        "INSERT INTO session_state (session_id, key, value) VALUES (?, ?, ?) \
+         ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(session_id)
+    .bind(SESSION_TOOLS_KEY)
+    .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub fn validate_name(name: &str) -> Result<&str> {
@@ -1531,6 +1621,22 @@ mod tests {
             session_workspace(&pool, "s1").await?.as_deref(),
             Some("backend")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_tools_round_trip_and_replace() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        assert_eq!(session_tools(&pool, "s1").await?, None);
+        set_session_tools(&pool, "s1", &["read_file".into(), "bash".into()]).await?;
+        assert_eq!(
+            session_tools(&pool, "s1").await?,
+            Some(vec!["read_file".into(), "bash".into()])
+        );
+        // Rebinding replaces the stored list; another session is untouched.
+        set_session_tools(&pool, "s1", &["grep".into()]).await?;
+        assert_eq!(session_tools(&pool, "s1").await?, Some(vec!["grep".into()]));
+        assert_eq!(session_tools(&pool, "s2").await?, None);
         Ok(())
     }
 

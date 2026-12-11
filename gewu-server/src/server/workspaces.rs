@@ -150,7 +150,7 @@ pub(super) async fn activate(
         _ => None,
     };
     let current = state
-        .get_or_create_session_with_workspace(session, session_id, None, requested)
+        .get_or_create_session_with_workspace(session, session_id, None, requested, None)
         .await
         .map_err(|e| RequestError::Failed(e.to_string()))?;
     if !state.claim_session(&current.session_id).await {

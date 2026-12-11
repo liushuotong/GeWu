@@ -523,6 +523,7 @@ impl ServerState {
             reasoning_effort: parent.reasoning_effort.clone(),
             context_limit: parent.context_limit,
             tools,
+            tools_unavailable: parent.tools_unavailable.clone(),
             workspace: parent.workspace.clone(),
             inbox: Arc::new(inbox),
         };

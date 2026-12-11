@@ -348,6 +348,41 @@ function seed(home, id, text, time, corrupt = false) {
   } finally { db.close(); }
 }
 
+function seedMessages(home, id, messages) {
+  const db = new DatabaseSync(join(home, 'test.db'));
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
+    const insert = db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)');
+    messages.forEach((message, index) => insert.run(id, JSON.stringify(message), 100 + index));
+  } finally { db.close(); }
+}
+
+test('reverting a prompt that carries an attachment keeps the earlier turns', async ({page}) => {
+  // A prompt with a file or image renders as a media block. It is still one
+  // stored user turn, so reverting it must cut at that turn and not one
+  // earlier (#44).
+  const fixture = await startFixture({disabled:true});
+  try {
+    seedMessages(fixture.home, 'media-revert', [
+      {role:'user', content:[{type:'text', text:'Keep the opening prompt'}]},
+      {role:'user', content:[
+        {type:'text', text:'Drop the attached figure'},
+        {type:'image', mime_type:'image/png', data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='},
+      ]},
+    ]);
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await expect(page.locator('.block.user')).toHaveCount(2);
+
+    await page.locator('.block.user .message-menu-trigger').nth(1).click();
+    await page.getByRole('menuitem', {name:'Revert chat', exact:true}).click();
+
+    await expect(page.locator('.block.user')).toHaveCount(1);
+    await expect(page.locator('#transcript')).toContainText('Keep the opening prompt');
+    await expect(page.locator('#transcript')).not.toContainText('Drop the attached figure');
+  } finally { await fixture.close(); }
+});
+
 test('large remembered view sets survive reload without putting state in the socket URL', async ({page}) => {
   const fixture = await startFixture({disabled:true});
   try {

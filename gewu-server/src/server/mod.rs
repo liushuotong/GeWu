@@ -191,6 +191,57 @@ fn title_message(session_id: &str, title: String) -> ServerMessage {
     }
 }
 
+/// Applies a declared allowlist to a profile's tool set.
+///
+/// Built-in profiles have a fixed tool set; a bound session keeps only the
+/// declared names, in declared order so the advertised list stays stable
+/// across restarts. Names the profile cannot offer are returned separately:
+/// the caller reports them instead of silently pretending they were enforced.
+fn narrow_tools(
+    tools: &[Arc<dyn gewu_core::traits::Tool>],
+    declared: &[String],
+) -> (Vec<Arc<dyn gewu_core::traits::Tool>>, Vec<String>) {
+    let mut kept = Vec::with_capacity(declared.len());
+    let mut unavailable = Vec::new();
+    for name in declared {
+        match tools.iter().find(|tool| tool.name() == name) {
+            Some(tool) => kept.push(tool.clone()),
+            None => unavailable.push(name.clone()),
+        }
+    }
+    (kept, unavailable)
+}
+
+/// Publish the authoritative conversation for an idle session.
+///
+/// Clients can render a user turn the server later drops (an interrupted turn
+/// that produced no output) or ask to revert a turn that is no longer stored.
+/// Sending the stored messages lets them replace the local transcript instead
+/// of keeping a phantom revert point (#44).
+async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: Vec<Message>) {
+    let turn = state.turns.lock().await.get(session_id).cloned();
+    let Some(turn) = turn else {
+        return;
+    };
+    let mut live = turn.lock().await;
+    live.messages = messages;
+    let seq = live.seq + 1;
+    let model = live.model.clone();
+    let reasoning_effort = live.reasoning_effort.clone();
+    let messages = live.messages.clone();
+    live.publish(ServerMessage::SessionSnapshot {
+        child: None,
+        bash_jobs: state.bash_jobs.summaries(session_id),
+        session_id: session_id.into(),
+        messages,
+        frames: vec![],
+        busy: false,
+        seq,
+        model: Some(model),
+        reasoning_effort,
+    });
+}
+
 async fn attach_subscriber(
     state: &ServerState,
     session_id: &str,
@@ -518,6 +569,10 @@ struct ConnectionSession {
     /// fixed for the life of the session, so `list_tools` can be answered
     /// without locking the agent (which would block while an ask runs).
     tools: Vec<String>,
+    /// Declared tool names this profile could not offer. Empty unless the
+    /// session bound an allowlist; reported so a harness never mistakes a
+    /// silently dropped name for an enforced one.
+    tools_unavailable: Vec<String>,
     inbox: Arc<SessionInbox>,
     /// The session's selected filesystem root.
     workspace: WorkspaceSummary,
@@ -745,8 +800,8 @@ impl ServerState {
         current: &ConnectionSession,
         target: &str,
         workspace: &WorkspaceSummary,
-    ) -> Result<registry::ProfileBundle> {
-        registry::agent_profile(registry::ProfileInputs {
+    ) -> Result<(registry::ProfileBundle, Vec<String>)> {
+        let (tools, prompt, registry) = registry::agent_profile(registry::ProfileInputs {
             model_catalog: Some(registry::ModelCatalog {
                 entries: Arc::new(self.bootstrap.models.clone()),
                 default: self.bootstrap.model_selector.clone(),
@@ -767,7 +822,13 @@ impl ServerState {
             bash_jobs: Some(self.bash_jobs.clone()),
             task_host: Some(self.task_host()),
             session_id: &current.session_id,
-        })
+        })?;
+        let (tools, unavailable) =
+            match gewu_storage::session_tools(&self.bootstrap.pool, &current.session_id).await? {
+                Some(declared) => narrow_tools(&tools, &declared),
+                None => (tools, Vec::new()),
+            };
+        Ok(((tools, prompt, registry), unavailable))
     }
 
     async fn bind_workspace(
@@ -775,7 +836,7 @@ impl ServerState {
         current: &ConnectionSession,
         workspace: WorkspaceSummary,
     ) -> Result<ConnectionSession> {
-        let (tools, prompt, registry) = self
+        let ((tools, prompt, registry), tools_unavailable) = self
             .session_profile(current, &current.agent_name, &workspace)
             .await?;
         gewu_storage::save_workspace(
@@ -794,6 +855,7 @@ impl ServerState {
         let updated = ConnectionSession {
             workspace,
             tools: agent.list_tools(),
+            tools_unavailable,
             ..current.clone()
         };
         drop(agent);
@@ -915,8 +977,33 @@ impl ServerState {
         session_id: Option<String>,
         agent_name: Option<String>,
     ) -> Result<ConnectionSession> {
-        self.get_or_create_session_with_workspace(current, session_id, agent_name, None)
+        self.get_or_create_session_with_workspace(current, session_id, agent_name, None, None)
             .await
+    }
+
+    /// Reject a tool declaration that conflicts with the session's binding.
+    ///
+    /// Re-sending the same list (a client retry) is fine; silently accepting a
+    /// different one would let a caller widen a least-privilege contract after
+    /// the fact.
+    async fn check_declared_tools(
+        &self,
+        session_id: &str,
+        requested: &Option<Vec<String>>,
+    ) -> Result<()> {
+        let Some(requested) = requested else {
+            return Ok(());
+        };
+        let bound = gewu_storage::session_tools(&self.bootstrap.pool, session_id).await?;
+        if let Some(bound) = bound
+            && &bound != requested
+        {
+            anyhow::bail!(
+                "session '{session_id}' is already bound to tools {bound:?}; \
+                 open a new session to declare a different set"
+            );
+        }
+        Ok(())
     }
 
     /// Get or create a session, optionally selecting its workspace at creation
@@ -927,6 +1014,7 @@ impl ServerState {
         session_id: Option<String>,
         agent_name: Option<String>,
         requested_workspace: Option<String>,
+        declared_tools: Option<Vec<String>>,
     ) -> Result<ConnectionSession> {
         if let Some(existing) = current {
             if let Some(latest) = self.sessions.lock().await.get(&existing.session_id) {
@@ -952,6 +1040,8 @@ impl ServerState {
                     requested
                 );
             }
+            self.check_declared_tools(&existing.session_id, &declared_tools)
+                .await?;
             return Ok(existing.clone());
         }
 
@@ -961,6 +1051,13 @@ impl ServerState {
             gewu_storage::subagent_depth(&self.bootstrap.pool, &session_id).await? == 0,
             "subagent sessions must be inspected read-only or resumed through their owning task"
         );
+        // A declared allowlist is bound once, on the ask that creates the
+        // session, and stored so restarts and reconnects rebuild the same
+        // restricted agent. Requesting a different list later is a contract
+        // change, not a silent relabel.
+        let stored_tools = gewu_storage::session_tools(&self.bootstrap.pool, &session_id).await?;
+        self.check_declared_tools(&session_id, &declared_tools)
+            .await?;
         // Serialize initialization so multiple observers share one agent.
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(&session_id) {
@@ -981,6 +1078,15 @@ impl ServerState {
         if !registry::list_agent_names().contains(&agent_name) {
             anyhow::bail!("Unknown agent profile: {}", agent_name);
         }
+
+        let declared_tools = match declared_tools {
+            Some(requested) => {
+                gewu_storage::set_session_tools(&self.bootstrap.pool, &session_id, &requested)
+                    .await?;
+                Some(requested)
+            }
+            None => stored_tools,
+        };
 
         let stored_id = gewu_storage::session_workspace(&self.bootstrap.pool, &session_id).await?;
         let use_requested_workspace = requested_workspace.is_some() && stored_id.is_none();
@@ -1070,6 +1176,19 @@ impl ServerState {
             reasoning_effort.as_deref().unwrap_or("default")
         );
 
+        // Narrow the profile's tool set to the declared allowlist before the
+        // session advertises or executes anything. Declared order is kept so
+        // the advertised list is stable across restarts.
+        let mut agent = agent;
+        let tools_unavailable = match &declared_tools {
+            Some(declared) => {
+                let (kept, unavailable) = narrow_tools(agent.tools(), declared);
+                agent.replace_tools(Arc::new(kept));
+                unavailable
+            }
+            None => Vec::new(),
+        };
+
         let agent = Arc::new(Mutex::new(agent));
         {
             let mut agent = agent.lock().await;
@@ -1099,6 +1218,14 @@ impl ServerState {
         gewu_storage::set_session_agent(&self.bootstrap.pool, &session_id, &agent_name).await?;
         // Snapshot the tool list once; it never changes for this session.
         let tools = agent.lock().await.list_tools();
+        if !tools_unavailable.is_empty() {
+            info!(
+                "Session {} bound to {} tool(s); declared but unavailable: {}",
+                session_id,
+                tools.len(),
+                tools_unavailable.join(", ")
+            );
+        }
 
         *inbox.workflow_control.write().unwrap() = Some(registry);
         let entry = ConnectionSession {
@@ -1111,6 +1238,7 @@ impl ServerState {
             reasoning_effort,
             context_limit: entry.context_limit,
             tools,
+            tools_unavailable,
             inbox,
             workspace,
         };
@@ -1221,12 +1349,14 @@ async fn patch_dangling_tool_calls(agent: &mut gewu_core::Agent) {
 /// aborted exchange already produced assistant/tool output, the history is
 /// kept (and only repaired by [`patch_dangling_tool_calls`]) so executed
 /// work is not lost.
-async fn drop_dangling_prompt(agent: &mut gewu_core::Agent) {
+async fn drop_dangling_prompt(agent: &mut gewu_core::Agent) -> bool {
     if matches!(agent.memory.messages().last(), Some(Message::User { .. })) {
         let mut kept = agent.memory.messages().to_vec();
         kept.pop();
         agent.memory.replace(kept).await;
+        return true;
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1597,6 +1727,7 @@ async fn handle_request(
                     request.session_id,
                     request.agent,
                     request.workspace,
+                    None,
                 )
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
@@ -1774,23 +1905,19 @@ async fn handle_request(
                 // must see the reverted history and stay attached, so the
                 // next turn's subscriber handoff finds them. Removing the
                 // entry silently detached every observer.
-                if let Some(turn) = state.turns.lock().await.get(&current.session_id).cloned() {
-                    let mut live = turn.lock().await;
-                    live.messages = messages.clone();
-                    let seq = live.seq + 1;
-                    let model = live.model.clone();
-                    let reasoning_effort = live.reasoning_effort.clone();
-                    live.publish(ServerMessage::SessionSnapshot {
-                        child: None,
-                        bash_jobs: state.bash_jobs.summaries(&current.session_id),
-                        session_id: current.session_id.clone(),
-                        messages: messages.clone(),
-                        frames: vec![],
-                        busy: false,
-                        seq,
-                        model: Some(model),
-                        reasoning_effort,
-                    });
+                publish_idle_snapshot(state, &current.session_id, messages.clone()).await;
+            } else if result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.downcast_ref::<gewu_storage::TurnGone>().is_some())
+            {
+                // The client asked to revert a turn the stored history no
+                // longer has. Send the authoritative transcript so it can
+                // drop the stale block, then explain the specific failure.
+                let turn = state.turns.lock().await.get(&current.session_id).cloned();
+                if let Some(turn) = turn {
+                    let messages = turn.lock().await.messages.clone();
+                    publish_idle_snapshot(state, &current.session_id, messages).await;
                 }
             }
             result
@@ -1801,7 +1928,13 @@ async fn handle_request(
                         messages,
                     })
                 })
-                .map_err(|e| RequestError::Failed(e.to_string()))
+                .map_err(|e| {
+                    if e.downcast_ref::<gewu_storage::TurnGone>().is_some() {
+                        RequestError::Failed("that message is no longer in the conversation".into())
+                    } else {
+                        RequestError::Failed(e.to_string())
+                    }
+                })
         }
         Op::SwitchAgent { agent: target } => {
             if running.is_some() {
@@ -1827,52 +1960,57 @@ async fn handle_request(
                 .session_profile(&current, &target, &current.workspace)
                 .await;
             let result = match replacement {
-                Ok((tools, prompt, registry)) => match gewu_storage::set_session_agent(
-                    &state.bootstrap.pool,
-                    &current.session_id,
-                    &target,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        let mut agent = current.agent.lock().await;
-                        let reminder =
-                            registry::profile_reminder(Some(&current.agent_name), &target);
-                        let policy = registry::profile_tool_policy(
-                            &target,
-                            &state.bootstrap.agents,
-                            &state.bootstrap.mcp_tools,
-                        );
-                        agent.set_profile(prompt, tools, reminder, policy);
-                        *current.inbox.workflow_control.write().unwrap() = Some(registry);
-                        if let Err(e) = gewu_storage::set_reminder(
-                            &state.bootstrap.pool,
-                            &current.session_id,
-                            agent.reminder(),
-                        )
-                        .await
-                        {
-                            tracing::error!("failed to persist reminder state after switch: {e}");
+                Ok(((tools, prompt, registry), tools_unavailable)) => {
+                    match gewu_storage::set_session_agent(
+                        &state.bootstrap.pool,
+                        &current.session_id,
+                        &target,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let mut agent = current.agent.lock().await;
+                            let reminder =
+                                registry::profile_reminder(Some(&current.agent_name), &target);
+                            let policy = registry::profile_tool_policy(
+                                &target,
+                                &state.bootstrap.agents,
+                                &state.bootstrap.mcp_tools,
+                            );
+                            agent.set_profile(prompt, tools, reminder, policy);
+                            *current.inbox.workflow_control.write().unwrap() = Some(registry);
+                            if let Err(e) = gewu_storage::set_reminder(
+                                &state.bootstrap.pool,
+                                &current.session_id,
+                                agent.reminder(),
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    "failed to persist reminder state after switch: {e}"
+                                );
+                            }
+                            let tools = agent.list_tools();
+                            *session = Some(ConnectionSession {
+                                agent_name: target.clone(),
+                                tools: tools.clone(),
+                                tools_unavailable: tools_unavailable.clone(),
+                                ..current.clone()
+                            });
+                            state.sessions.lock().await.insert(
+                                current.session_id.clone(),
+                                session.as_ref().unwrap().clone(),
+                            );
+                            Ok(Handled::Reply(ServerMessage::AgentSwitched {
+                                id: request.id,
+                                session_id: current.session_id.clone(),
+                                agent: target,
+                                tools,
+                            }))
                         }
-                        let tools = agent.list_tools();
-                        *session = Some(ConnectionSession {
-                            agent_name: target.clone(),
-                            tools: tools.clone(),
-                            ..current.clone()
-                        });
-                        state.sessions.lock().await.insert(
-                            current.session_id.clone(),
-                            session.as_ref().unwrap().clone(),
-                        );
-                        Ok(Handled::Reply(ServerMessage::AgentSwitched {
-                            id: request.id,
-                            session_id: current.session_id.clone(),
-                            agent: target,
-                            tools,
-                        }))
+                        Err(e) => Err(RequestError::Failed(e.to_string())),
                     }
-                    Err(e) => Err(RequestError::Failed(e.to_string())),
-                },
+                }
                 Err(e) => Err(RequestError::Failed(e.to_string())),
             };
             state.release_session(&current.session_id).await;
@@ -2419,6 +2557,11 @@ async fn handle_request(
             )
             .check(tool)
             .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if !current.tools.iter().any(|name| name == tool) {
+                return Err(RequestError::Failed(format!(
+                    "Tool {tool} is unavailable for this session"
+                )));
+            }
             let registry = current
                 .inbox
                 .workflow_control
@@ -2462,6 +2605,8 @@ async fn handle_request(
             Ok(Handled::Reply(ServerMessage::Tools {
                 id: request.id,
                 tools: session.tools,
+                unavailable: (!session.tools_unavailable.is_empty())
+                    .then(|| session.tools_unavailable.clone()),
             }))
         }
 
@@ -2863,7 +3008,7 @@ async fn handle_request(
             }))
         }
 
-        Op::Ask { prompt } => {
+        Op::Ask { prompt, tools } => {
             if running.is_some() {
                 return Err(RequestError::Failed(
                     "an ask is already in progress; send 'interrupt' first".to_string(),
@@ -2875,6 +3020,7 @@ async fn handle_request(
                     request.session_id,
                     request.agent,
                     request.workspace,
+                    tools,
                 )
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
@@ -3220,6 +3366,7 @@ async fn start_session_turn(
             result = &mut worker => result.err().map(|e| format!("turn task failed: {e}")),
             _ = &mut cancelled => { worker.abort(); let _ = worker.await; Some("interrupted".into()) },
         };
+        let mut dropped_prompt = false;
         let title_succeeded;
         {
             let mut agent = session.agent.lock().await;
@@ -3230,7 +3377,7 @@ async fn start_session_turn(
             patch_dangling_tool_calls(&mut agent).await;
 
             if failure.is_some() {
-                drop_dangling_prompt(&mut agent).await;
+                dropped_prompt = drop_dangling_prompt(&mut agent).await;
                 // The aborted tool tasks are dropped asynchronously; remove
                 // their pending questions now so the session leaves no stale
                 // requests behind once the interrupt returns.
@@ -3267,6 +3414,28 @@ async fn start_session_turn(
             if let Some(terminal) = terminal {
                 live.record_activity(&session.session_id);
                 live.publish(terminal);
+                if dropped_prompt {
+                    // The turn produced no output, so its unanswered prompt was
+                    // just removed from memory. Publish the authoritative list
+                    // so a client that already rendered that prompt replaces it
+                    // instead of keeping a block the server will reject on
+                    // revert (#44).
+                    let seq = live.seq + 1;
+                    let model = live.model.clone();
+                    let reasoning_effort = live.reasoning_effort.clone();
+                    let messages = live.messages.clone();
+                    live.publish(ServerMessage::SessionSnapshot {
+                        child: None,
+                        bash_jobs: state.bash_jobs.summaries(&session.session_id),
+                        session_id: session.session_id.clone(),
+                        messages,
+                        frames: vec![],
+                        busy: false,
+                        seq,
+                        model: Some(model),
+                        reasoning_effort,
+                    });
+                }
             }
             if let Some(child) = &session.inbox.child
                 && let Ok(status) = state
@@ -4052,6 +4221,7 @@ mod tests {
             reasoning_effort: None,
             context_limit: 256_000,
             tools,
+            tools_unavailable: Vec::new(),
             inbox: Arc::new(SessionInbox::default()),
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
@@ -4080,6 +4250,7 @@ mod tests {
             reasoning_effort: None,
             context_limit: 256_000,
             tools,
+            tools_unavailable: Vec::new(),
             inbox: Arc::new(SessionInbox::default()),
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
@@ -5042,6 +5213,95 @@ mod tests {
         })
         .await
         .unwrap();
+
+        drop(observer);
+        drop(writer);
+        drop(updates);
+        drop(replies);
+        observer_task.await.unwrap().unwrap();
+        writer_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn revert_of_a_missing_turn_names_the_failure_and_resyncs_the_observer() {
+        let state = server_state_with(TestLlm::plain());
+        let (observer, mut updates, observer_task) = spawn_connection(state.clone()).await;
+        observer
+            .send(ClientRequest::subscribe_session(1, "gone").to_line())
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut updates).await["type"], "ready");
+        assert_eq!(recv_json(&mut updates).await["busy"], false);
+        let (writer, mut replies, writer_task) = spawn_connection(state.clone()).await;
+
+        writer
+            .send(
+                ClientRequest::ask(2, "hello")
+                    .with_session("gone")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut replies).await["type"], "ready");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if recv_json(&mut updates).await["type"] == "result" {
+                    break;
+                }
+            }
+            loop {
+                if recv_json(&mut replies).await["type"] == "result" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // The first revert succeeds and empties the conversation.
+        writer
+            .send(
+                ClientRequest::revert_chat(3, Some(0), false)
+                    .with_session("gone")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut updates).await["type"], "session_snapshot");
+        assert_eq!(recv_json(&mut replies).await["type"], "session");
+
+        // A client that still renders the reverted prompt asks again for a
+        // turn the stored history no longer has. It must get a specific
+        // error, not a generic storage message, and the authoritative
+        // snapshot so it can drop the stale block (#44).
+        writer
+            .send(
+                ClientRequest::revert_chat(4, Some(0), false)
+                    .with_session("gone")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        let snapshot = recv_json(&mut updates).await;
+        assert_eq!(snapshot["type"], "session_snapshot");
+        assert_eq!(snapshot["busy"], false);
+        assert!(
+            snapshot["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|message| message["role"] != "user"),
+            "the phantom prompt must not survive the resync: {snapshot}"
+        );
+        let error = recv_json(&mut replies).await;
+        assert_eq!(error["type"], "error");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("no longer in the conversation"),
+            "{error}"
+        );
 
         drop(observer);
         drop(writer);
@@ -7720,7 +7980,13 @@ mod tests {
             .await
             .unwrap();
         let mut interrupted = recv_json(&mut out_rx).await;
-        while interrupted["type"] == "session_activity" || interrupted["type"] == "error" {
+        // The dropped prompt is followed by the authoritative snapshot a
+        // client needs to drop it from its transcript (#44), so that frame may
+        // arrive before the interrupt reply.
+        while matches!(
+            interrupted["type"].as_str(),
+            Some("session_activity" | "error" | "session_snapshot")
+        ) {
             if interrupted["type"] == "error" {
                 assert_eq!(interrupted["error"], "interrupted");
             }
@@ -7842,6 +8108,7 @@ mod tests {
             reasoning_effort: None,
             context_limit: 256_000,
             tools: vec!["echo".to_string()],
+            tools_unavailable: Vec::new(),
             inbox: Arc::new(SessionInbox::default()),
             workspace: WorkspaceSummary {
                 id: "cwd".into(),
@@ -8059,6 +8326,190 @@ mod tests {
     // -- session binding (Bug 9) ----------------------------------------------
 
     #[tokio::test]
+    async fn declared_tool_allowlist_narrows_a_built_in_profile() {
+        let state = server_state_with(TestLlm::plain());
+        let (input, mut output, handle) = spawn_connection(state.clone()).await;
+
+        // `skill` is declared but this session has no skills loaded, so it
+        // must be reported as unavailable rather than silently dropped.
+        input
+            .send(
+                ClientRequest::ask(1, "hello")
+                    .with_session("bound")
+                    .with_tools(vec!["read_file".into(), "bash".into(), "skill".into()])
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut output).await["type"], "ready");
+        loop {
+            if recv_json(&mut output).await["type"] == "result" {
+                break;
+            }
+        }
+
+        input
+            .send(ClientRequest::list_tools(2).with_session("bound").to_line())
+            .await
+            .unwrap();
+        let reply = recv_json(&mut output).await;
+        assert_eq!(reply["type"], "tools");
+        assert_eq!(
+            reply["tools"],
+            serde_json::json!(["read_file", "bash"]),
+            "the declared order is kept and undeclared tools disappear: {reply}"
+        );
+        assert_eq!(
+            reply["unavailable"],
+            serde_json::json!(["skill"]),
+            "{reply}"
+        );
+        assert!(
+            !reply["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool == "webfetch" || tool == "websearch"),
+            "the declared contract must exclude network tools: {reply}"
+        );
+
+        // Rebinding the same session to a different set is a contract change.
+        input
+            .send(
+                ClientRequest::ask(3, "again")
+                    .with_session("bound")
+                    .with_tools(vec!["grep".into()])
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        let error = recv_json(&mut output).await;
+        assert_eq!(error["type"], "error");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("already bound to tools"),
+            "{error}"
+        );
+
+        // Opening a workspace also rebuilds the profile.
+        input
+            .send(ClientRequest::switch_workspace(4, "cwd").to_line())
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut output).await["type"], "workspace_switched");
+        input
+            .send(ClientRequest::list_tools(5).to_line())
+            .await
+            .unwrap();
+        let rebuilt = recv_json(&mut output).await;
+        assert_eq!(rebuilt["tools"], reply["tools"]);
+        assert_eq!(rebuilt["unavailable"], reply["unavailable"]);
+        input
+            .send(ClientRequest::cancel_workflow(6, "unknown-run".into()).to_line())
+            .await
+            .unwrap();
+        let denied = recv_json(&mut output).await;
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap()
+                .contains("unavailable for this session"),
+            "{denied}"
+        );
+
+        drop(input);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unbound_session_keeps_the_full_profile() {
+        let state = server_state_with(TestLlm::plain());
+        let (input, mut output, handle) = spawn_connection(state).await;
+        input
+            .send(
+                ClientRequest::ask(1, "hello")
+                    .with_session("free")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut output).await["type"], "ready");
+        loop {
+            if recv_json(&mut output).await["type"] == "result" {
+                break;
+            }
+        }
+        input
+            .send(ClientRequest::list_tools(2).with_session("free").to_line())
+            .await
+            .unwrap();
+        let reply = recv_json(&mut output).await;
+        let tools = reply["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool == "webfetch"), "{reply}");
+        assert!(tools.iter().any(|tool| tool == "task"), "{reply}");
+        assert!(reply.get("unavailable").is_none(), "{reply}");
+
+        drop(input);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_profile_keeps_the_declared_tool_allowlist() {
+        let state = server_state_with(TestLlm::plain());
+        let (input, mut output, handle) = spawn_connection(state).await;
+        input
+            .send(
+                ClientRequest::ask(1, "hello")
+                    .with_session("bound")
+                    .with_tools(vec!["read_file".into(), "bash".into()])
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut output).await["type"], "ready");
+        loop {
+            if recv_json(&mut output).await["type"] == "result" {
+                break;
+            }
+        }
+
+        // Switching profile rebuilds the tool set from the new profile; the
+        // declared allowlist must survive or a least-privilege session could
+        // be widened by a mode switch.
+        input
+            .send(
+                ClientRequest::switch_agent(2, "plan")
+                    .with_session("bound")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        let switched = recv_json(&mut output).await;
+        assert_eq!(switched["type"], "agent_switched", "{switched}");
+        assert_eq!(
+            switched["tools"],
+            serde_json::json!(["read_file", "bash"]),
+            "{switched}"
+        );
+
+        input
+            .send(ClientRequest::list_tools(3).with_session("bound").to_line())
+            .await
+            .unwrap();
+        let reply = recv_json(&mut output).await;
+        assert_eq!(
+            reply["tools"],
+            serde_json::json!(["read_file", "bash"]),
+            "{reply}"
+        );
+
+        drop(input);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn session_mismatch_is_rejected() {
         let state = server_state_with(TestLlm::plain());
         let (in_tx, mut out_rx, handle) = spawn_connection(state).await;
@@ -8264,7 +8715,13 @@ mod tests {
             .await
             .unwrap();
         let mut interrupted = recv_json(&mut out_rx).await;
-        while interrupted["type"] == "session_activity" || interrupted["type"] == "error" {
+        // The dropped prompt is followed by the authoritative snapshot a
+        // client needs to drop it from its transcript (#44), so that frame may
+        // arrive before the interrupt reply.
+        while matches!(
+            interrupted["type"].as_str(),
+            Some("session_activity" | "error" | "session_snapshot")
+        ) {
             if interrupted["type"] == "error" {
                 assert_eq!(interrupted["error"], "interrupted");
             }
@@ -8308,6 +8765,81 @@ mod tests {
 
         drop(in_tx);
         handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupt_publishes_the_dropped_prompt_snapshot_to_observers() {
+        // A client that rendered the interrupted prompt must be resynchronised
+        // with the history the server actually kept, otherwise it offers a
+        // revert point the server will reject (#44).
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (observer, mut updates, observer_task) = spawn_connection(state.clone()).await;
+        observer
+            .send(ClientRequest::subscribe_session(1, "observed").to_line())
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut updates).await["type"], "ready");
+        assert_eq!(recv_json(&mut updates).await["busy"], false);
+
+        let (writer, mut replies, writer_task) = spawn_connection(state.clone()).await;
+        writer
+            .send(
+                ClientRequest::ask(2, "write an essay")
+                    .with_session("observed")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut replies).await["type"], "ready");
+
+        let running = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = recv_json(&mut updates).await;
+                if frame["type"] == "session_snapshot" {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(running["busy"], true, "{running}");
+
+        llm.wait_for_first_send().await;
+        writer
+            .send(
+                ClientRequest::interrupt(3)
+                    .with_session("observed")
+                    .to_line(),
+            )
+            .await
+            .unwrap();
+
+        let resynced = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = recv_json(&mut updates).await;
+                if frame["type"] == "session_snapshot" && frame["busy"] == false {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            resynced["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|message| message["role"] != "user"),
+            "the interrupted prompt must be gone from the published history: {resynced}"
+        );
+
+        drop(observer);
+        drop(writer);
+        drop(updates);
+        drop(replies);
+        observer_task.await.unwrap().unwrap();
+        writer_task.await.unwrap().unwrap();
     }
 
     async fn next_question_request(out_rx: &mut mpsc::Receiver<String>) -> String {
