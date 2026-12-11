@@ -43,7 +43,7 @@ async fn release_job(state: &ServerState, gate: &Path, id: &str) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let job = completion.recv().await.unwrap();
-            if job.job_id == id {
+            if job.job_id == id && job.status != gewu_core::types::BashJobStatus::Running {
                 assert_eq!(job.status, gewu_core::types::BashJobStatus::Succeeded);
                 break;
             }
@@ -281,4 +281,48 @@ async fn canceled_deleted_and_shutdown_jobs_do_not_revive_the_owner() {
         connection.await.unwrap().unwrap();
         state.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_running_job_reaches_a_persistent_subscriber_before_its_completion() {
+    let state = server_state_with(TestLlm::plain());
+    let (observer, mut updates, observer_task) = spawn_connection(state.clone()).await;
+    observer
+        .send(r#"{"id":1,"op":"subscribe_session"}"#.into())
+        .await
+        .unwrap();
+    let ready = recv_json(&mut updates).await;
+    let session = state.sessions.lock().await[ready["session_id"].as_str().unwrap()].clone();
+    assert_eq!(recv_json(&mut updates).await["type"], "session_snapshot");
+    let forward = tokio::spawn(bash_jobs::forward(
+        state.clone(),
+        state.bash_jobs.subscribe(),
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let gate = directory.path().join("release");
+    let id = gated_job(&state, &session, &gate);
+    let running = loop {
+        let value = recv_json(&mut updates).await;
+        if value["type"] == "bash_jobs" {
+            break value;
+        }
+    };
+    assert_eq!(running["session_id"], session.session_id);
+    assert_eq!(running["jobs"][0]["job_id"], id);
+    assert_eq!(running["jobs"][0]["status"], "running");
+    release_job(&state, &gate, &id).await;
+    let completed = loop {
+        let value = recv_json(&mut updates).await;
+        if value["type"] == "bash_completed" {
+            break value;
+        }
+    };
+    assert_eq!(completed["job"]["job_id"], id);
+    assert_eq!(completed["job"]["status"], "succeeded");
+    forward.abort();
+    let _ = forward.await;
+    drop(observer);
+    drop(updates);
+    observer_task.await.unwrap().unwrap();
+    state.bash_jobs.cleanup(None).await.unwrap();
 }

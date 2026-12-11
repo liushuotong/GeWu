@@ -4231,6 +4231,10 @@ mod tests {
         );
         let owned = start("observed");
         state.bash_jobs.kill("observed", &owned).await.unwrap();
+        let admitted = recv_json(&mut updates).await;
+        assert_eq!(admitted["type"], "bash_jobs");
+        assert_eq!(admitted["jobs"][0]["job_id"], owned);
+        assert_eq!(admitted["jobs"][0]["status"], "running");
         let completion = recv_json(&mut updates).await;
         assert_eq!(completion["type"], "bash_completed");
         assert_eq!(completion["job"]["job_id"], owned);

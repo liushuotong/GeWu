@@ -1984,6 +1984,21 @@ body {
   padding: 10px clamp(14px, 6vw, 90px) 14px;
 }
 
+.footer-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: var(--column);
+  margin: 0 auto 8px;
+}
+
+.footer-status .status {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+  margin: 0;
+}
+
 .status {
   max-width: var(--column);
   margin: 0 auto 8px;
@@ -1991,6 +2006,110 @@ body {
   font-family: var(--mono);
   font-size: 11px;
   letter-spacing: 0.02em;
+}
+
+/* Background jobs still running in the selected session. */
+.jobs-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 6px;
+  padding: 2px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 10px/16px var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.jobs-chip[hidden] {
+  display: none;
+}
+
+.jobs-chip:hover,
+.jobs-chip[aria-expanded="true"] {
+  color: var(--text);
+  border-color: var(--accent-dim);
+}
+
+.jobs-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.jobs-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.jobs-menu {
+  position: fixed;
+  z-index: 32;
+  min-width: 240px;
+  max-width: min(420px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  background: var(--bg-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+.jobs-menu[hidden] {
+  display: none;
+}
+
+.jobs-menu-head {
+  font: 10px var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  padding: 2px 6px 4px;
+}
+
+.jobs-menu-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 12px var(--sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.jobs-menu-row:hover,
+.jobs-menu-row:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+  outline: none;
+}
+
+.jobs-menu-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jobs-menu-meta {
+  flex: 0 0 auto;
+  font: 10px var(--mono);
+  color: var(--text-faint);
 }
 
 .status-inner {
@@ -2009,6 +2128,16 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.14em;
   font-size: 10px;
+}
+
+.status .phase[hidden] {
+  display: none;
+}
+
+/* The background-job chip takes the idle phase's slot in the status line. */
+.status .jobs-chip {
+  flex: 0 0 auto;
+  align-self: center;
 }
 
 .status .dot {

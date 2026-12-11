@@ -105,7 +105,7 @@ pub struct BashJobs {
     jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
     spawning: Mutex<Vec<(String, bool, Arc<AtomicBool>)>>,
     spawned: tokio::sync::Notify,
-    completions: tokio::sync::broadcast::Sender<JobSummary>,
+    events: tokio::sync::broadcast::Sender<JobSummary>,
 }
 
 impl Default for BashJobs {
@@ -114,7 +114,7 @@ impl Default for BashJobs {
             jobs: Default::default(),
             spawning: Default::default(),
             spawned: Default::default(),
-            completions: tokio::sync::broadcast::channel(64).0,
+            events: tokio::sync::broadcast::channel(64).0,
         }
     }
 }
@@ -266,7 +266,7 @@ impl BashJobs {
             rx,
             id.clone(),
             Arc::downgrade(&self.jobs),
-            self.completions.clone(),
+            self.events.clone(),
         ));
         Ok(id)
     }
@@ -318,7 +318,7 @@ impl BashJobs {
             rx,
             id.clone(),
             Arc::downgrade(&self.jobs),
-            self.completions.clone(),
+            self.events.clone(),
         ));
         Ok(Foreground { id, job })
     }
@@ -331,6 +331,13 @@ impl BashJobs {
                 job.cancel.send_replace(true);
             }
             self.jobs.lock().unwrap().insert(id.clone(), job.clone());
+            let admitted = {
+                let state = job.state.lock().unwrap();
+                state.background && state.status == JobStatus::Running
+            };
+            if admitted {
+                let _ = self.events.send(summary(id, job));
+            }
         }
         spawning.retain(|(_, _, token)| !Arc::ptr_eq(token, canceled));
         drop(spawning);
@@ -416,10 +423,13 @@ impl BashJobs {
             ctx.link_execution(gewu_core::types::ExecutionLink::BashJob(id.clone()));
         }
         job.backgrounded.send_replace(true);
+        let status = state.status;
+        drop(state);
+        let _ = self.events.send(summary(&id, &job));
         Ok(DetachResult {
             job_id: Some(id),
             outcome: "detached",
-            status: state.status,
+            status,
         })
     }
 
@@ -686,7 +696,7 @@ impl BashJobs {
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<JobSummary> {
-        self.completions.subscribe()
+        self.events.subscribe()
     }
 
     pub fn summaries(&self, owner: &str) -> Vec<JobSummary> {
@@ -802,7 +812,7 @@ async fn run(
     mut cancel: watch::Receiver<bool>,
     id: String,
     jobs: std::sync::Weak<Mutex<HashMap<String, Arc<Job>>>>,
-    completions: tokio::sync::broadcast::Sender<JobSummary>,
+    events: tokio::sync::broadcast::Sender<JobSummary>,
 ) {
     let stdout = scope.child_mut().stdout.take().expect("piped stdout");
     let stderr = scope.child_mut().stderr.take().expect("piped stderr");
@@ -924,7 +934,7 @@ async fn run(
     }
     job.state.lock().unwrap().background_guard.take();
     if background {
-        let _ = completions.send(summary(&id, &job));
+        let _ = events.send(summary(&id, &job));
     }
     job.done.send_replace(true);
 }

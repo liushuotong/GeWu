@@ -536,6 +536,12 @@ pub(super) fn apply_tab_event(
                 effects.update = TabUpdate::Full;
             }
         }
+        if let Some(jobs) = &effects.bash_jobs
+            && tab.apply_bash_jobs(&jobs.session_id, jobs.full, &jobs.jobs)
+        {
+            effects.sidebar_updated = true;
+        }
+
         if let Some(index) = replay_index {
             let period = tab
                 .child

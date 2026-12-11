@@ -39,7 +39,13 @@
       <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize panels" tabindex="0"></div>
 
       <footer class="footer gewu-chat">
-        <div id="status" class="status" aria-live="polite"></div>
+        <div class="footer-status">
+          <div id="status" class="status" aria-live="polite"></div>
+          <button id="jobs-chip" class="jobs-chip" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="jobs-menu" hidden>
+            <span class="jobs-chip-dot" aria-hidden="true"></span>
+            <span class="jobs-chip-count"></span>
+          </button>
+        </div>
         <form id="composer" class="composer" data-chat-form data-chat-enter-sends>
           <div id="attachments" class="attachments hidden" aria-label="Attachments"></div>
           <span class="prompt-glyph" aria-hidden="true">›</span>
@@ -100,6 +106,8 @@
     <button type="button" role="menuitem" data-session-action="close">Close</button>
     <button type="button" role="menuitem" data-session-action="delete">Delete</button>
   </div>
+
+  <div id="jobs-menu" class="jobs-menu" role="menu" aria-label="Running background jobs" hidden></div>
 
   <dialog id="rename-dialog" class="rename-dialog" aria-labelledby="rename-title">
     <form id="rename-form">

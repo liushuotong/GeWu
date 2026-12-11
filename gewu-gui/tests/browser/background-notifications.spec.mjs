@@ -24,7 +24,7 @@ async function start(page,fixture,waitForIdle=true) {
   await expect(prompt).toBeEnabled();
   await prompt.fill('start job');
   await expect(page.getByRole('button',{name:/^Send/})).toBeEnabled();await prompt.press('Enter');
-  if(waitForIdle) await expect(page.getByText('Parent is free',{exact:true})).toBeVisible();
+  if(waitForIdle) await expect(page.locator('#transcript').getByText('Parent is free',{exact:true}).first()).toBeVisible();
 }
 const gated='printf before; while [ ! -f release ]; do sleep .02; done; printf after';
 
@@ -129,8 +129,8 @@ test('routine completions expire while failures wait for dismissal',async({page}
     const asked=text(turn.messages[user]);
     const ran=turn.messages.slice(user+1).some(message=>message.role==='tool');
     const tool=asked.includes('start job')&&!ran;
-    const command=asked.includes('second')?'printf failure; exit 7':'printf first; sleep .1';
-    const delta=tool?{tool_calls:[{index:0,id:'job',type:'function',function:{name:'bash',arguments:JSON.stringify({command,run_in_background:true})}}]}:{content:'Parent is free'};
+    const command=asked.includes('second')?'printf failure; exit 7':'printf first; while [ ! -f routine-release ]; do sleep .02; done; printf done';
+    const delta=tool?{tool_calls:[{index:0,id:'job',type:'function',function:{name:'bash',arguments:JSON.stringify({command,run_in_background:true})}}]}:{content:asked.startsWith('Background bash ')?'Continued after background completion.':'Parent is free'};
     res.writeHead(200,{'content-type':'text/event-stream'});
     for (const [d,reason] of [[delta,null],[{},tool?'tool_calls':'stop']]) res.write(`data: ${JSON.stringify({id:'fixture',model:'fixture',object:'chat.completion.chunk',choices:[{index:0,delta:d,finish_reason:reason}]})}\n\n`);
     res.end('data: [DONE]\n\n');
@@ -139,8 +139,10 @@ test('routine completions expire while failures wait for dismissal',async({page}
     await start(page,fixture);
     const notices=page.locator('[data-bash-completion]');
     const succeeded=notices.filter({hasText:'succeeded'});
+    await writeFile(join(fixture.root,'routine-release'),'go');
     await expect(succeeded).toHaveCount(1);
     await expect(succeeded).toHaveClass(/finished/);
+    await expect(page.locator('#transcript').getByText('Continued after background completion.',{exact:true}).first()).toBeVisible();
     const prompt=page.getByRole('textbox',{name:'Message'});
     await expect(prompt).toBeEnabled();
     await prompt.fill('start job second');await prompt.press('Enter');

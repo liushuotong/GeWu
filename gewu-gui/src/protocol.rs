@@ -35,6 +35,9 @@ pub struct TabInfo {
     pub child_available: bool,
     #[serde(default)]
     pub task_profile: Option<String>,
+    /// Background Bash jobs of this session that are still running.
+    #[serde(default)]
+    pub running_jobs: u32,
     #[serde(default)]
     pub updated_at_ms: i64,
 }

@@ -32,6 +32,8 @@ import {mountChat} from '/chat-ui/chat.js';
     prompt: document.getElementById("prompt"),
     toasts: document.getElementById("toasts"),
     alerts: document.getElementById("alerts"),
+    jobsChip: document.getElementById("jobs-chip"),
+    jobsMenu: document.getElementById("jobs-menu"),
     login: document.getElementById("login"),
     loginForm: document.getElementById("login-form"),
     loginError: document.getElementById("login-error"),
@@ -794,6 +796,7 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     state.active=message.active;
     pluginTabs=message.tabs;
+    syncJobsChip();
     const child=!!activeView()?.parent_session_id, wasChild=el.app.classList.contains('child-view');
     if (child && !wasChild) {
       state.parentCanvasFocus=el.app.classList.contains('canvas-focus');
@@ -1339,7 +1342,10 @@ import {mountChat} from '/chat-ui/chat.js';
   }
 
   function setStatus(html) {
+    const refocus = document.activeElement === el.jobsChip;
     el.status.innerHTML = html;
+    syncJobsChip();
+    if (refocus && !el.jobsChip.hidden) el.jobsChip.focus();
   }
 
   // Swap one card's contents in place: keeping the `.tool-card` node avoids
@@ -1568,6 +1574,7 @@ import {mountChat} from '/chat-ui/chat.js';
     for (const job of message.jobs) {
       const previous = bashJobs.get(job.job_id);
       if (previous && previous.status !== 'running' && job.status === 'running') continue;
+      job.received_at = Date.now();
       bashJobs.set(job.job_id, job);
       while (bashJobs.size > 1024) bashJobs.delete(bashJobs.keys().next().value);
       if (job.status === 'running') continue;
@@ -1595,6 +1602,128 @@ import {mountChat} from '/chat-ui/chat.js';
       try { sessionStorage.setItem('gewu-bash-completions', JSON.stringify([...bashCompletionSeen])); } catch {}
     }
     syncLiveWork();
+    syncJobsChip();
+  }
+
+  const jobIsActive = (job) => job.status === 'running' || job.cleanup_pending;
+  let jobsTicker = null;
+
+  function jobSessionLabel(session_id) {
+    const label = pluginTabs.find(tab => tab.session_id === session_id)?.label?.trim();
+    return label || session_id.slice(0, 8);
+  }
+
+  function formatJobElapsed(job) {
+    const elapsed = Math.max(0, job.elapsed_ms + (Date.now() - (job.received_at || Date.now())));
+    const seconds = Math.round(elapsed / 1000);
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  }
+
+  function runningJobs() {
+    const alive = new Set(pluginTabs.filter(tab => !tab.parent_session_id).map(tab => tab.session_id).filter(Boolean));
+    const jobs = [];
+    for (const [id, job] of bashJobs) {
+      if (alive.size && !alive.has(job.session_id)) { bashJobs.delete(id); continue; }
+      if (jobIsActive(job)) jobs.push(job);
+    }
+    return jobs.sort((left, right) => jobSessionLabel(left.session_id).localeCompare(jobSessionLabel(right.session_id)) || left.job_id.localeCompare(right.job_id));
+  }
+
+  // The status strip describes the active conversation, so its chip follows
+  // that conversation's jobs; other rows show their own sidebar pulse.
+  function activeSessionJobs() {
+    const session_id = activeView()?.session_id;
+    return session_id ? runningJobs().filter(job => job.session_id === session_id) : [];
+  }
+
+  // Keep the chip in the phase slot, replacing "idle" while a background job
+  // runs. Server status updates rebuild #status, so this re-mounts the node
+  // after every swap; the node and its handlers survive the move.
+  function mountJobsChip() {
+    const inner = el.status.querySelector('.status-inner');
+    if (!inner) return;
+    const phase = inner.querySelector('.phase');
+    if (phase) {
+      phase.hidden = !el.jobsChip.hidden;
+      if (phase.nextElementSibling !== el.jobsChip) phase.after(el.jobsChip);
+    } else if (el.jobsChip.parentNode !== inner) {
+      inner.prepend(el.jobsChip);
+    }
+  }
+
+  function syncJobsChip() {
+    const jobs = activeSessionJobs();
+    el.jobsChip.hidden = jobs.length === 0 || !!activeView()?.busy;
+    mountJobsChip();
+    if (!jobs.length) { closeJobsMenu(); return; }
+    const text = `${jobs.length} background job${jobs.length === 1 ? '' : 's'}`;
+    const count = el.jobsChip.querySelector('.jobs-chip-count');
+    if (count.textContent !== text) count.textContent = text;
+    const label = `${text} running`;
+    if (el.jobsChip.getAttribute('aria-label') !== label) el.jobsChip.setAttribute('aria-label', label);
+    const title = jobs.map(job => `${jobSessionLabel(job.session_id)} · ${job.status.replaceAll('_', ' ')}`).join('\n');
+    if (el.jobsChip.title !== title) el.jobsChip.title = title;
+    if (!el.jobsMenu.hidden) renderJobsMenu();
+  }
+
+  function renderJobsMenu() {
+    const jobs = activeSessionJobs();
+    if (!jobs.length) { closeJobsMenu(); return; }
+    const focused = document.activeElement?.closest?.('.jobs-menu-row')?.dataset.jobId;
+    el.jobsMenu.replaceChildren();
+    const head = document.createElement('div');
+    head.className = 'jobs-menu-head';
+    head.textContent = `Running · ${jobs.length}`;
+    el.jobsMenu.append(head);
+    for (const job of jobs) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'jobs-menu-row';
+      row.setAttribute('role', 'menuitem');
+      row.dataset.jobId = job.job_id;
+      const label = document.createElement('span');
+      label.className = 'jobs-menu-label';
+      label.textContent = jobSessionLabel(job.session_id);
+      const meta = document.createElement('span');
+      meta.className = 'jobs-menu-meta';
+      const status = job.status === 'running' && job.cleanup_pending ? 'cleanup pending' : job.status.replaceAll('_', ' ');
+      meta.textContent = `${status} · ${formatJobElapsed(job)}`;
+      row.append(label, meta);
+      row.addEventListener('click', () => {
+        closeJobsMenu();
+        requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
+      });
+      el.jobsMenu.append(row);
+    }
+    if (focused) el.jobsMenu.querySelector(`.jobs-menu-row[data-job-id="${CSS.escape(focused)}"]`)?.focus();
+  }
+
+  function openJobsMenu() {
+    const rect = el.jobsChip.getBoundingClientRect();
+    el.jobsMenu.style.left = `${rect.left}px`;
+    el.jobsMenu.style.top = `${rect.top}px`;
+    el.jobsMenu.hidden = false;
+    renderJobsMenu();
+    if (el.jobsMenu.hidden) return;
+    el.jobsChip.setAttribute('aria-expanded', 'true');
+    const menu = el.jobsMenu.getBoundingClientRect();
+    el.jobsMenu.style.left = `${Math.max(8, Math.min(rect.right - menu.width, window.innerWidth - menu.width - 8))}px`;
+    el.jobsMenu.style.top = `${Math.max(8, rect.top - menu.height - 8)}px`;
+    el.jobsMenu.querySelector('.jobs-menu-row')?.focus();
+    clearInterval(jobsTicker);
+    jobsTicker = setInterval(() => { if (!el.jobsMenu.hidden) renderJobsMenu(); }, 1000);
+  }
+
+  function closeJobsMenu(restoreFocus = false) {
+    clearInterval(jobsTicker);
+    jobsTicker = null;
+    if (el.jobsMenu.hidden) return;
+    el.jobsMenu.hidden = true;
+    el.jobsChip.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) el.jobsChip.focus();
   }
 
   function closeObservation() {
@@ -1700,7 +1829,7 @@ import {mountChat} from '/chat-ui/chat.js';
   el.status.addEventListener("click", (event) => {
     const button = event.target.closest("[data-mode]");
     if (button && !state.busy) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
-    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]")) el.prompt.focus();
+    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
   });
   el.status.addEventListener("change", (event) => {
     const picker = event.target.closest("[data-model-picker]");
@@ -2050,6 +2179,7 @@ import {mountChat} from '/chat-ui/chat.js';
       closeSessionMenu();
     }
     if (!event.target.closest("#file-menu")) closeFileMenu();
+    if (!event.target.closest("#jobs-menu") && !event.target.closest("#jobs-chip")) closeJobsMenu();
   });
   document.addEventListener("contextmenu", (event) => {
     if (!event.target.closest("#session-menu, #session-sidebar")) closeSessionMenu();
@@ -2078,6 +2208,12 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     if (event.key === "Escape" && !el.fileMenu.hidden) {
       closeFileMenu(true);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (event.key === "Escape" && !el.jobsMenu.hidden) {
+      closeJobsMenu(true);
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
@@ -2201,6 +2337,11 @@ import {mountChat} from '/chat-ui/chat.js';
     openFileMenu(entry, rect.left + 16, rect.bottom);
   });
 
+  el.jobsChip.addEventListener("click", () => {
+    if (el.jobsMenu.hidden) openJobsMenu();
+    else closeJobsMenu(true);
+  });
+
   el.fileMenu.addEventListener("click", (event) => {
     if (event.target.closest("[data-file-preview]")) {
       const path = state.fileMenu.path;
@@ -2218,7 +2359,7 @@ import {mountChat} from '/chat-ui/chat.js';
     if (path) send({ op: "download", path });
   });
 
-  window.addEventListener("resize", () => closeFileMenu());
+  window.addEventListener("resize", () => { closeFileMenu(); closeJobsMenu(); });
   el.sidebar.addEventListener("scroll", () => closeFileMenu(), true);
 
   el.sessionSidebar.addEventListener("click", (event) => {

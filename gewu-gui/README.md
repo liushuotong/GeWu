@@ -111,6 +111,20 @@ icon floats in the top-left corner; hovering or focusing it reveals
 reopens it. On narrow screens both sidebars become overlay drawers with a
 clickable scrim, and `Esc` closes an open drawer.
 
+## Background jobs
+
+A `bash` call made with `run_in_background` outlives the turn that started it.
+The GUI keeps that visible with one pulse per conversation: a row whose turn
+is running and a row whose background jobs are running both show the same
+green heartbeat. When the selected conversation is idle, its `N background
+jobs` chip replaces the `idle` phase in the status strip; while it is
+thinking the chip steps aside for the turn's own phase. The chip counts the
+selected conversation's jobs and lists them when clicked; choosing one
+switches to it and opens the live output, where **Stop job** cancels it. The
+indicators update as soon as a job starts, clear when the job settles or its
+process cleanup is confirmed, and are restored from the session snapshot
+after a reconnect. A completion still raises its usual notice.
+
 ## Interaction
 
 Application Preview has an **Expand editor** control. It makes the application

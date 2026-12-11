@@ -72,6 +72,8 @@ pub struct Tab {
     /// Latest live workflow-run state pushed by the server, keyed by run_id.
     /// Survives transcript rebuilds so cards keep their graphs.
     pub workflows: BTreeMap<String, WfSnapshot>,
+    /// Background Bash jobs of this tab's session, keyed by job id.
+    pub bash_jobs: BTreeMap<String, gewu_protocol::BashJobSummary>,
     /// First block index currently rendered in the transcript window.
     pub transcript_start: usize,
     /// Whether the browser is following output at the bottom of the transcript.
@@ -125,6 +127,7 @@ impl Tab {
             expanded_thoughts: HashSet::new(),
             pending_steers: Vec::new(),
             workflows: BTreeMap::new(),
+            bash_jobs: BTreeMap::new(),
             transcript_start: 0,
             follow: true,
             updated_at_ms: now_ms(),
@@ -136,6 +139,39 @@ impl Tab {
 
     pub fn busy(&self) -> bool {
         self.model.phase == Phase::Busy
+    }
+
+    /// Reconcile this session's background Bash jobs; `true` when the number
+    /// still running changed, which is what the sidebar pulse follows.
+    pub fn apply_bash_jobs(
+        &mut self,
+        session_id: &str,
+        full: bool,
+        jobs: &[gewu_protocol::BashJobSummary],
+    ) -> bool {
+        let before = self.running_jobs();
+        if full {
+            let retained: HashSet<&str> = jobs.iter().map(|job| job.job_id.as_str()).collect();
+            self.bash_jobs
+                .retain(|id, job| job.session_id != session_id || retained.contains(id.as_str()));
+        }
+        for job in jobs.iter().filter(|job| job.session_id == session_id) {
+            self.bash_jobs.insert(job.job_id.clone(), job.clone());
+        }
+        self.running_jobs() != before
+    }
+
+    /// Background Bash jobs of this session that are still running or still
+    /// own an unconfirmed process.
+    pub fn running_jobs(&self) -> u32 {
+        if self.parent_session_id.is_some() {
+            return 0;
+        }
+        let session = self.model.session_id.as_deref();
+        self.bash_jobs
+            .values()
+            .filter(|job| session.is_none_or(|id| job.session_id == id) && job_is_active(job))
+            .count() as u32
     }
 
     pub fn child_available(&self) -> bool {
@@ -418,9 +454,16 @@ impl Tab {
                 .map(|s| s.status.clone()),
             child_available: self.child_available(),
             task_profile: self.parent_session_id.as_ref().map(|_| self.agent.clone()),
+            running_jobs: self.running_jobs(),
             updated_at_ms: self.updated_at_ms,
         }
     }
+}
+
+/// Whether a background Bash job still holds work: running, or settled with
+/// owned processes whose exit is not confirmed yet.
+pub fn job_is_active(job: &gewu_protocol::BashJobSummary) -> bool {
+    job.status == gewu_protocol::BashJobStatus::Running || job.cleanup_pending
 }
 
 pub fn now_ms() -> i64 {
@@ -627,6 +670,65 @@ mod tests {
         Message::User {
             content: vec![gewu_protocol::ContentPart::Text { text: text.into() }],
         }
+    }
+
+    fn job(
+        id: &str,
+        session_id: &str,
+        status: gewu_protocol::BashJobStatus,
+    ) -> gewu_protocol::BashJobSummary {
+        gewu_protocol::BashJobSummary {
+            session_id: session_id.into(),
+            job_id: id.into(),
+            invocation_id: None,
+            status,
+            exit_code: None,
+            signal: None,
+            elapsed_ms: 0,
+            cleanup_pending: false,
+        }
+    }
+
+    #[test]
+    fn bash_jobs_track_running_counts_and_ignore_other_sessions() {
+        let mut tab = Tab::new(1);
+        assert_eq!(tab.running_jobs(), 0);
+        assert!(tab.apply_bash_jobs(
+            "s",
+            true,
+            &[
+                job("a", "s", gewu_protocol::BashJobStatus::Running),
+                job("b", "other", gewu_protocol::BashJobStatus::Running),
+            ],
+        ));
+        assert_eq!(tab.running_jobs(), 1);
+        assert!(!tab.apply_bash_jobs(
+            "s",
+            false,
+            &[job("a", "s", gewu_protocol::BashJobStatus::Running)]
+        ));
+        assert!(tab.apply_bash_jobs(
+            "s",
+            true,
+            &[job("a", "s", gewu_protocol::BashJobStatus::Succeeded)]
+        ));
+        assert_eq!(tab.running_jobs(), 0);
+        assert_eq!(tab.info().running_jobs, 0);
+        tab.apply_bash_jobs(
+            "s",
+            true,
+            &[job("c", "s", gewu_protocol::BashJobStatus::Running)],
+        );
+        assert_eq!(tab.info().running_jobs, 1);
+    }
+
+    #[test]
+    fn a_settled_job_with_unconfirmed_cleanup_still_counts_as_running() {
+        let mut tab = Tab::new(1);
+        let mut settled = job("a", "s", gewu_protocol::BashJobStatus::Failed);
+        settled.cleanup_pending = true;
+        tab.apply_bash_jobs("s", true, &[settled]);
+        assert_eq!(tab.running_jobs(), 1);
     }
 
     #[test]

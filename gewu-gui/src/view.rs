@@ -1418,15 +1418,17 @@ pub fn session_sidebar_html_with_update(
             let active_class = if tab.id == active { " active" } else { "" };
             let busy = if tab.busy { " busy" } else { "" };
             let waiting = if tab.waiting { " waiting" } else { "" };
-            let spinner = if tab.busy {
-                format!(
-                    "<span class=\"session-spinner\" aria-label=\"{}\"></span>",
-                    if tab.waiting {
-                        "waiting for input"
-                    } else {
-                        "working"
-                    }
-                )
+            // One pulse per row: a running turn and a running background job
+            // share the same green heartbeat instead of stacking two dots.
+            let spinner = if tab.busy || tab.running_jobs > 0 {
+                let label = if tab.waiting {
+                    "waiting for input"
+                } else if tab.busy {
+                    "working"
+                } else {
+                    "background job running"
+                };
+                format!("<span class=\"session-spinner\" aria-label=\"{label}\"></span>")
             } else {
                 String::new()
             };
@@ -2308,6 +2310,71 @@ mod tests {
             .find("class=\"session-compose\"")
             .expect("header action rendered");
         assert!(add < list, "{html}");
+    }
+
+    #[test]
+    fn session_rows_pulse_once_for_background_jobs() {
+        let html = session_sidebar_html_with_update(
+            &[
+                TabInfo {
+                    id: 1,
+                    label: "one job".into(),
+                    session_id: Some("session-1".into()),
+                    workspace: "cwd".into(),
+                    running_jobs: 1,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 2,
+                    label: "two jobs".into(),
+                    session_id: Some("session-2".into()),
+                    workspace: "cwd".into(),
+                    running_jobs: 2,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 3,
+                    label: "busy with one job".into(),
+                    session_id: Some("session-3".into()),
+                    workspace: "cwd".into(),
+                    busy: true,
+                    running_jobs: 1,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 4,
+                    label: "idle".into(),
+                    session_id: Some("session-4".into()),
+                    workspace: "cwd".into(),
+                    ..Default::default()
+                },
+            ],
+            &[],
+            1,
+            "test",
+            None,
+        );
+        assert!(!html.contains("session-jobs"), "{html}");
+        assert_eq!(
+            html.matches(
+                "<span class=\"session-spinner\" aria-label=\"background job running\"></span>"
+            )
+            .count(),
+            2,
+            "{html}"
+        );
+        assert_eq!(
+            html.matches("<span class=\"session-spinner\" aria-label=\"working\"></span>")
+                .count(),
+            1,
+            "{html}"
+        );
+        // The idle row stays pulse-free.
+        assert_eq!(
+            html.matches("class=\"session-spinner\"").count(),
+            3,
+            "{html}"
+        );
     }
 
     #[test]

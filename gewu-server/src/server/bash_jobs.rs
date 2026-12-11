@@ -10,15 +10,26 @@ pub(super) async fn forward(
         match events.recv().await {
             Ok(job) => {
                 let session_id = job.session_id.clone();
+                let running = job.status == gewu_protocol::BashJobStatus::Running;
                 let turn = state.turns.lock().await.get(&job.session_id).cloned();
                 if let Some(turn) = turn {
-                    let message = ServerMessage::BashCompleted { job };
+                    let message = if running {
+                        ServerMessage::BashJobs {
+                            id: None,
+                            jobs: state.bash_jobs.summaries(&session_id),
+                            session_id: session_id.clone(),
+                        }
+                    } else {
+                        ServerMessage::BashCompleted { job }
+                    };
                     turn.lock()
                         .await
                         .subscribers
                         .retain_mut(|subscriber| subscriber.send_message(&message));
                 }
-                state.publish_task_state(&session_id).await;
+                if !running {
+                    state.publish_task_state(&session_id).await;
+                }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 let turns: Vec<_> = state
