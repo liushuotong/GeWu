@@ -1430,9 +1430,21 @@ pub fn session_sidebar_html_with_update(
             } else {
                 String::new()
             };
+            let has_children =
+                tab.session_id.is_some() && (tab.has_children || !tab.children.is_empty());
+            let children_id = format!("session-children-{}", tab.id);
+            let children_toggle = if has_children {
+                format!(
+                    "<button type=\"button\" class=\"children-toggle\" data-children-toggle=\"{}\" data-children-tab=\"{}\" aria-expanded=\"false\" aria-controls=\"{children_id}\" aria-label=\"Expand subsessions\" title=\"Expand subsessions\">+</button>",
+                    escape(tab.session_id.as_deref().unwrap_or_default()),
+                    tab.id,
+                )
+            } else {
+                String::new()
+            };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}\">{children_toggle}<button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
@@ -1440,12 +1452,13 @@ pub fn session_sidebar_html_with_update(
                 tab.id,
                 escape(&tab.label),
             );
-            // Child rows join the tree only once the user is inside one of that
-            // session's children, so untouched sessions show no child entry point.
-            let opened_child = tabs
-                .iter()
-                .any(|t| t.parent_session_id == tab.session_id && t.session_id.is_some());
-            if opened_child {
+            if has_children {
+                let _ = write!(
+                    out,
+                    "<div class=\"session-children\" id=\"{children_id}\" data-session-children=\"{}\" data-children-loaded=\"{}\" hidden>",
+                    escape(tab.session_id.as_deref().unwrap_or_default()),
+                    tab.children_loaded,
+                );
                 for child in &tab.children {
                     let opened = tabs.iter().find(|t| {
                         t.parent_session_id == tab.session_id
@@ -1461,29 +1474,51 @@ pub fn session_sidebar_html_with_update(
                     } else {
                         child.title.clone()
                     };
+                    let status = opened.and_then(|t| t.task_status.as_deref());
+                    let active = matches!(
+                        status,
+                        Some("queued" | "running" | "waiting" | "cleanup_pending")
+                    );
+                    let waiting = status == Some("waiting");
+                    let heartbeat = if active {
+                        format!(
+                            "<span class=\"session-spinner child-heartbeat\" role=\"img\" aria-label=\"{}\"></span>",
+                            if waiting {
+                                "waiting for input"
+                            } else {
+                                "running"
+                            }
+                        )
+                    } else {
+                        String::new()
+                    };
                     let _ = write!(
                         out,
-                        "<div class=\"session-row child-row{}\"><button type=\"button\" class=\"session-select\" data-open-child=\"{}\" data-parent-tab=\"{}\" title=\"{} · {}\"><span class=\"session-label\">{}</span><span class=\"child-badge\">{}</span></button></div>",
+                        "<div class=\"session-row child-row{}{}\"><button type=\"button\" class=\"session-select\" data-open-child=\"{}\" data-parent-tab=\"{}\" title=\"{} · {}\"><span class=\"session-label\">{}</span>{heartbeat}</button></div>",
                         if selected { " active" } else { "" },
+                        if waiting { " waiting" } else { "" },
                         escape(&child.session_id),
                         tab.id,
                         escape(&child.profile),
                         escape(&child.session_id),
                         escape(&label),
-                        escape(
-                            opened
-                                .and_then(|t| t.task_status.as_deref())
-                                .unwrap_or("saved / unobserved")
-                        )
                     );
                 }
-                if let Some(cursor) = tab.next_child_cursor {
+                if !tab.children_loaded {
+                    out.push_str(
+                        "<div class=\"children-loading\" role=\"status\">Loading subsessions…</div>",
+                    );
+                }
+                if tab.children_loaded
+                    && let Some(cursor) = tab.next_child_cursor
+                {
                     let _ = write!(
                         out,
                         "<button type=\"button\" data-more-children=\"{}\" data-cursor=\"{cursor}\">Earlier children</button>",
                         tab.id
                     );
                 }
+                out.push_str("</div>");
             }
         }
         let _ = write!(
@@ -1814,6 +1849,7 @@ mod tests {
                 title: Some(title.into()),
                 workspace: workspace.map(str::to_string),
                 first_prompt: None,
+                has_children: false,
             };
         let workspaces = vec![
             WorkspaceSummary {
@@ -2275,7 +2311,7 @@ mod tests {
     }
 
     #[test]
-    fn child_rows_appear_only_after_a_child_view_is_open() {
+    fn child_rows_are_collapsed_behind_a_toggle() {
         let parent = TabInfo {
             id: 1,
             label: "parent".into(),
@@ -2294,9 +2330,26 @@ mod tests {
             path: "/tmp".into(),
             name: None,
         }];
-        let html = session_sidebar_html_with_update(&[parent.clone()], &workspaces, 1, "v", None);
-        assert!(!html.contains("data-toggle-children"), "{html}");
-        assert!(!html.contains("data-open-child"), "{html}");
+        let html = session_sidebar_html_with_update(
+            std::slice::from_ref(&parent),
+            &workspaces,
+            1,
+            "v",
+            None,
+        );
+        assert!(
+            html.contains(
+                "class=\"children-toggle\" data-children-toggle=\"parent-session\" data-children-tab=\"1\" aria-expanded=\"false\""
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "class=\"session-children\" id=\"session-children-1\" data-session-children=\"parent-session\" data-children-loaded=\"false\" hidden"
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("data-open-child").count(), 1, "{html}");
 
         let opened = TabInfo {
             id: 2,
@@ -2307,9 +2360,141 @@ mod tests {
             ..Default::default()
         };
         let html = session_sidebar_html_with_update(&[parent, opened], &workspaces, 2, "v", None);
-        assert!(!html.contains("data-toggle-children"), "{html}");
+        assert!(
+            html.contains(
+                "class=\"children-toggle\" data-children-toggle=\"parent-session\" data-children-tab=\"1\" aria-expanded=\"false\""
+            ),
+            "{html}"
+        );
         assert_eq!(html.matches("data-open-child").count(), 1, "{html}");
         assert!(html.contains(">Review the patch</span>"), "{html}");
+
+        let childless = TabInfo {
+            id: 3,
+            label: "childless".into(),
+            session_id: Some("childless-session".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[childless], &workspaces, 3, "v", None);
+        assert!(!html.contains("data-children-toggle"), "{html}");
+        assert!(!html.contains("children-toggle"), "{html}");
+
+        let stored = TabInfo {
+            id: 4,
+            label: "stored".into(),
+            session_id: Some("stored-session".into()),
+            has_children: true,
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(
+            std::slice::from_ref(&stored),
+            &workspaces,
+            4,
+            "v",
+            None,
+        );
+        assert!(
+            html.contains(
+                "class=\"children-toggle\" data-children-toggle=\"stored-session\" data-children-tab=\"4\""
+            ),
+            "{html}"
+        );
+        assert!(html.contains("data-children-loaded=\"false\""), "{html}");
+        assert!(html.contains("Loading subsessions…"), "{html}");
+        assert_eq!(html.matches("data-open-child").count(), 0, "{html}");
+
+        let loaded = TabInfo {
+            has_children: true,
+            children_loaded: true,
+            ..stored
+        };
+        let html = session_sidebar_html_with_update(&[loaded], &workspaces, 4, "v", None);
+        assert!(html.contains("data-children-loaded=\"true\""), "{html}");
+        assert!(!html.contains("Loading subsessions…"), "{html}");
+    }
+
+    #[test]
+    fn child_rows_show_a_heartbeat_only_for_active_subsessions() {
+        let parent = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            children: vec![gewu_protocol::SubagentSummary {
+                session_id: "child".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the patch".into(),
+            }],
+            ..Default::default()
+        };
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+            name: None,
+        }];
+        let no_open = session_sidebar_html_with_update(
+            std::slice::from_ref(&parent),
+            &workspaces,
+            1,
+            "v",
+            None,
+        );
+        assert!(!no_open.contains("child-heartbeat"), "{no_open}");
+        assert!(!no_open.contains("child-badge"), "{no_open}");
+        assert!(!no_open.contains("saved / unobserved"), "{no_open}");
+
+        for (status, heartbeat, waiting) in [
+            ("running", true, false),
+            ("queued", true, false),
+            ("cleanup_pending", true, false),
+            ("waiting", true, true),
+            ("idle", false, false),
+            ("cancelled", false, false),
+            ("failed", false, false),
+        ] {
+            let opened = TabInfo {
+                id: 2,
+                label: "explore · child".into(),
+                session_id: Some("child".into()),
+                parent_session_id: Some("parent".into()),
+                workspace: "cwd".into(),
+                task_status: Some(status.into()),
+                ..Default::default()
+            };
+            let html = session_sidebar_html_with_update(
+                &[parent.clone(), opened],
+                &workspaces,
+                2,
+                "v",
+                None,
+            );
+            assert_eq!(
+                html.contains("child-heartbeat"),
+                heartbeat,
+                "{status}: {html}"
+            );
+            assert_eq!(
+                html.contains("child-row active waiting"),
+                waiting,
+                "{status}: {html}"
+            );
+            assert!(!html.contains("child-badge"), "{status}: {html}");
+            assert!(!html.contains("saved / unobserved"), "{status}: {html}");
+            if heartbeat {
+                let label = if waiting {
+                    "waiting for input"
+                } else {
+                    "running"
+                };
+                assert!(
+                    html.contains(&format!("aria-label=\"{label}\"")),
+                    "{status}: {html}"
+                );
+            }
+        }
     }
 
     #[test]

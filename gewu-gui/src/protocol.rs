@@ -23,6 +23,12 @@ pub struct TabInfo {
     pub children: Vec<gewu_protocol::SubagentSummary>,
     #[serde(default)]
     pub next_child_cursor: Option<i64>,
+    /// Stored subagent sessions exist even when their summaries are unloaded.
+    #[serde(default)]
+    pub has_children: bool,
+    /// The first child-summary page is present in `children`.
+    #[serde(default)]
+    pub children_loaded: bool,
     #[serde(default)]
     pub task_status: Option<String>,
     #[serde(default)]
@@ -43,6 +49,8 @@ pub struct OpenViews {
 pub struct OpenView {
     pub session_id: Option<String>,
     pub workspace: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
 }
 
 /// Browser -> GUI commands.
@@ -60,6 +68,10 @@ pub enum ClientMsg {
     LoadChildren {
         tab: u64,
         cursor: Option<i64>,
+    },
+    /// Hide a parent's child list and release its child views.
+    CollapseChildren {
+        tab: u64,
     },
     ReturnParent {
         tab: u64,
@@ -454,6 +466,20 @@ pub enum ServerMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_views_accept_children_with_or_without_a_parent() {
+        let views = serde_json::from_str::<OpenViews>(
+            r#"{"tabs":[
+                {"session_id":"root","workspace":"cwd"},
+                {"session_id":"child","workspace":"cwd","parent_session_id":"root"}
+            ],"active":1}"#,
+        )
+        .unwrap();
+        assert_eq!(views.active, 1);
+        assert_eq!(views.tabs[0].parent_session_id, None);
+        assert_eq!(views.tabs[1].parent_session_id.as_deref(), Some("root"));
+    }
 
     #[test]
     fn parses_client_commands() {

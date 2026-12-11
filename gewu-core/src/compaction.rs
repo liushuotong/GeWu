@@ -457,10 +457,12 @@ pub fn active_context(messages: &[Message]) -> ActiveContext<'_> {
     }
 }
 
+pub type CompactionBody<'a> = (Option<(&'a str, &'a str, &'a [ContentPart])>, &'a [Message]);
+
 /// Select the summary and unsummarized body without rendering typed records
 /// into user text. Legacy checkpoints are recognized only at the original
 /// checkpoint position (the first non-system message), never in later input.
-pub fn compaction_body(messages: &[Message]) -> (Option<(&str, &str, &[ContentPart])>, &[Message]) {
+pub fn compaction_body(messages: &[Message]) -> CompactionBody<'_> {
     if let Some(index) = messages
         .iter()
         .rposition(|m| matches!(m, Message::Compaction { .. }))

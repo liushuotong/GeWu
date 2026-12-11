@@ -44,6 +44,7 @@ mod execution;
 mod media;
 mod policy;
 mod steering;
+mod tool_batch;
 mod tools;
 
 pub use compaction::CompactionError;
@@ -55,8 +56,8 @@ pub use tools::execute_tool_with_panic_recovery;
 use crate::middleware::TruncationService;
 use crate::traits::{LlmProvider, Memory, RequestLog, Tool, ToolRegistry};
 use crate::types::{
-    AgentEvent, ContentPart, Message, PathEnforcement, ProgressSink, ProviderEvent, SessionState,
-    TokenUsage, ToolCall, ToolContext, ToolResult,
+    AgentEvent, ContentPart, Message, PathEnforcement, ProviderEvent, SessionState, TokenUsage,
+    ToolContext, ToolResult,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -71,14 +72,10 @@ use tracing::{info, trace, warn};
 use uuid::Uuid;
 
 use self::execution::{
-    DoomLoopDetector, LlmResponseAggregator, ToolCallPlan, TurnDisposition,
-    attach_inference_context, classify_turn, execute_tool_call, normalize_tool_result,
-    plan_tool_call, prepare_provider_messages,
+    DoomLoopDetector, LlmResponseAggregator, TurnDisposition, attach_inference_context,
+    classify_turn, prepare_provider_messages,
 };
-
-/// Maximum number of tool calls from a single LLM turn that execute at the
-/// same time. Extra calls queue behind the semaphore until a slot frees up.
-const MAX_PARALLEL_TOOL_CALLS: usize = 8;
+use self::tool_batch::{ToolBatch, ToolExecution};
 
 /// Session-state key the context meter's anchor is persisted under.
 const PROMPT_MEASUREMENT_KEY: &str = "gewu.session.prompt_measurement";
@@ -153,14 +150,7 @@ pub struct Agent {
     /// Optional per-request context projection (application-owned).
     inference_context: Option<Arc<dyn crate::traits::InferenceContextSource>>,
     tool_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
-    active_batch: Vec<PendingToolCall>,
-}
-
-struct PendingToolCall {
-    call: ToolCall,
-    invocation_id: Option<String>,
-    link: Arc<std::sync::Mutex<Option<crate::types::ExecutionLink>>>,
-    recorded: bool,
+    active_batch: Option<ToolBatch>,
 }
 
 /// Builder for constructing `Agent` instances.
@@ -664,186 +654,28 @@ impl Agent {
                 }
 
                 info!("Agent requested {} tool calls", tool_calls.len());
-
-                // Results keyed by the original call index. Slots are filled
-                // by spawned tasks (and, for rejected calls, by synthesized
-                // error results) so that EVERY tool call of the turn ends up
-                // with a tool message in history — providers reject
-                // assistant turns whose tool_calls were never answered.
-                let mut results: Vec<Option<anyhow::Result<ToolResult>>> =
-                    (0..tool_calls.len()).map(|_| None).collect();
-
-                // Validate and announce every call first, then execute them
-                // all concurrently. Doom-loop bookkeeping stays sequential so
-                // the detector state matches the old per-call behavior.
-                let mut pending: Vec<(usize, ToolCall)> = Vec::new();
-                self.active_batch = tool_calls.iter().map(|call| PendingToolCall {
-                    call: call.clone(), invocation_id: None, link: Default::default(), recorded: false,
-                }).collect();
-                // Calls of this turn already announced with `ToolStart`. If
-                // the doom-loop check aborts the turn, each of them must
-                // still receive a `ToolFinish`, or the UI shows a tool card
-                // that never completes.
-                for (index, call) in tool_calls.iter().enumerate() {
-                    let tool_name = call.function.name.clone();
-                    let args = call.function.arguments.clone();
-
-                    let plan = plan_tool_call(call, &mut doom_loop);
-                    if let ToolCallPlan::Stop(ref error) = plan {
-                        yield AgentEvent::Error { error: error.clone() };
-                        // Close out every announced call of this turn so the
-                        // UI has no eternally "running" tool cards.
-                        let not_executed = "Error: not executed because a doom loop was detected \
-                                            and the run was stopped."
-                            .to_string();
-                        for (index, announced_call) in pending.drain(..) {
-                            yield AgentEvent::ToolFinish {
-                                tool: announced_call.function.name.clone(),
-                                invocation_id: self.active_batch[index].invocation_id.clone(),
-                                title: announced_call.function.name.clone(),
-                                output: not_executed.clone(),
-                                metadata: Default::default(),
-                            };
-                        }
-                        // Close out every tool call of this turn so the
-                        // persisted history has no dangling tool_calls.
-                        for index in 0..self.active_batch.len() {
-                            let entry = &self.active_batch[index];
-                            self.memory.add_message(Message::Tool {
-                                tool_call_id: entry.call.id.clone(),
-                                invocation_id: entry.invocation_id.clone(),
-                                execution_link: None,
-                                tool_name: Some(entry.call.function.name.clone()),
-                                content: not_executed.clone(),
-                                media: Vec::new(),
-                            })
-                            .await;
-                            self.active_batch[index].recorded = true;
-                        }
-                        self.active_batch.clear();
-                        return;
-                    }
-                    if let ToolCallPlan::Reject(result) = plan {
-                        yield AgentEvent::Error { error: "Tool name is empty, skipping execution".to_string() };
-                        results[index] = Some(Ok(result));
-                        continue;
-                    }
-
-                    let id = Uuid::new_v4().to_string();
-                    self.active_batch[index].invocation_id = Some(id.clone());
-                    yield AgentEvent::ToolStart { tool: tool_name.clone(), input: args.clone(), invocation_id: Some(id) };
-                    pending.push((index, call.clone()));
-                }
-
-                // Execute every pending call in parallel, bounded by a
-                // semaphore so a turn with many calls cannot exhaust system
-                // resources.
-                let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_TOOL_CALLS));
-                let mut join_set = tokio::task::JoinSet::new();
-                // Long-running tools report live status on this channel;
-                // the collection loop below interleaves the events into the
-                // ask stream while the calls execute.
-                let (progress_tx, mut progress_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-                let mut executing = 0usize;
-                for (index, call) in pending {
-                    let message_id = self.active_batch[index].invocation_id.clone().expect("announced invocation id");
-                    let execution_link = self.active_batch[index].link.clone();
-                    // Advertised tools can be refused per mode; check before
-                    // dispatching so the tool never runs.
-                    let denied = self.tool_policy.check(&call.function.name).err();
-                    let tool = self
-                        .tools
-                        .iter()
-                        .find(|t| t.name() == call.function.name)
-                        .cloned();
-                    let session_id = self.session_id.clone();
-                    let session_state = self.session_state.clone();
-                    let enforcement = self.enforcement;
-                    let tool_abort = self.tool_abort.clone();
-                    let truncation = self.truncation.clone();
-                    let semaphore = semaphore.clone();
-                    let inbox = inbox.clone();
-                    let working_directory = self.working_directory.clone();
-                    let inference_metadata = inference_metadata.clone();
-                    let progress_tx = progress_tx.clone();
-                    executing += 1;
-                    join_set.spawn(async move {
-                        let _permit = semaphore.acquire_owned().await.ok();
-                        let tool_name = call.function.name.clone();
-                        let mut ctx = ToolContext::new(&session_id, &message_id)
-                            .with_enforcement(enforcement)
-                            .with_session_state(session_state);
-                        if let Some(abort) = tool_abort { ctx.abort = abort; }
-                        ctx.metadata.extend(inference_metadata.clone());
-                        ctx.inbox = Some(inbox);
-                        ctx.execution_link = execution_link;
-                        ctx.progress = Some(ProgressSink::new(&tool_name, progress_tx).with_invocation_id(&message_id));
-                        if let Some(working_directory) = working_directory {
-                            ctx = ctx.with_working_directory(working_directory);
-                        }
-                        let result = if let Some(reason) = denied {
-                            Err(anyhow::anyhow!(reason))
-                        } else if let Some(t) = tool {
-                            execute_tool_call(t, call, ctx, &truncation).await
-                        } else {
-                            Ok(ToolResult::new(
-                                tool_name.clone(),
-                                format!("Tool not found: {}", tool_name),
-                            ))
-                        };
-                        (index, result)
+                let batch = self.active_batch.insert(ToolBatch::new(tool_calls));
+                {
+                    let events = batch.run(&mut *self.memory, &mut doom_loop, ToolExecution {
+                        tools: &self.tools,
+                        policy: &self.tool_policy,
+                        session_id: &self.session_id,
+                        session_state: &self.session_state,
+                        enforcement: self.enforcement,
+                        abort: self.tool_abort.as_ref(),
+                        truncation: &self.truncation,
+                        inbox: &inbox,
+                        working_directory: self.working_directory.as_deref(),
+                        metadata: &inference_metadata,
                     });
-                }
-                drop(progress_tx);
-
-                // Collect results keyed by the original call index,
-                // interleaving live progress events from the running tools.
-                // Progress queued after the last tool completes is dropped:
-                // it is transient UI state, superseded by the ToolFinish.
-                while executing > 0 {
-                    tokio::select! {
-                        joined = join_set.join_next() => {
-                            if let Some(Ok((index, result))) = joined {
-                                results[index] = Some(result);
-                                executing -= 1;
-                            }
-                        }
-                        progress = progress_rx.recv() => {
-                            if let Some(event) = progress {
-                                yield event;
-                            }
-                        }
+                    futures::pin_mut!(events);
+                    while let Some(event) = events.next().await {
+                        yield event;
                     }
                 }
-
-                // A tool's final event (e.g. a resolved question) is queued
-                // just before its task returns, and the select above may have
-                // consumed the join result first. Drain what is left so the
-                // terminal event is not lost with the channel.
-                while let Ok(event) = progress_rx.try_recv() {
-                    yield event;
-                }
-
-                // Apply the results in the original call order so the
-                // conversation history stays deterministic regardless of
-                // completion order.
-                for (index, (call, result)) in tool_calls.iter().zip(results).enumerate() {
-                    let invocation_id = self.active_batch[index].invocation_id.clone();
-                    let mut normalized = normalize_tool_result(call, result);
-                    if let AgentEvent::ToolFinish { invocation_id: id, .. } = &mut normalized.finish {
-                        *id = invocation_id.clone();
-                    }
-                    if let Message::Tool { invocation_id: id, execution_link, .. } = &mut normalized.message {
-                        *execution_link = self.active_batch[index].link.lock().unwrap().clone();
-                        *id = invocation_id;
-                    }
-                    if let Some(error) = normalized.error { yield error; }
-                    self.memory.add_message(normalized.message).await;
-                    self.active_batch[index].recorded = true;
-                    yield normalized.finish;
-                }
-                self.active_batch.clear();
+                let stopped = batch.stopped();
+                self.active_batch = None;
+                if stopped { return; }
 
                 // Report usage AFTER the tool results are in history: the
                 // next LLM request will carry them, and emitting before would
@@ -855,80 +687,15 @@ impl Agent {
 
     /// Repairs original call slots after the ask future is dropped.
     pub async fn repair_interrupted_tools(&mut self) -> bool {
-        if self.active_batch.is_empty() {
-            let messages = self.memory.messages();
-            let Some(index) = messages.iter().rposition(|message| matches!(message, Message::Assistant { tool_calls:Some(calls),.. } if !calls.is_empty())) else { return false; };
-            let Message::Assistant {
-                tool_calls: Some(calls),
-                ..
-            } = &messages[index]
-            else {
-                unreachable!()
-            };
-            let mut answered: Vec<_> = messages[index + 1..]
-                .iter()
-                .filter_map(|message| match message {
-                    Message::Tool {
-                        tool_call_id,
-                        tool_name,
-                        ..
-                    } => Some((tool_call_id, tool_name, false)),
-                    _ => None,
-                })
-                .collect();
-            let missing: Vec<_> = calls
-                .iter()
-                .filter(|call| {
-                    if let Some((_, _, used)) = answered.iter_mut().find(|(id, name, used)| {
-                        !*used
-                            && **id == call.id
-                            && name.as_ref().is_none_or(|name| name == &call.function.name)
-                    }) {
-                        *used = true;
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .cloned()
-                .collect();
-            self.active_batch = missing
-                .into_iter()
-                .map(|call| PendingToolCall {
-                    call,
-                    invocation_id: None,
-                    link: Default::default(),
-                    recorded: false,
-                })
-                .collect();
-        }
-        let batch = std::mem::take(&mut self.active_batch);
-        let had_batch = !batch.is_empty();
-        for entry in batch.into_iter().filter(|entry| !entry.recorded) {
-            let link = entry.link.lock().unwrap().clone();
-            let content = if let Some(crate::types::ExecutionLink::BashJob(id)) = &link {
-                format!(
-                    "The user moved this call to managed background execution. Check it with bash_output(job_id={id}); this is not a success result or a claim that it is still running."
-                )
-            } else if let Some(crate::types::ExecutionLink::Task { task_id, input_id }) = &link {
-                format!(
-                    "Task input admitted: task_id={task_id}, input_id={input_id}. Check task_status; interruption of this tool result did not cancel the child or verify success."
-                )
-            } else {
-                "Interrupted by user before the tool result was recorded.".into()
-            };
-            self.memory
-                .add_message(Message::Tool {
-                    tool_call_id: entry.call.id,
-                    invocation_id: entry.invocation_id,
-                    execution_link: link,
-                    tool_name: Some(entry.call.function.name),
-                    content,
-                    media: Vec::new(),
-                })
-                .await;
-        }
-        had_batch
+        let Some(batch) = self
+            .active_batch
+            .take()
+            .or_else(|| ToolBatch::restore(self.memory.messages()))
+        else {
+            return false;
+        };
+        batch.repair(&mut *self.memory).await;
+        true
     }
 
     /// The conversation's context-window usage, and whether it is anchored
@@ -1243,7 +1010,7 @@ impl AgentTemplate {
             working_directory: self.working_directory,
             inference_context: None,
             tool_abort: None,
-            active_batch: Vec::new(),
+            active_batch: None,
         }
     }
 }
@@ -1431,7 +1198,7 @@ impl AgentBuilder {
             working_directory: self.working_directory,
             inference_context: self.inference_context,
             tool_abort: None,
-            active_batch: Vec::new(),
+            active_batch: None,
         };
         Ok(agent)
     }

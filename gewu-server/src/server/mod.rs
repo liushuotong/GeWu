@@ -30,25 +30,21 @@
 //! connection stays alive.
 
 use anyhow::{Context, Result};
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use gewu_core::ToolRegistry;
 use gewu_core::traits::SessionStateStore;
 use gewu_core::types::{AgentEvent, Message, PathEnforcement};
 pub use gewu_protocol as protocol;
-use gewu_protocol::{
-    DirectoryEntry, FileEntry, WorkflowNodeState, WorkflowRunState, WorkspaceSummary,
-};
+use gewu_protocol::{FileEntry, WorkflowNodeState, WorkflowRunState, WorkspaceSummary};
 use registry::create_agent;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{info, warn};
 
 use crate::bootstrap::Bootstrap;
@@ -59,6 +55,10 @@ mod bash_jobs;
 mod download;
 mod subagents;
 mod tasks;
+mod transport;
+mod workspaces;
+
+pub use transport::MAX_LINE_BYTES;
 
 /// Default bind address for all listeners.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -68,11 +68,6 @@ pub const DEFAULT_WS_PORT: u16 = 8420;
 pub const DEFAULT_TCP_PORT: u16 = 8421;
 /// Default port for the HTTP file-download listener.
 pub const DEFAULT_HTTP_PORT: u16 = 8422;
-
-/// Maximum accepted inbound TCP line length. Larger lines (and lines that
-/// never terminate within this budget) are rejected with an error frame
-/// instead of being buffered without bound.
-pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Shared server context handed to each connection handler.
 struct ServerState {
@@ -656,8 +651,8 @@ pub async fn serve(
                         let state = state.clone();
                         connections.spawn(async move {
                             let result = match transport {
-                                Transport::WebSocket => handle_ws_connection(stream, peer, state).await,
-                                Transport::Tcp => handle_tcp_connection(stream, peer, state).await,
+                                Transport::WebSocket => transport::handle_ws_connection(stream, peer, state).await,
+                                Transport::Tcp => transport::handle_tcp_connection(stream, peer, state).await,
                             };
                             if let Err(e) = result {
                                 warn!("Connection {} error: {}", peer, e);
@@ -770,112 +765,6 @@ impl ServerState {
         Ok(tools)
     }
 
-    fn workspace_summaries(&self) -> Vec<WorkspaceSummary> {
-        self.bootstrap
-            .workspace_roots
-            .iter()
-            .map(|(id, path)| WorkspaceSummary {
-                id: id.clone(),
-                path: path.to_string_lossy().to_string(),
-                name: None,
-            })
-            .collect()
-    }
-
-    fn workspace(&self, id: &str) -> Result<WorkspaceSummary> {
-        if let Some(path) = self.bootstrap.workspace_roots.get(id) {
-            return Ok(WorkspaceSummary {
-                id: id.to_string(),
-                path: path.to_string_lossy().to_string(),
-                name: None,
-            });
-        }
-        let Some(path) = id.strip_prefix("runtime:") else {
-            anyhow::bail!("unknown workspace '{id}'")
-        };
-        let path = std::fs::canonicalize(path)
-            .with_context(|| format!("cannot resolve runtime workspace '{path}'"))?;
-        anyhow::ensure!(
-            path.is_dir(),
-            "workspace is not a directory: {}",
-            path.display()
-        );
-        Ok(WorkspaceSummary {
-            id: id.to_string(),
-            path: path.to_string_lossy().to_string(),
-            name: None,
-        })
-    }
-
-    fn workspace_for_path(&self, path: impl AsRef<std::path::Path>) -> Result<WorkspaceSummary> {
-        let path = std::fs::canonicalize(path.as_ref())
-            .with_context(|| format!("cannot resolve directory: {}", path.as_ref().display()))?;
-        anyhow::ensure!(path.is_dir(), "path is not a directory: {}", path.display());
-        if let Some((id, _)) = self
-            .bootstrap
-            .workspace_roots
-            .iter()
-            .find(|(_, root)| root.as_path() == path.as_path())
-        {
-            return self.workspace(id);
-        }
-        Ok(WorkspaceSummary {
-            id: format!("runtime:{}", path.display()),
-            path: path.to_string_lossy().to_string(),
-            name: None,
-        })
-    }
-
-    fn browse_workspace(
-        &self,
-        requested: &str,
-    ) -> Result<(String, Option<String>, Vec<DirectoryEntry>)> {
-        let cwd = self
-            .bootstrap
-            .workspace_roots
-            .get("cwd")
-            .expect("cwd workspace is always configured");
-        let requested_path = if requested.trim().is_empty() {
-            cwd.clone()
-        } else {
-            let path = std::path::PathBuf::from(requested);
-            if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            }
-        };
-        let directory = std::fs::canonicalize(&requested_path)
-            .with_context(|| format!("cannot resolve directory: {}", requested_path.display()))?;
-        anyhow::ensure!(
-            directory.is_dir(),
-            "path is not a directory: {}",
-            directory.display()
-        );
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&directory)
-            .with_context(|| format!("cannot list directory: {}", directory.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if name.starts_with('.') || !path.is_dir() {
-                continue;
-            }
-            entries.push(DirectoryEntry {
-                name,
-                path: path.to_string_lossy().to_string(),
-            });
-        }
-        entries.sort_by_key(|a| a.name.to_lowercase());
-        let parent = directory
-            .parent()
-            .map(|path| path.to_string_lossy().to_string());
-        Ok((directory.to_string_lossy().to_string(), parent, entries))
-    }
-
     /// Get or create the per-connection session.
     ///
     /// `session_id` and `agent_name` only apply when the session is first
@@ -969,7 +858,7 @@ impl ServerState {
                     .expect("cwd workspace is always configured")
             })
         };
-        remember_runtime_workspace(self, &workspace).await;
+        workspaces::remember_runtime_workspace(self, &workspace).await;
         let workspace_path = std::path::PathBuf::from(&workspace.path);
 
         // Resolve the session's model: the persisted selector when it still
@@ -1406,19 +1295,6 @@ fn resolve_workspace_path(
     }
 }
 
-/// Persist a runtime root so the picker still offers it after a restart.
-async fn remember_runtime_workspace(state: &ServerState, workspace: &WorkspaceSummary) {
-    if !workspace.id.starts_with("runtime:") {
-        return;
-    }
-    if let Err(error) =
-        gewu_storage::remember_workspace(&state.bootstrap.pool, &workspace.id, &workspace.path)
-            .await
-    {
-        warn!("could not remember workspace '{}': {error}", workspace.id);
-    }
-}
-
 /// Handle one parsed client request, producing a reply or an ask to run.
 ///
 /// An `interrupt` request aborts and awaits the running ask task here and
@@ -1515,26 +1391,6 @@ async fn handle_request(
                 id: request.id,
                 session_id,
                 title,
-            }))
-        }
-        Op::RenameWorkspace { name } => {
-            let name = gewu_storage::validate_name(&name)
-                .map_err(|e| RequestError::Invalid(e.to_string()))?;
-            let target = request
-                .workspace
-                .as_deref()
-                .ok_or_else(|| RequestError::Invalid("rename requires workspace".into()))?;
-            let mut workspace = state
-                .workspace(target)
-                .map_err(|e| RequestError::Invalid(e.to_string()))?;
-            workspace.name = Some(
-                gewu_storage::rename_workspace(&state.bootstrap.pool, target, name)
-                    .await
-                    .map_err(|e| RequestError::Failed(e.to_string()))?,
-            );
-            Ok(Handled::Reply(ServerMessage::WorkspaceRenamed {
-                id: request.id,
-                workspace,
             }))
         }
         Op::Workflow(action) => {
@@ -1876,145 +1732,36 @@ async fn handle_request(
             state.release_session(&current.session_id).await;
             result
         }
-        Op::SwitchWorkspace { workspace: target } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot switch workspace while a turn is running".into(),
-                ));
-            }
-            let current = state
-                .get_or_create_session(session, request.session_id, None)
-                .await
-                .map_err(|e| RequestError::Failed(e.to_string()))?;
-            if !state.claim_session(&current.session_id).await {
-                return Err(RequestError::Failed(
-                    "session is busy on another connection".into(),
-                ));
-            }
-            let result = match state.workspace(&target) {
-                Ok(workspace) => {
-                    if let Err(error) = gewu_storage::set_session_workspace(
-                        &state.bootstrap.pool,
-                        &current.session_id,
-                        &workspace.id,
-                    )
-                    .await
-                    {
-                        Err(RequestError::Failed(error.to_string()))
-                    } else {
-                        current
-                            .agent
-                            .lock()
-                            .await
-                            .set_working_directory(std::path::PathBuf::from(&workspace.path));
-                        let replacement = ConnectionSession {
-                            workspace: workspace.clone(),
-                            ..current.clone()
-                        };
-                        *session = Some(replacement.clone());
-                        state
-                            .sessions
-                            .lock()
-                            .await
-                            .insert(current.session_id.clone(), replacement);
-                        remember_runtime_workspace(state, &workspace).await;
-                        Ok(Handled::Reply(ServerMessage::WorkspaceSwitched {
-                            id: request.id,
-                            session_id: current.session_id.clone(),
-                            workspace,
-                        }))
-                    }
-                }
-                Err(error) => Err(RequestError::Invalid(error.to_string())),
-            };
-            state.release_session(&current.session_id).await;
-            result
-        }
+        Op::SwitchWorkspace { workspace } => workspaces::activate(
+            state,
+            session,
+            running.is_some(),
+            request.id,
+            request.session_id,
+            workspaces::Activation::Switch(workspace),
+        )
+        .await
+        .map(Handled::Reply),
+        Op::AddWorkspace { path } => workspaces::activate(
+            state,
+            session,
+            running.is_some(),
+            request.id,
+            request.session_id,
+            workspaces::Activation::Add(path),
+        )
+        .await
+        .map(Handled::Reply),
         Op::BrowseWorkspace { path } => {
-            let (path, parent, entries) = state
-                .browse_workspace(&path)
-                .map_err(|e| RequestError::Invalid(e.to_string()))?;
-            Ok(Handled::Reply(ServerMessage::Directories {
-                id: request.id,
-                path,
-                parent,
-                entries,
-            }))
+            workspaces::browse(state, request.id, &path).map(Handled::Reply)
         }
-        Op::AddWorkspace { path } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot add a workspace while a turn is running".into(),
-                ));
-            }
-            let current = state
-                .get_or_create_session(session, request.session_id, None)
+        Op::RememberWorkspace { path } => workspaces::remember(state, request.id, &path)
+            .await
+            .map(Handled::Reply),
+        Op::RenameWorkspace { name } => {
+            workspaces::rename(state, request.id, request.workspace.as_deref(), &name)
                 .await
-                .map_err(|e| RequestError::Failed(e.to_string()))?;
-            if !state.claim_session(&current.session_id).await {
-                return Err(RequestError::Failed(
-                    "session is busy on another connection".into(),
-                ));
-            }
-            let result = match state.workspace_for_path(path) {
-                Ok(workspace) => {
-                    if let Err(error) = gewu_storage::set_session_workspace(
-                        &state.bootstrap.pool,
-                        &current.session_id,
-                        &workspace.id,
-                    )
-                    .await
-                    {
-                        Err(RequestError::Failed(error.to_string()))
-                    } else {
-                        current
-                            .agent
-                            .lock()
-                            .await
-                            .set_working_directory(std::path::PathBuf::from(&workspace.path));
-                        let replacement = ConnectionSession {
-                            workspace: workspace.clone(),
-                            ..current.clone()
-                        };
-                        *session = Some(replacement.clone());
-                        state
-                            .sessions
-                            .lock()
-                            .await
-                            .insert(current.session_id.clone(), replacement);
-                        remember_runtime_workspace(state, &workspace).await;
-                        Ok(Handled::Reply(ServerMessage::WorkspaceAdded {
-                            id: request.id,
-                            session_id: current.session_id.clone(),
-                            workspace,
-                        }))
-                    }
-                }
-                Err(error) => Err(RequestError::Invalid(error.to_string())),
-            };
-            state.release_session(&current.session_id).await;
-            result
-        }
-        Op::RememberWorkspace { path } => {
-            let workspace = state
-                .workspace_for_path(path)
-                .map_err(|e| RequestError::Invalid(e.to_string()))?;
-            // Configured roots are already offered; only runtime roots need
-            // remembering.
-            if workspace.id.starts_with("runtime:")
-                && let Err(error) = gewu_storage::remember_workspace(
-                    &state.bootstrap.pool,
-                    &workspace.id,
-                    &workspace.path,
-                )
-                .await
-            {
-                return Err(RequestError::Failed(error.to_string()));
-            }
-            Ok(Handled::Reply(ServerMessage::WorkspaceRemembered {
-                id: request.id,
-                workspace,
-            }))
+                .map(Handled::Reply)
         }
         Op::SwitchModel { model: target } => {
             if running.is_some() {
@@ -2230,54 +1977,7 @@ async fn handle_request(
                     .workspace("cwd")
                     .map_err(|e| RequestError::Failed(e.to_string()))?
             };
-            let mut workspaces = state.workspace_summaries();
-            if !workspaces.iter().any(|workspace| workspace.id == active.id) {
-                workspaces.push(active.clone());
-            }
-            // Folders opened from the picker survive restarts; prune the ones
-            // whose directory is gone instead of offering a dead root.
-            let remembered = gewu_storage::known_workspaces(&state.bootstrap.pool)
-                .await
-                .map_err(|e| RequestError::Failed(e.to_string()))?;
-            for (id, path) in remembered {
-                if workspaces.iter().any(|workspace| workspace.id == id)
-                    || state
-                        .bootstrap
-                        .workspace_roots
-                        .values()
-                        .any(|root| root.as_path() == Path::new(&path))
-                {
-                    continue;
-                }
-                if !Path::new(&path).is_dir() {
-                    if let Err(error) =
-                        gewu_storage::forget_workspace(&state.bootstrap.pool, &id).await
-                    {
-                        warn!("could not forget stale workspace '{id}': {error}");
-                    }
-                    continue;
-                }
-                workspaces.push(WorkspaceSummary {
-                    id,
-                    path,
-                    name: None,
-                });
-            }
-            let names = gewu_storage::workspace_labels(&state.bootstrap.pool)
-                .await
-                .map_err(|e| RequestError::Failed(e.to_string()))?;
-            for (id, name) in names {
-                if let Some(workspace) = workspaces.iter_mut().find(|workspace| workspace.id == id)
-                {
-                    workspace.name = Some(name);
-                } else if let Some(path) = id.strip_prefix("runtime:") {
-                    workspaces.push(WorkspaceSummary {
-                        path: path.into(),
-                        id,
-                        name: Some(name),
-                    });
-                }
-            }
+            let workspaces = workspaces::available(state, &active).await?;
             Ok(Handled::Reply(ServerMessage::Info {
                 id: request.id,
                 model: state.bootstrap.model.clone(),
@@ -3546,202 +3246,6 @@ async fn drive_connection(
             .retain(|subscriber| !subscriber.out.same_channel(&out));
     }
     result
-}
-
-// ---------------------------------------------------------------------------
-// Transports
-// ---------------------------------------------------------------------------
-
-/// Handle a single WebSocket connection.
-async fn handle_ws_connection(
-    stream: TcpStream,
-    peer: SocketAddr,
-    state: Arc<ServerState>,
-) -> Result<()> {
-    // Cap inbound messages instead of relying on tungstenite's 64 MB default.
-    let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-    config.max_message_size = Some(MAX_LINE_BYTES);
-    config.max_frame_size = Some(MAX_LINE_BYTES);
-    let ws = tokio_tungstenite::accept_async_with_config(stream, Some(config))
-        .await
-        .context("WebSocket handshake failed")?;
-    info!("WebSocket client connected: {}", peer);
-    let (mut sink, mut ws_stream) = ws.split();
-
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-    let (in_tx, in_rx) = mpsc::channel::<String>(64);
-
-    // Writer task: drains `out_rx` into the WebSocket sink.
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if sink.send(WsMessage::text(msg)).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Reader task: pushes incoming text frames into `in_tx`.
-    let reader = tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws_stream.next().await {
-            match msg {
-                WsMessage::Text(text) => {
-                    if in_tx.send(text.to_string()).await.is_err() {
-                        break;
-                    }
-                }
-                WsMessage::Close(_) => break,
-                _ => {}
-            }
-        }
-    });
-
-    let result = drive_connection(state, in_rx, out_tx).await;
-
-    reader.abort();
-    let _ = reader.await;
-    let _ = writer.await;
-    if let Err(e) = &result {
-        warn!("WebSocket client {} error: {}", peer, e);
-    } else {
-        info!("WebSocket client disconnected: {}", peer);
-    }
-    result
-}
-
-/// Handle a single TCP connection (newline-delimited JSON).
-async fn handle_tcp_connection(
-    stream: TcpStream,
-    peer: SocketAddr,
-    state: Arc<ServerState>,
-) -> Result<()> {
-    info!("TCP client connected: {}", peer);
-    let (reader_half, mut writer_half) = stream.into_split();
-
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-    let (in_tx, in_rx) = mpsc::channel::<String>(64);
-
-    // Writer task: drains `out_rx` into the TCP stream.
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if writer_half.write_all(msg.as_bytes()).await.is_err()
-                || writer_half.write_all(b"\n").await.is_err()
-                || writer_half.flush().await.is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    // Reader task: pushes validated lines into `in_tx`, answering protocol
-    // violations (over-long lines, invalid UTF-8) with an error frame so
-    // the client learns why its line was dropped and can keep talking.
-    let err_tx = out_tx.clone();
-    let reader = tokio::spawn(tcp_reader(reader_half, in_tx, err_tx));
-
-    let result = drive_connection(state, in_rx, out_tx).await;
-
-    reader.abort();
-    let _ = writer.await;
-    if let Err(e) = &result {
-        warn!("TCP client {} error: {}", peer, e);
-    } else {
-        info!("TCP client disconnected: {}", peer);
-    }
-    result
-}
-
-/// Read newline-delimited lines from `stream`, enforcing [`MAX_LINE_BYTES`]
-/// and UTF-8 validity.
-///
-/// Valid lines are forwarded on `in_tx`. Over-long lines and lines that are
-/// not valid UTF-8 are answered with an error frame on `err_tx` and skipped;
-/// the stream keeps reading, so a bad line no longer kills the connection
-/// and no line can buffer without bound.
-async fn tcp_reader<R: AsyncRead + Unpin>(
-    mut stream: R,
-    in_tx: mpsc::Sender<String>,
-    err_tx: mpsc::Sender<String>,
-) {
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 8192];
-    // Set while the bytes of an over-long line are being discarded up to
-    // (and including) its terminating newline.
-    let mut discarding = false;
-
-    let line_too_long = || {
-        ServerMessage::Error {
-            id: None,
-            error: format!(
-                "line exceeds the maximum of {} bytes; skipped",
-                MAX_LINE_BYTES
-            ),
-        }
-        .to_line()
-    };
-
-    loop {
-        // Deliver complete buffered lines.
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line = buf.drain(..=pos).collect::<Vec<u8>>();
-            let line = &line[..line.len() - 1]; // strip '\n'
-            let line = line.strip_suffix(b"\r").unwrap_or(line); // tolerate CRLF
-            if discarding {
-                // Reached the end of an over-long line: resume normal reads.
-                discarding = false;
-                continue;
-            }
-            if line.len() > MAX_LINE_BYTES {
-                if err_tx.send(line_too_long()).await.is_err() {
-                    return;
-                }
-                continue;
-            }
-            match String::from_utf8(line.to_vec()) {
-                Ok(text) => {
-                    if in_tx.send(text).await.is_err() {
-                        return;
-                    }
-                }
-                Err(_) => {
-                    let msg = ServerMessage::Error {
-                        id: None,
-                        error: "line is not valid UTF-8; skipped".to_string(),
-                    }
-                    .to_line();
-                    if err_tx.send(msg).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-        if discarding {
-            buf.clear();
-        }
-
-        match stream.read(&mut chunk).await {
-            Ok(0) => return, // EOF
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                // Enforce the cap between newlines. When the pending bytes
-                // exceed the limit with no newline in sight, drop them and
-                // keep discarding until the line ends (the error frame is
-                // sent once, here). When a newline is already buffered,
-                // leave the data alone: the delivery loop will reject the
-                // over-long line and keep any following lines intact.
-                if !discarding && buf.len() > MAX_LINE_BYTES && !buf.contains(&b'\n') {
-                    discarding = true;
-                    buf.clear();
-                    if err_tx.send(line_too_long()).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            Err(e) => {
-                warn!("TCP read error: {}", e);
-                return;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5693,6 +5197,43 @@ mod tests {
             direct,
             Handled::Reply(ServerMessage::FileContent { ref content, .. })
                 if content == "frontend root"
+        ));
+    }
+
+    #[tokio::test]
+    async fn workspace_activation_checks_busy_first_and_releases_failed_claims() {
+        let state = server_state_with(TestLlm::plain());
+        let (mut session, mut running) = (None, None);
+        let session_id = "workspace-claim";
+        let invalid_switch =
+            || ClientRequest::switch_workspace(1, "missing-workspace").with_session(session_id);
+
+        assert!(state.claim_session(session_id).await);
+        let busy = handle_request(&state, &mut session, &mut running, invalid_switch()).await;
+        assert!(matches!(
+            busy,
+            Err(RequestError::Failed(message)) if message == "session is busy on another connection"
+        ));
+        assert_eq!(session.as_ref().unwrap().session_id, session_id);
+        assert!(!state.claim_session(session_id).await);
+        state.release_session(session_id).await;
+
+        let invalid = handle_request(&state, &mut session, &mut running, invalid_switch()).await;
+        assert!(matches!(
+            invalid,
+            Err(RequestError::Invalid(message)) if message == "unknown workspace 'missing-workspace'"
+        ));
+        let switched = handle_request(
+            &state,
+            &mut session,
+            &mut running,
+            ClientRequest::switch_workspace(2, "cwd"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            switched,
+            Handled::Reply(ServerMessage::WorkspaceSwitched { workspace, .. }) if workspace.id == "cwd"
         ));
     }
 
@@ -7759,60 +7300,6 @@ mod tests {
         let _ = handle.await.unwrap();
         drop(in_tx2);
         let _ = handle2.await.unwrap();
-    }
-
-    // -- TCP reader hardening (Bugs 3 and 6) ---------------------------------
-
-    #[tokio::test]
-    async fn tcp_reader_skips_invalid_utf8_and_keeps_reading() {
-        let (mut client, server) = tokio::io::duplex(65_536);
-        let (in_tx, mut in_rx) = mpsc::channel::<String>(16);
-        let (err_tx, mut err_rx) = mpsc::channel::<String>(16);
-        tokio::spawn(tcp_reader(server, in_tx, err_tx));
-
-        use tokio::io::AsyncWriteExt;
-        client
-            .write_all(b"{\"id\":1,\"op\":\"ping\"}\n")
-            .await
-            .unwrap();
-        client.write_all(b"\xff\xfe bad\n").await.unwrap();
-        client
-            .write_all(b"{\"id\":2,\"op\":\"ping\"}\n")
-            .await
-            .unwrap();
-
-        let good = in_rx.recv().await.unwrap();
-        assert!(good.contains("\"id\":1"), "{good}");
-        let err = err_rx.recv().await.unwrap();
-        assert!(err.contains("UTF-8"), "{err}");
-        // The connection is still usable after the bad line.
-        let good2 = in_rx.recv().await.unwrap();
-        assert!(good2.contains("\"id\":2"), "{good2}");
-    }
-
-    #[tokio::test]
-    async fn tcp_reader_rejects_overlong_lines_and_keeps_reading() {
-        let (mut client, server) = tokio::io::duplex(65_536);
-        let (in_tx, mut in_rx) = mpsc::channel::<String>(16);
-        let (err_tx, mut err_rx) = mpsc::channel::<String>(16);
-        tokio::spawn(tcp_reader(server, in_tx, err_tx));
-
-        use tokio::io::AsyncWriteExt;
-        // A line far over the cap, written in pieces, then a normal line.
-        let pad = vec![b'x'; MAX_LINE_BYTES + 4096];
-        client.write_all(&pad).await.unwrap();
-        client.write_all(b"\n").await.unwrap();
-        client
-            .write_all(b"{\"id\":2,\"op\":\"ping\"}\n")
-            .await
-            .unwrap();
-
-        let err = err_rx.recv().await.unwrap();
-        assert!(err.contains("maximum"), "{err}");
-        let good = in_rx.recv().await.unwrap();
-        assert!(good.contains("\"id\":2"), "{good}");
-        // Exactly one error frame for the one bad line.
-        assert!(err_rx.try_recv().is_err());
     }
 
     // -- auth (Bug 5) ---------------------------------------------------------

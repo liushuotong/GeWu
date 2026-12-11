@@ -42,6 +42,7 @@
 //! }
 //! ```
 
+pub use crate::session_state::SessionStateStore;
 use crate::types::{ContentPart, Message, ProviderEvent, TokenUsage, ToolContext, ToolResult};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -526,23 +527,4 @@ impl Memory for Vec<Message> {
     async fn replace(&mut self, messages: Vec<Message>) {
         *self = messages;
     }
-}
-
-/// Persists small per-session JSON values keyed by tool-chosen keys.
-///
-/// This is the seam for per-session tool state (todo lists, reminders,
-/// scratchpads, ...): tools stay stateless and access their state through
-/// [`ToolContext::session_state`](crate::types::ToolContext), while the
-/// backing store decides where the values live (in memory, SQLite, ...).
-///
-/// Values are JSON-encoded strings; the typed accessors on
-/// [`SessionState`](crate::types::SessionState) handle (de)serialization, so
-/// tool state types must implement `serde::Serialize`/`Deserialize`.
-#[async_trait]
-pub trait SessionStateStore: Send + Sync {
-    /// Loads the value stored for `key` in `session_id`, if any.
-    async fn load(&self, session_id: &str, key: &str) -> anyhow::Result<Option<String>>;
-
-    /// Stores `value` for `key` in `session_id`, replacing any previous value.
-    async fn save(&self, session_id: &str, key: &str, value: String) -> anyhow::Result<()>;
 }

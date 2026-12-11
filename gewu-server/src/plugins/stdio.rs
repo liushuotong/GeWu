@@ -277,7 +277,7 @@ async fn dispatch(
     let mut calls: HashMap<String, Work> = HashMap::new();
     let mut groups = HashMap::new();
     let mut stopping = false;
-    let cooperative = loop {
+    loop {
         tokio::select! {
             _ = stop.changed() => break false,
             work = requests.recv() => {
@@ -316,6 +316,5 @@ async fn dispatch(
                 }
             }
         }
-    };
-    cooperative
+    }
 }

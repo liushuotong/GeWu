@@ -113,17 +113,20 @@ test('the parent can inspect a saved child without running it again', async ({pa
     const requests=fixture.requests.length;
     expect(fixture.requests.filter(turn=>turn.messages.some(message=>message.role==='user'&&JSON.stringify(message.content).includes('inspect child fixture')))).toHaveLength(1);
     await page.getByRole('button',{name:'View subagent',exact:true}).first().click();
-    // The child joins the sidebar tree only now that its view is open.
     await expect(page.locator('[data-open-child]').filter({hasText:'Inspect fixture'})).toHaveCount(1);
-    await expect(page.locator('.children-toggle')).toHaveCount(0);
+    await expect(page.locator('.children-toggle')).toHaveCount(1);
+    await expect(page.locator('[data-open-child]').filter({hasText:'Inspect fixture'})).toBeHidden();
+    await page.locator('.children-toggle').click();
+    await expect(page.locator('[data-open-child]').filter({hasText:'Inspect fixture'})).toBeVisible();
     const childView=page.locator('#transcript');
     await expect(childView.getByText('child evidence',{exact:true})).toBeVisible();
     await expect(page.locator('#status')).toContainText('local/fixture');
     await expect(prompt).toBeEnabled();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toHaveCount(0);
-    // Returning keeps the child view open, so its row stays in the tree.
+    // Returning keeps the child summary loaded and expanded in the tree.
     await expect(page.locator('[data-open-child]')).toHaveCount(1);
+    await expect(page.locator('[data-open-child]')).toBeVisible();
     await expect(prompt).toBeEnabled();
     await page.getByRole('button',{name:'View subagent'}).first().click();
     await expect(childView.getByText('child evidence',{exact:true})).toBeVisible();

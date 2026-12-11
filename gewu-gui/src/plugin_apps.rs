@@ -192,7 +192,7 @@ impl AppGateway {
         result["nonce"] = s.nonce.clone().into();
         let mut sessions = self.sessions.lock().unwrap();
         ensure!(sessions.len() < 1024, "too many application views");
-        sessions.insert(view.into(), s);
+        sessions.insert(view, s);
         Ok(())
     }
     fn for_host(&self, host: &str) -> Option<(String, Session)> {

@@ -336,7 +336,7 @@ impl PluginHost {
                     && view.selection.is_some()
             })
             .collect();
-        selected.sort_by(|(a, _), (b, _)| a.cmp(b));
+        selected.sort_by_key(|(a, _)| *a);
         for (view_id, view) in selected {
             if contexts.len() >= 4 {
                 break;
@@ -618,8 +618,10 @@ impl PluginHost {
                         args,
                         context,
                         Some(progress),
-                        from_agent,
-                        false,
+                        invocation::InvocationOptions {
+                            agent: from_agent,
+                            private: false,
+                        },
                     );
                     tokio::pin!(work);
                     let result = loop {

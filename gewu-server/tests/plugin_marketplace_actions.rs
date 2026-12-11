@@ -7,17 +7,16 @@ use gewu_server::plugins::{PluginHost, stdio::Limits};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard};
 
 /// The marketplace tests in this binary share process-wide state: one sets
 /// `HOME` and the marketplace key, the other resolves the host from them.
 /// Running them concurrently made the second one fail against a half-torn
 /// temporary home, so they take turns.
-static ENV: Mutex<()> = Mutex::new(());
+static ENV: Mutex<()> = Mutex::const_new(());
 
-fn env_lock() -> MutexGuard<'static, ()> {
-    ENV.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+async fn env_lock() -> MutexGuard<'static, ()> {
+    ENV.lock().await
 }
 
 /// Sets the marketplace environment for the duration of a test and restores
@@ -29,8 +28,8 @@ struct ScopedEnv {
 }
 
 impl ScopedEnv {
-    fn new() -> Self {
-        let lock = env_lock();
+    async fn new() -> Self {
+        let lock = env_lock().await;
         Self {
             _lock: lock,
             home: std::env::var_os("HOME"),
@@ -92,7 +91,7 @@ async fn marketplace_search_reads_the_signed_offline_cache() {
         BASE64.encode(keypair.sign(&index).as_ref()),
     )
     .unwrap();
-    let env = ScopedEnv::new();
+    let env = ScopedEnv::new().await;
     env.set(home.path(), &BASE64.encode(keypair.public_key().as_ref()));
     let host = PluginHost::from_config(&BTreeMap::new(), None, Limits::default()).unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -125,7 +124,7 @@ async fn marketplace_search_reads_the_signed_offline_cache() {
 
 #[tokio::test]
 async fn bundled_marketplace_cannot_be_disabled() {
-    let _env = env_lock();
+    let _env = env_lock().await;
     let host = PluginHost::from_config(&BTreeMap::new(), None, Limits::default()).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let error = host

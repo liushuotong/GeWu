@@ -1,6 +1,6 @@
 //! Plugins shipped with the GeWu distribution.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const MARKETPLACE_ID: &str = "gewu-marketplace";
 pub const STUDIO_ID: &str = "gewu-workflow-studio";
@@ -106,7 +106,7 @@ pub fn marketplace_root() -> PathBuf {
         .join(MARKETPLACE_ID)
 }
 
-fn materialize(directory: &PathBuf) -> std::io::Result<()> {
+fn materialize(directory: &Path) -> std::io::Result<()> {
     if directory.join("plugin.json").is_file() {
         return Ok(());
     }

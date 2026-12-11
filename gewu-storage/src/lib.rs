@@ -899,7 +899,9 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                  json_extract(content, '$.role') = 'user'
                  AND json_type(content, '$.content[0].text') = 'text'
                ELSE 0 END
-             ORDER BY id LIMIT 1) AS first_prompt
+             ORDER BY id LIMIT 1) AS first_prompt,
+            EXISTS (SELECT 1 FROM subagent_sessions
+             WHERE subagent_sessions.parent_session_id = activity.session_id) AS has_children
         FROM activity
         LEFT JOIN subagent_sessions ON subagent_sessions.session_id = activity.session_id
         WHERE subagent_sessions.session_id IS NULL
@@ -924,6 +926,7 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                 title: row.try_get("title")?,
                 workspace: row.try_get("workspace")?,
                 first_prompt: row.try_get("first_prompt")?,
+                has_children: row.try_get("has_children")?,
             })
         })
         .collect()
@@ -1863,11 +1866,9 @@ mod tests {
         // Recording again (task resume) keeps the original parent row.
         record_subagent_session(&pool, "task-a", "other", "explore").await?;
 
-        let listed: Vec<String> = list_sessions(&pool)
-            .await?
-            .into_iter()
-            .map(|s| s.session_id)
-            .collect();
+        let sessions = list_sessions(&pool).await?;
+        assert!(sessions[0].has_children);
+        let listed: Vec<String> = sessions.into_iter().map(|s| s.session_id).collect();
         assert_eq!(listed, vec!["main"]);
 
         // Subagent transcripts remain reachable for task resume.

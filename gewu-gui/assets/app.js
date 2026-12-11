@@ -17,8 +17,8 @@ import {mountChat} from '/chat-ui/chat.js';
   const SESSION_PAGE = 5;
   const SESSIONS_WIDTH_KEY = "gewu-gui-session-sidebar-width";
   const MAX_RECONNECT_MS = 60000;
-  const OPEN_VIEWS_KEY = endpoint => `gewu-open-views.v1:${endpoint}`;
-  const LAST_VIEWS_KEY = endpoint => `gewu-last-views.v1:${endpoint}`;
+  const OPEN_VIEWS_KEY = endpoint => `gewu-open-views.v2:${endpoint}`;
+  const LAST_VIEWS_KEY = endpoint => `gewu-last-views.v2:${endpoint}`;
 
   const el = {
     app: document.getElementById("app"),
@@ -322,14 +322,40 @@ import {mountChat} from '/chat-ui/chat.js';
     return new Map();
   })();
 
+  // Child summaries start collapsed; this set only keeps the reader's
+  // expansion while the page is open, and survives sidebar redraws.
+  const expandedChildren = new Set();
+
+  function setChildrenExpanded(toggle, expanded) {
+    const list = document.getElementById(toggle.getAttribute("aria-controls"));
+    const row = toggle.closest(".session-row");
+    const open = expanded && !!row && !row.hidden;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "−" : "+";
+    const label = open ? "Collapse subsessions" : "Expand subsessions";
+    toggle.setAttribute("aria-label", label);
+    toggle.title = label;
+    if (list) list.hidden = !open;
+  }
+
+  function toggleChildren(toggle) {
+    const id = toggle.dataset.childrenToggle;
+    if (expandedChildren.has(id)) expandedChildren.delete(id);
+    else expandedChildren.add(id);
+    setChildrenExpanded(toggle, expandedChildren.has(id));
+  }
+
   function applySessionFoldState() {
     for (const group of el.sessionSidebar.querySelectorAll("[data-session-workspace-group]")) {
       const count = visibleCounts.get(group.dataset.sessionWorkspaceGroup) ?? SESSION_PAGE;
-      const rows = [...group.querySelectorAll(".session-row")];
+      const rows = [...group.querySelectorAll(".session-list > .session-row")];
       group.classList.toggle("collapsed", count === 0);
       group.querySelector("[data-session-workspace-toggle]").setAttribute("aria-expanded", String(count > 0));
       group.querySelector(".session-list").hidden = count === 0;
       rows.forEach((row,index) => { row.hidden = index >= count && !row.classList.contains("active"); });
+      for (const toggle of group.querySelectorAll("[data-children-toggle]")) {
+        setChildrenExpanded(toggle, expandedChildren.has(toggle.dataset.childrenToggle));
+      }
       const remaining = rows.filter(row => row.hidden).length;
       const more = group.querySelector("[data-session-more]");
       more.hidden = remaining === 0;
@@ -416,7 +442,8 @@ import {mountChat} from '/chat-ui/chat.js';
     if (Array.isArray(saved?.tabs) && saved.tabs.length <= 256
         && Number.isSafeInteger(saved.active) && saved.active >= 0
         && saved.tabs.every(tab => tab && typeof tab.workspace === "string"
-          && (tab.session_id === null || typeof tab.session_id === "string"))) return saved;
+          && (tab.session_id === null || typeof tab.session_id === "string")
+          && (tab.parent_session_id == null || typeof tab.parent_session_id === "string"))) return saved;
     return null;
   }
 
@@ -721,7 +748,11 @@ import {mountChat} from '/chat-ui/chat.js';
 
   function rememberViews(tabs, active) {
     state.openViews = {
-      tabs: tabs.map(tab => ({session_id: tab.session_id, workspace: tab.workspace})),
+      tabs: tabs.map(tab => ({
+        session_id: tab.session_id,
+        workspace: tab.workspace,
+        parent_session_id: tab.parent_session_id ?? null,
+      })),
       active: tabs.findIndex(tab => tab.id === active),
     };
     const serialized = JSON.stringify(state.openViews);
@@ -2204,6 +2235,19 @@ import {mountChat} from '/chat-ui/chat.js';
     const less = event.target.closest("[data-session-less]");
     if (less) {
       setVisibleCount(less.dataset.sessionLess, SESSION_PAGE);
+      return;
+    }
+    const childrenToggle = event.target.closest("[data-children-toggle]");
+    if (childrenToggle) {
+      const expanding = childrenToggle.getAttribute("aria-expanded") !== "true";
+      const list = document.getElementById(childrenToggle.getAttribute("aria-controls"));
+      toggleChildren(childrenToggle);
+      const tab = Number(childrenToggle.dataset.childrenTab);
+      if (expanding && list?.dataset.childrenLoaded !== "true") {
+        send({op:"load_children", tab, cursor:null});
+      } else if (!expanding) {
+        send({op:"collapse_children", tab});
+      }
       return;
     }
     if (event.target.closest("[data-sessions-collapse]")) {

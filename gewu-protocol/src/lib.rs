@@ -1284,6 +1284,9 @@ pub struct SessionSummary {
     /// Bounded opening-text label for clients that load transcripts lazily.
     #[serde(default)]
     pub first_prompt: Option<String>,
+    /// Whether stored subagent sessions were spawned by this conversation.
+    #[serde(default)]
+    pub has_children: bool,
 }
 
 fn default_agent_name() -> String {
@@ -2443,6 +2446,7 @@ mod tests {
         assert_eq!(legacy.agent, "build");
         assert_eq!(legacy.updated_at_ms, None);
         assert_eq!(legacy.title, None);
+        assert!(!legacy.has_children);
         let summary = SessionSummary {
             agent: "build".into(),
             session_id: "s1".into(),
@@ -2452,6 +2456,7 @@ mod tests {
             title: Some("Saved name".into()),
             workspace: Some("cwd".into()),
             first_prompt: Some("Opening prompt".into()),
+            has_children: true,
         };
         let sessions = ServerMessage::Sessions {
             id: Value::Number(1.into()),

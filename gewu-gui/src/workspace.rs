@@ -31,6 +31,10 @@ pub struct Tab {
     pub parent_session_id: Option<String>,
     pub children: Vec<SubagentSummary>,
     pub next_child_cursor: Option<i64>,
+    pub has_children: bool,
+    pub children_loaded: bool,
+    pub children_loading: bool,
+    pub children_epoch: u64,
     pub child: Option<ChildHistory>,
     pub block_keys: Vec<String>,
     pub agent: String,
@@ -99,6 +103,10 @@ impl Tab {
             parent_session_id: None,
             children: vec![],
             next_child_cursor: None,
+            has_children: false,
+            children_loaded: false,
+            children_loading: false,
+            children_epoch: 0,
             child: None,
             block_keys: vec![],
             agent: "build".into(),
@@ -400,6 +408,8 @@ impl Tab {
             parent_session_id: self.parent_session_id.clone(),
             children: self.children.clone(),
             next_child_cursor: self.next_child_cursor,
+            has_children: self.has_children || !self.children.is_empty(),
+            children_loaded: self.children_loaded,
             task_status: self
                 .child
                 .as_ref()
@@ -472,6 +482,7 @@ impl Workspace {
         tab.pending_prompt = summary.first_prompt.clone();
         tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
         tab.pending_history = true;
+        tab.has_children = summary.has_children;
         id
     }
 
@@ -870,6 +881,7 @@ mod tests {
             message_count: 1,
             updated_at: "200".into(),
             updated_at_ms: Some(200_000),
+            has_children: true,
         });
         let tab = ws.tab(id).unwrap();
         assert_eq!(tab.model.session_id.as_deref(), Some("abcdef123456"));
@@ -878,6 +890,7 @@ mod tests {
         assert_eq!(tab.updated_at_ms, 200_000);
         assert!(tab.title.is_none());
         assert!(tab.pending_history);
+        assert!(tab.has_children);
         assert!(tab.model.blocks.is_empty());
         assert_eq!(tab.info().label, "old question");
     }

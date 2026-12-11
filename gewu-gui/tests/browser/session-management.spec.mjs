@@ -93,7 +93,7 @@ test('this tab\'s own views win over the window snapshot', async ({page}) => {
     // Another window's leftover snapshot must not replace this tab's views.
     const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
     await page.evaluate(endpoint => {
-      localStorage.setItem(`gewu-last-views.v1:${endpoint}`, JSON.stringify({
+      localStorage.setItem(`gewu-last-views.v2:${endpoint}`, JSON.stringify({
         tabs:[{session_id:null, workspace:'cwd'}], active:0,
       }));
     }, endpoint);
@@ -360,7 +360,7 @@ test('large remembered view sets survive reload without putting state in the soc
     await page.addInitScript(({endpoint,root}) => {
       if (sessionStorage.getItem('restore-regression-seeded')) return;
       sessionStorage.setItem('restore-regression-seeded','true');
-      sessionStorage.setItem(`gewu-open-views.v1:${endpoint}`, JSON.stringify({
+      sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`, JSON.stringify({
         tabs:Array.from({length:131}, (_,i) => ({session_id:i ? null : 'restore-active',workspace:i ? `runtime:${root}` : 'cwd'})), active:0,
       }));
     }, {endpoint,root});
@@ -395,7 +395,7 @@ test('invalid restore data falls back to a usable view and replaces the poisoned
     await page.addInitScript(endpoint => {
       if (sessionStorage.getItem('restore-regression-seeded')) return;
       sessionStorage.setItem('restore-regression-seeded','true');
-      sessionStorage.setItem(`gewu-open-views.v1:${endpoint}`, JSON.stringify({
+      sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`, JSON.stringify({
         tabs:[{session_id:null,workspace:'x'.repeat(4 * 1024 * 1024)}], active:0,
       }));
     }, endpoint);

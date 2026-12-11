@@ -42,6 +42,10 @@ test('shared child view preserves drafts and selection, accepts busy follow-up, 
     await prompt.evaluate(node=>node.setSelectionRange(3,9));
     await page.getByRole('button',{name:'View subagent',exact:true}).first().click();
     await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toBeVisible();
+    await expect(page.locator('.children-toggle')).toHaveCount(1);
+    await page.locator('.children-toggle').click();
+    await expect(page.locator('.child-heartbeat')).toHaveCount(1);
+    await expect(page.locator('.child-badge')).toHaveCount(0);
     await expect(page.locator('#observation')).toHaveCount(0);
     await expect(page.locator('#transcript')).toContainText('Shared live child evidence.');
     await expect(page.locator('[data-mode], [data-model-picker], [data-effort-picker]')).toHaveCount(0);
@@ -69,6 +73,7 @@ test('shared child view preserves drafts and selection, accepts busy follow-up, 
     await expect(page.locator('#transcript [data-observe], #transcript [data-bash-detach]')).toHaveCount(0);
     await page.getByRole('button',{name:'Stop task',exact:true}).click();
     await expect(page.locator('#status')).toContainText('cancelled');
+    await expect(page.locator('.child-heartbeat')).toHaveCount(0);
     await expect.poll(()=>{try{process.kill(pid,0);return false;}catch(e){return e.code==='ESRCH';}}).toBe(true);
     await prompt.fill('Another child draft');
     await page.keyboard.press('Escape');
@@ -87,6 +92,170 @@ test('shared child view preserves drafts and selection, accepts busy follow-up, 
     expect(errors).toEqual([]);
   } catch(error) {throw Error(`${error}\n${fixture.log()}`);}
   finally {release();await fixture.close();}
+});
+
+test('child summaries start collapsed behind a plus toggle',async({page})=>{
+  const fixture=await startFixture({respond(turn,res){
+    const child=turn.messages.some(m=>m.role==='user'&&text(m)==='TOGGLE_CHILD');
+    const ran=turn.messages.some(m=>m.role==='tool');
+    if(child) finish(res,{content:'Toggle child ready'});
+    else finish(res,ran?{content:'Toggle parent ready'}:call('task',{description:'Toggle child',prompt:'TOGGLE_CHILD',subagent_type:'explore'},'toggle-child'));
+  }});
+  try {
+    await page.goto(fixture.url);
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true});
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await prompt.fill('Toggle root');await prompt.press('Enter');
+    await expect(page.getByText('Toggle parent ready',{exact:true}).last()).toBeVisible();
+    const toggle=page.locator('.children-toggle');
+    const child=page.locator('[data-open-child]');
+    await expect(toggle).toHaveCount(1);
+    await expect(toggle).toHaveAttribute('aria-expanded','false');
+    await expect(toggle).toHaveText('+');
+    await expect(child).toHaveCount(1);
+    await expect(child).toBeHidden();
+    await expect(page.locator('.child-heartbeat')).toHaveCount(0);
+    await expect(page.locator('.child-badge')).toHaveCount(0);
+    const rowGeometry=()=>page.evaluate(()=>{
+      const row=document.querySelector('.session-list > .session-row:not(.child-row)');
+      const toggle=row?.querySelector('.children-toggle');
+      const select=row?.querySelector('.session-select');
+      const label=row?.querySelector('.session-label');
+      if(!row||!toggle||!select||!label) return null;
+      return {
+        row:row.getBoundingClientRect().x,
+        select:select.getBoundingClientRect().x,
+        toggle:toggle.getBoundingClientRect().x,
+        toggleRight:toggle.getBoundingClientRect().right,
+        label:label.getBoundingClientRect().x,
+      };
+    });
+    await expect.poll(rowGeometry).not.toBeNull();
+    const before=await rowGeometry();
+    expect(Math.abs(before.label-(await page.evaluate(()=>document.querySelector('.session-workspace-heading strong').getBoundingClientRect().x)))).toBeLessThanOrEqual(4);
+    expect(before.toggle).toBeGreaterThanOrEqual(before.row);
+    expect(before.toggle).toBeGreaterThanOrEqual(before.select);
+    expect(before.toggleRight).toBeLessThanOrEqual(before.label);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded','true');
+    await expect(toggle).toHaveText('−');
+    await expect(child).toBeVisible();
+    await expect(page.locator('[data-session-children]')).toHaveAttribute('data-children-loaded','true');
+    await expect.poll(rowGeometry).not.toBeNull();
+    expect((await rowGeometry()).label).toBe(before.label);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded','false');
+    await expect(toggle).toHaveText('+');
+    await expect(child).toBeHidden();
+  } finally {await fixture.close();}
+});
+
+test('reload restores an explicitly open child view without creating a blank parent tab',async({page})=>{
+  const fixture=await startFixture({respond(turn,res){
+    const child=turn.messages.some(m=>m.role==='user'&&text(m)==='RESTORE_CHILD');
+    const ran=turn.messages.some(m=>m.role==='tool');
+    if(child) finish(res,{content:'Restored child evidence'});
+    else finish(res,ran?{content:'Restore parent ready'}:call('task',{description:'Restore child',prompt:'RESTORE_CHILD',subagent_type:'explore'},'restore-child'));
+  }});
+  try {
+    await page.goto(fixture.url);
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true});
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await prompt.fill('Restore root');await prompt.press('Enter');
+    await expect(page.getByText('Restore parent ready',{exact:true}).last()).toBeVisible();
+    await page.getByRole('button',{name:'View subagent',exact:true}).first().click();
+    await expect(page.locator('#transcript')).toContainText('Restored child evidence');
+    await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toBeVisible();
+    const parents=await page.locator('[data-session-tab]').count();
+    expect(parents).toBe(1);
+    await page.reload();
+    await expect(page.locator('#transcript')).toContainText('Restored child evidence');
+    await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toBeVisible();
+    await expect(page.locator('[data-session-tab]')).toHaveCount(parents);
+    await expect(page.locator('.children-toggle')).toHaveCount(1);
+    await expect(page.locator('[data-open-child]')).toHaveCount(1);
+    await expect(page.locator('[data-open-child]')).toBeHidden();
+    await page.locator('.children-toggle').click();
+    await expect(page.locator('[data-open-child]')).toBeVisible();
+    await page.getByRole('button',{name:'Return to parent',exact:true}).click();
+    await expect(page.locator('#transcript')).toContainText('Restore parent ready');
+  } finally {await fixture.close();}
+});
+
+test('an invalid saved child view falls back to its restored parent',async({page})=>{
+  const fixture=await startFixture({respond(_turn,res){finish(res,{content:'Fallback parent ready'});}});
+  try {
+    await page.goto(fixture.url);
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true});
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await prompt.fill('Fallback root');await prompt.press('Enter');
+    await expect(page.getByText('Fallback parent ready',{exact:true}).last()).toBeVisible();
+    const db=new DatabaseSync(join(fixture.home,'test.db'));
+    db.exec('PRAGMA busy_timeout = 10000');
+    const owner=db.prepare('SELECT session_id FROM memory_messages LIMIT 1').get().session_id;
+    db.close();
+    const endpoint=await page.evaluate(async()=>(await(await fetch('/api/config')).json()).server);
+    await page.evaluate(({endpoint,owner})=>sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`,JSON.stringify({
+      tabs:[
+        {session_id:owner,workspace:'cwd',parent_session_id:null},
+        {session_id:'not-a-saved-child',workspace:'cwd',parent_session_id:owner},
+      ],
+      active:1,
+    })),{endpoint,owner});
+    await page.reload();
+    await expect(page.locator('#transcript')).toContainText('Fallback parent ready');
+    await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toHaveCount(0);
+    await expect(page.locator('[data-session-tab]')).toHaveCount(1);
+    await expect(page.locator('.children-toggle')).toHaveCount(0);
+    await expect(page.locator('#alerts')).not.toContainText('Could not restore open views');
+  } finally {await fixture.close();}
+});
+
+test('saved subsessions stay unloaded until expanded and collapse releases them',async({page})=>{
+  const fixture=await startFixture({respond(_turn,res){finish(res,{content:'Lazy parent ready'});}});
+  try {
+    await page.goto(fixture.url);
+    const prompt=page.getByRole('textbox',{name:'Message',exact:true});
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await prompt.fill('Lazy root');await prompt.press('Enter');
+    await expect(page.getByText('Lazy parent ready',{exact:true}).last()).toBeVisible();
+    const db=new DatabaseSync(join(fixture.home,'test.db'));
+    db.exec('PRAGMA busy_timeout = 10000');
+    const owner=db.prepare('SELECT session_id FROM memory_messages LIMIT 1').get().session_id;
+    const child=db.prepare('INSERT INTO subagent_sessions(session_id,parent_session_id,description) VALUES (?,?,?)');
+    const profile=db.prepare('INSERT INTO session_agents(session_id,agent) VALUES (?,?)');
+    child.run('lazy-child-a',owner,'Lazy child alpha');
+    child.run('lazy-child-b',owner,'Lazy child beta');
+    profile.run('lazy-child-a','explore');
+    profile.run('lazy-child-b','explore');
+    db.prepare('INSERT INTO memory_messages(session_id,content) VALUES (?,?)')
+      .run('lazy-child-a',JSON.stringify({role:'assistant',content:'Lazy child evidence',reasoning:null,replay:null,tool_calls:null}));
+    db.close();
+    await fixture.restart();await page.reload();
+    await expect(page.locator('#transcript')).toContainText('Lazy root');
+    const toggle=page.locator('.children-toggle');
+    await expect(toggle).toHaveCount(1);
+    await expect(toggle).toHaveText('+');
+    await expect(page.locator('[data-open-child]')).toHaveCount(0);
+    await toggle.click();
+    await expect(page.locator('[data-session-children]')).toHaveAttribute('data-children-loaded','true');
+    await expect(page.locator('[data-open-child]')).toHaveCount(2);
+    await page.locator('[data-open-child]').filter({hasText:'Lazy child alpha'}).click();
+    await expect(page.locator('#transcript')).toContainText('Lazy child evidence');
+    await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toBeVisible();
+    await page.getByRole('button',{name:'Return to parent',exact:true}).click();
+    await expect(page.locator('#transcript')).toContainText('Lazy parent ready');
+    await expect(page.locator('[data-open-child]')).toHaveCount(2);
+    await toggle.click();
+    await expect(page.locator('[data-open-child]')).toHaveCount(0);
+    await expect(toggle).toHaveText('+');
+    await expect(page.locator('[data-session-children]')).toHaveAttribute('data-children-loaded','false');
+    await page.reload();
+    await expect(page.locator('#transcript')).toContainText('Lazy parent ready');
+    await expect(page.locator('.children-toggle')).toHaveCount(1);
+    await expect(page.locator('[data-open-child]')).toHaveCount(0);
+    await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toHaveCount(0);
+  } finally {await fixture.close();}
 });
 
 test('lazy saved-only child history joins a cross-page tool card without provider calls or duplicate rows',async({page},info)=>{
@@ -131,7 +300,10 @@ test('lazy saved-only child history joins a cross-page tool card without provide
     await expect(parentTranscript).not.toContainText('PRIVATE_ARGUMENTS');
     await page.getByRole('button',{name:'View subagent',exact:true}).click();
     await expect(page.locator('[data-open-child]')).toHaveCount(1);
-    await expect(page.locator('.children-toggle')).toHaveCount(0);
+    await expect(page.locator('.children-toggle')).toHaveCount(1);
+    await expect(page.locator('[data-open-child]')).toBeHidden();
+    await page.locator('.children-toggle').click();
+    await expect(page.locator('[data-open-child]')).toBeVisible();
     await expect(page.locator('#status')).toContainText('saved-only');
     await expect(page.locator('#send')).toBeDisabled();
     await expect(page.locator('#interrupt')).toBeHidden();
@@ -202,12 +374,17 @@ test('saved child summaries page directly without adding a default sidebar entry
     await page.getByRole('button',{name:'View subagent',exact:true}).click();
     await expect(page.locator('#transcript')).toContainText('Saved summary child');
     await expect(page.locator('[data-open-child]')).toHaveCount(50);
+    await expect(page.locator('.children-toggle')).toHaveCount(1);
+    await expect(page.getByRole('button',{name:'Earlier children',exact:true})).toBeHidden();
+    await page.locator('.children-toggle').click();
+    await expect(page.getByRole('button',{name:'Earlier children',exact:true})).toBeVisible();
     await page.getByRole('button',{name:'Earlier children',exact:true}).click();
     await expect(page.locator('[data-open-child]')).toHaveCount(70);
     await expect(page.locator('[data-open-child="summary-child-0"]')).toContainText('Summary task 0');
     await expect(page.getByRole('button',{name:'Earlier children',exact:true})).toHaveCount(0);
     await page.getByRole('button',{name:'Close child view',exact:true}).click();
-    await expect(page.locator('[data-open-child]')).toHaveCount(0);
+    await expect(page.locator('[data-open-child]')).toHaveCount(70);
+    await expect(page.locator('[data-open-child]').first()).toBeVisible();
     expect(fixture.requests).toHaveLength(calls);
   } finally {await fixture.close();}
 });
@@ -452,9 +629,11 @@ test('three waiting children accept same-child follow-up and Stop leaves both si
     for(const slot of [1,2,3]) await expect.poll(()=>readFile(join(fixture.root,`slot-${slot}.pid`),'utf8').catch(()=>'')).toMatch(/^\d+\n$/);
     await expect(page.getByText('Three slots delegated.',{exact:true}).last()).toBeVisible();
     await page.getByRole('button',{name:'View subagent',exact:true}).first().click();
-    // Child rows exist only now that a child view is open; no toggle anywhere.
     await expect(page.locator('[data-open-child]')).toHaveCount(3);
-    await expect(page.locator('.children-toggle')).toHaveCount(0);
+    await expect(page.locator('.children-toggle')).toHaveCount(1);
+    await expect(page.locator('[data-open-child]').first()).toBeHidden();
+    await page.locator('.children-toggle').click();
+    await expect(page.locator('[data-open-child]').first()).toBeVisible();
     await expect(page.locator('#status')).toContainText('waiting');
     const slot=/SLOT_CHILD:(\d)/.exec(await page.locator('#transcript').innerText())[1];
     await prompt.fill('FOLLOW_AT_CAPACITY');await prompt.press('Enter');
