@@ -149,9 +149,17 @@ impl Connection {
 
     /// Connect over WebSocket (`ws://` or `wss://` URL).
     pub async fn websocket(url: &str) -> Result<Self, Error> {
-        let (ws, _response) = tokio_tungstenite::connect_async(url)
-            .await
-            .map_err(|e| Error::Connection(format!("failed to connect to {url}: {e}")))?;
+        // A history snapshot is one text frame, so the frame bound must match
+        // the 64MB message bound the TCP reader enforces. Tungstenite defaults
+        // to 16MB, which silently closed the admin client on image-heavy
+        // sessions (#22).
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_LINE_BYTES))
+            .max_frame_size(Some(MAX_LINE_BYTES));
+        let (ws, _response) =
+            tokio_tungstenite::connect_async_with_config(url, Some(config), false)
+                .await
+                .map_err(|e| Error::Connection(format!("failed to connect to {url}: {e}")))?;
         let (sink, source) = ws.split();
         Ok(Self {
             sink: ConnSink::Ws(sink),

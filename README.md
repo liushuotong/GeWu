@@ -110,6 +110,23 @@ turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 
+### Least-privilege sessions
+
+An `ask` may declare the tools its session is allowed to use, so a harness can
+run a built-in profile (`build`, `plan`, ...) with a strict subset instead of
+the profile's full set:
+
+```json
+{"id": 1, "op": "ask", "prompt": "Summarize the notes",
+ "tools": ["read_file", "grep", "bash"]}
+```
+
+The list binds on the session's first ask and is stored with the session, so it
+survives restarts, reconnects and profile switches. `list_tools` returns exactly
+the bound set, plus an `unavailable` list naming declared tools the profile could
+not offer (for example `skill` when no skills are loaded). Asking the same
+session for a different set is rejected rather than silently widening it.
+
 ### YAML workflows
 
 Write, review and share agent workflows as readable YAML—or ask the Build agent

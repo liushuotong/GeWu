@@ -88,6 +88,13 @@ pub enum Op {
     /// Run an agent turn with the given prompt; events stream back.
     Ask {
         prompt: String,
+        /// Declared tool allowlist, bound on the session's first ask.
+        ///
+        /// Built-in profiles expose a fixed tool set; this lets a harness
+        /// running one of them ask for a strict subset. Names the profile
+        /// cannot offer are reported back through `list_tools` rather than
+        /// silently ignored, and a bound session rejects a different list.
+        tools: Option<Vec<String>>,
     },
     /// Answer a pending `question` tool call. `answers` holds one label list
     /// per question, in the order the questions were asked.
@@ -462,9 +469,12 @@ impl Serialize for ClientRequest {
                 map.serialize_entry("op", "remember_workspace")?;
                 map.serialize_entry("path", path)?;
             }
-            Op::Ask { prompt } => {
+            Op::Ask { prompt, tools } => {
                 map.serialize_entry("op", "ask")?;
                 map.serialize_entry("prompt", prompt)?;
+                if let Some(tools) = tools {
+                    map.serialize_entry("tools", tools)?;
+                }
                 if !self.attachments.is_empty() {
                     map.serialize_entry("attachments", &self.attachments)?;
                 }
@@ -610,12 +620,25 @@ impl ClientRequest {
             id: id.into(),
             op: Op::Ask {
                 prompt: prompt.into(),
+                tools: None,
             },
             session_id: None,
             agent: None,
             workspace: None,
             attachments: Vec::new(),
         }
+    }
+
+    /// Build an `ask` that binds a declared tool allowlist to the session.
+    ///
+    /// The list is applied when the session is created (built-in profiles
+    /// otherwise expose their full set) and a later ask that requests a
+    /// different list for the same session is rejected.
+    pub fn with_tools(mut self, tools: Vec<String>) -> Self {
+        if let Op::Ask { tools: slot, .. } = &mut self.op {
+            *slot = Some(tools);
+        }
+        self
     }
 
     /// Build an `ask` request with file attachments.
@@ -919,6 +942,39 @@ fn parse_attachments(value: Option<&Value>) -> Result<Vec<AskAttachment>, Reques
     Ok(attachments)
 }
 
+/// Parses an optional declared tool allowlist.
+///
+/// Absent means "no restriction" (the profile's full set), so an empty array
+/// is rejected: a session with no tools at all has no way to answer, and the
+/// difference between "omitted" and "empty" is too easy to get wrong silently.
+fn parse_tool_names(value: Option<&Value>) -> Result<Option<Vec<String>>, RequestError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| RequestError::Invalid("tools must be an array of names".into()))?;
+    if entries.is_empty() {
+        return Err(RequestError::Invalid(
+            "tools must list at least one tool name".into(),
+        ));
+    }
+    let mut tools = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry
+            .as_str()
+            .ok_or_else(|| RequestError::Invalid("each tool must be a name string".into()))?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(RequestError::Invalid("tool names must not be empty".into()));
+        }
+        if !tools.iter().any(|tool: &String| tool == name) {
+            tools.push(name.to_string());
+        }
+    }
+    Ok(Some(tools))
+}
+
 /// Parse one client message (a JSON object) into a [`ClientRequest`].
 pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
     let value: Value = serde_json::from_str(line)
@@ -1045,7 +1101,8 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 })?
                 .to_string();
             attachments = parse_attachments(obj.get("attachments"))?;
-            Op::Ask { prompt }
+            let tools = parse_tool_names(obj.get("tools"))?;
+            Op::Ask { prompt, tools }
         }
         "question_reply" => {
             let request_id = obj
@@ -1670,6 +1727,13 @@ pub enum ServerMessage {
         id: Value,
         /// Names of the tools available to the agent.
         tools: Vec<String>,
+        /// Declared names the profile could not offer.
+        ///
+        /// Only present when the session bound a tool allowlist, and never
+        /// folded into `tools`: a harness must be able to tell an enforced
+        /// restriction from one that silently dropped a name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unavailable: Option<Vec<String>>,
     },
     /// One level of visible working-directory entries.
     Files {
@@ -2159,7 +2223,8 @@ mod tests {
         assert_eq!(
             req.op,
             Op::Ask {
-                prompt: "hi".to_string()
+                prompt: "hi".to_string(),
+                tools: None,
             }
         );
         assert_eq!(req.session_id, None);
@@ -2167,6 +2232,23 @@ mod tests {
         // A frame without attachments (every client predating the field)
         // parses with an empty list.
         assert_eq!(req.attachments, Vec::new());
+    }
+
+    #[test]
+    fn ask_declared_tools_round_trip() {
+        let request = ClientRequest::ask(7, "run the task")
+            .with_tools(vec!["read_file".to_string(), "bash".to_string()]);
+        let line = request.to_line();
+        assert!(line.contains(r#""tools":["read_file","bash"]"#), "{line}");
+        assert_eq!(parse_request(&line).unwrap(), request);
+
+        // Absent means "no restriction"; an empty or malformed list is a
+        // client error rather than a silently tool-less session.
+        let parsed = parse_request(r#"{"id":1,"op":"ask","prompt":"hi"}"#).unwrap();
+        assert!(matches!(parsed.op, Op::Ask { tools: None, .. }));
+        assert!(parse_request(r#"{"id":1,"op":"ask","prompt":"hi","tools":[]}"#).is_err());
+        assert!(parse_request(r#"{"id":1,"op":"ask","prompt":"hi","tools":"bash"}"#).is_err());
+        assert!(parse_request(r#"{"id":1,"op":"ask","prompt":"hi","tools":[7]}"#).is_err());
     }
 
     #[test]

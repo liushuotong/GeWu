@@ -1749,18 +1749,12 @@ impl GuiSession {
                         .send_error(sender, "wait for the current turn to finish")
                         .await;
                 }
-                let turn = if let Some(index) = block {
-                    if !matches!(tab_state.model.blocks.get(index), Some(Block::User(_))) {
-                        return self.send_error(sender, "not a user message").await;
-                    }
-                    Some(
-                        tab_state.model.blocks[..index]
-                            .iter()
-                            .filter(|b| matches!(b, Block::User(_)))
-                            .count(),
-                    )
-                } else {
-                    None
+                let turn = match block {
+                    Some(index) => match user_turn_index(&tab_state.model.blocks, index) {
+                        Some(turn) => Some(turn),
+                        None => return self.send_error(sender, "not a user message").await,
+                    },
+                    None => None,
                 };
                 let session_id = tab_state.model.session_id.clone();
                 if session_id.is_none() {
@@ -3333,6 +3327,27 @@ fn is_html_path(path: &str) -> bool {
     lower.ends_with(".html") || lower.ends_with(".htm")
 }
 
+/// Zero-based user-turn index of the prompt rendered at `index`.
+///
+/// Both `User` and `UserMedia` blocks are prompts: the server stores one
+/// `Message::User` per prompt whether or not it carries attachments, so a
+/// prompt with a file or image must count in the index or a later revert
+/// silently truncates an earlier turn (#44).
+fn user_turn_index(blocks: &[Block], index: usize) -> Option<usize> {
+    if !matches!(
+        blocks.get(index),
+        Some(Block::User(_) | Block::UserMedia { .. })
+    ) {
+        return None;
+    }
+    Some(
+        blocks[..index]
+            .iter()
+            .filter(|block| matches!(block, Block::User(_) | Block::UserMedia { .. }))
+            .count(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3345,6 +3360,26 @@ mod tests {
         assert!(!is_html_path("src/main.rs"));
         assert!(!is_html_path("docs/a.html.bak"));
         assert!(!is_html_path("html"));
+    }
+
+    #[test]
+    fn user_turn_index_counts_prompts_with_attachments() {
+        let blocks = vec![
+            Block::User("first".into()),
+            Block::UserMedia {
+                text: "look at this".into(),
+                media: Vec::new(),
+            },
+            Block::Assistant("answer".into()),
+            Block::User("second".into()),
+        ];
+        // Text prompts and media prompts both take exactly one turn slot.
+        assert_eq!(user_turn_index(&blocks, 0), Some(0));
+        assert_eq!(user_turn_index(&blocks, 1), Some(1));
+        assert_eq!(user_turn_index(&blocks, 3), Some(2));
+        // Non-prompt blocks are not revert points.
+        assert_eq!(user_turn_index(&blocks, 2), None);
+        assert_eq!(user_turn_index(&blocks, 9), None);
     }
 
     #[test]
