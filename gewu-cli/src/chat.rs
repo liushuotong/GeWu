@@ -349,6 +349,7 @@ impl Chat {
             used_tokens,
             context_limit,
             provider,
+            ..
         } = &event
             && *context_limit > 0
         {
@@ -842,6 +843,7 @@ mod tests {
                 used_tokens,
                 context_limit: 100_000,
                 provider: None,
+                measured: false,
             });
             assert_eq!(chat.context, Some((used_tokens, 100_000)));
         }

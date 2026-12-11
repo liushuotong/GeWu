@@ -344,9 +344,13 @@ impl OpenAIProvider {
         msg: &Message,
     ) -> Result<Vec<ChatCompletionRequestMessage>, Box<dyn Error + Send + Sync>> {
         match msg {
-            Message::Compaction { summary, recent } => self.convert_message(
-                &gewu_core::compaction::build_checkpoint_message(summary, recent),
-            ),
+            Message::Compaction {
+                summary,
+                recent,
+                media,
+            } => self.convert_message(&gewu_core::compaction::build_checkpoint_message(
+                summary, recent, media,
+            )),
             Message::System { content } => {
                 let m = ChatCompletionRequestSystemMessageArgs::default()
                     .content(content.clone())
@@ -1087,9 +1091,13 @@ impl AnthropicProvider {
         msg: &Message,
     ) -> Result<Vec<AnthropicMessage>, Box<dyn Error + Send + Sync>> {
         match msg {
-            Message::Compaction { summary, recent } => self.convert_message(
-                &gewu_core::compaction::build_checkpoint_message(summary, recent),
-            ),
+            Message::Compaction {
+                summary,
+                recent,
+                media,
+            } => self.convert_message(&gewu_core::compaction::build_checkpoint_message(
+                summary, recent, media,
+            )),
             Message::System { content: _ } => Ok(vec![]),
             Message::User { content } => {
                 let blocks: Vec<ContentBlock> = content
@@ -1713,6 +1721,7 @@ mod tests {
                 &[
                     restored.clone(),
                     Message::Tool {
+                        execution_link: None,
                         invocation_id: None,
                         tool_call_id: "call-1".into(),
                         tool_name: Some("read".into()),
@@ -1810,6 +1819,7 @@ mod tests {
                 &[
                     restored.clone(),
                     Message::Tool {
+                        execution_link: None,
                         invocation_id: None,
                         tool_call_id: "call-1".into(),
                         tool_name: Some("read".into()),
@@ -1942,6 +1952,7 @@ mod tests {
         // flushes deferred media after the run of tool messages ends.
         let provider = OpenAIProvider::new("test-key", "gpt-4");
         let msg = Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "call_1".to_string(),
             tool_name: Some("read_file".to_string()),
@@ -1969,6 +1980,7 @@ mod tests {
         // Through build_typed, two adjacent tool messages with media must
         // keep their tool messages contiguous, with media flushed after.
         let tool2 = Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "call_2".to_string(),
             tool_name: Some("read_file".to_string()),
@@ -2197,13 +2209,19 @@ mod tests {
     fn convert_message_tool_simple() {
         let provider = OpenAIProvider::new("test-key", "gpt-4");
         let msg = Message::Tool {
-            invocation_id: None,
+            execution_link: Some(gewu_core::types::ExecutionLink::BashJob(
+                "host-job-only".into(),
+            )),
+            invocation_id: Some("host-invocation-only".into()),
             tool_call_id: "call_1".to_string(),
             tool_name: Some("get_weather".to_string()),
             content: "{\"temp\":72}".to_string(),
             media: vec![],
         };
         let converted = provider.convert_message(&msg).expect("convert success");
+        let wire = serde_json::to_string(&converted).unwrap();
+        assert!(!wire.contains("host-job-only"));
+        assert!(!wire.contains("host-invocation-only"));
         assert_eq!(converted.len(), 1);
         match &converted[0] {
             ChatCompletionRequestMessage::Tool(tm) => {
@@ -2285,6 +2303,7 @@ mod tests {
     fn anthropic_convert_message_tool_result() {
         let provider = AnthropicProvider::new("test-key", "claude-3-5-sonnet");
         let msg = Message::Tool {
+            execution_link: None,
             invocation_id: None,
             tool_call_id: "toolu_1".to_string(),
             tool_name: Some("websearch".to_string()),

@@ -259,6 +259,7 @@ mod tests {
         let history = [
             restored.clone(),
             Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id: "call_1".into(),
                 tool_name: Some("read".into()),
@@ -691,9 +692,13 @@ impl LlmProvider for OpenAIProvider {
         let mut instructions = Vec::new();
         for message in messages {
             match message {
-                Message::Compaction { summary, recent } => {
+                Message::Compaction {
+                    summary,
+                    recent,
+                    media,
+                } => {
                     let checkpoint =
-                        gewu_core::compaction::build_checkpoint_message(summary, recent);
+                        gewu_core::compaction::build_checkpoint_message(summary, recent, media);
                     if let Message::User { content: parts } = checkpoint {
                         input.push(json!({"role":"user", "content":content(&parts)?}));
                     }

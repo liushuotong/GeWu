@@ -409,6 +409,130 @@ async fn test_parallel_tool_calls_run_concurrently_in_call_order() {
     assert_eq!(tool_outputs, vec!["result-1", "result-2", "result-3"]);
 }
 
+struct PanicOnWorkerName {
+    caller: Option<tokio::task::Id>,
+}
+
+#[async_trait]
+impl Tool for PanicOnWorkerName {
+    fn name(&self) -> &str {
+        assert_eq!(
+            tokio::task::try_id(),
+            self.caller,
+            "simulated worker failure"
+        );
+        "panic_on_worker_name"
+    }
+
+    fn description(&self) -> &str {
+        "Fails before the tool executes"
+    }
+
+    fn schema(&self) -> schemars::schema::RootSchema {
+        schemars::schema_for!(Value)
+    }
+
+    async fn execute(
+        &self,
+        _args: Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn failed_tool_task_join_records_the_missing_result_and_continues() {
+    let tool_calls = [("failed", "panic_on_worker_name"), ("success", "mock_tool")]
+        .into_iter()
+        .map(|(id, name)| ToolCall {
+            id: id.into(),
+            r#type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+        })
+        .collect();
+    let llm = Arc::new(MockLlm {
+        responses: Arc::new(Mutex::new(vec![
+            Message::Assistant {
+                content: None,
+                reasoning: None,
+                reasoning_ms: None,
+                replay: None,
+                tool_calls: Some(tool_calls),
+            },
+            Message::Assistant {
+                content: Some("done".into()),
+                reasoning: None,
+                reasoning_ms: None,
+                replay: None,
+                tool_calls: None,
+            },
+        ])),
+    });
+    let mut agent = AgentBuilder::default()
+        .llm(llm)
+        .with_tools(vec![
+            Arc::new(PanicOnWorkerName {
+                caller: tokio::task::try_id(),
+            }),
+            Arc::new(MockTool),
+        ])
+        .build()
+        .unwrap();
+
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        agent.ask("Run two tools").collect::<Vec<_>>(),
+    )
+    .await
+    .expect("tool batch did not settle");
+    let events: Vec<_> = events.into_iter().map(|event| event.unwrap()).collect();
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolStart { invocation_id, .. } => invocation_id.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let finished: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolFinish { invocation_id, .. } => invocation_id.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started, finished);
+    assert!(matches!(events.last(), Some(AgentEvent::Finish { response }) if response == "done"));
+
+    let results: Vec<_> = agent
+        .memory
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                invocation_id,
+                content,
+                ..
+            } => Some((
+                tool_call_id.as_str(),
+                invocation_id.as_deref(),
+                content.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "failed");
+    assert_eq!(results[0].1, Some(started[0]));
+    assert!(results[0].2.contains("execution task failed"));
+    assert_eq!(results[1], ("success", Some(started[1]), "Tool output"));
+}
+
 /// Malformed calls (invalid JSON arguments, empty tool name) must still get a
 /// tool message in history — an assistant turn with unanswered tool_calls is
 /// rejected by strict providers — and the loop must continue to a final

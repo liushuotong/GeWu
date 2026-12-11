@@ -259,6 +259,7 @@ fn test_message_assistant_with_tool_calls() {
 #[test]
 fn test_message_tool() {
     let msg = Message::Tool {
+        execution_link: None,
         invocation_id: None,
         tool_call_id: "call_123".to_string(),
         tool_name: Some("read_file".to_string()),
@@ -425,12 +426,14 @@ fn test_agent_event_usage_round_trip() {
             output_tokens: 500,
             reasoning_tokens: 120,
         }),
+        measured: true,
     };
 
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["type"], "usage");
     assert_eq!(json["used_tokens"], 34_000);
     assert_eq!(json["context_limit"], 128_000);
+    assert_eq!(json["measured"], true);
     // Provider usage serializes inline (not skipped) when present.
     assert_eq!(json["provider"]["cached_tokens"], 30_000);
 
@@ -448,6 +451,7 @@ fn test_agent_event_usage_round_trip() {
             used_tokens: 10,
             context_limit: 100,
             provider: None,
+            measured: false,
         }
     );
     let encoded = serde_json::to_string(&legacy).unwrap();
@@ -498,4 +502,22 @@ async fn progress_sink_redacts_direct_and_raw_events() {
             other => panic!("unexpected event: {other:?}"),
         }
     }
+}
+#[test]
+fn tool_execution_links_are_optional_in_saved_history() {
+    let mut legacy =
+        serde_json::json!({"role":"tool","tool_call_id":"provider-call","content":"done"});
+    let message: gewu_core::types::Message = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(
+        serde_json::to_value(message)
+            .unwrap()
+            .get("execution_link")
+            .is_none()
+    );
+    legacy["execution_link"] = serde_json::json!({"kind":"bash_job","id":"owned-job"});
+    let message: gewu_core::types::Message = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        serde_json::to_value(message).unwrap()["execution_link"],
+        serde_json::json!({"kind":"bash_job","id":"owned-job"})
+    );
 }

@@ -204,8 +204,10 @@ always available; add named roots in `config.jsonc`:
 Relative paths resolve against the startup directory. In the web UI, pick a
 root in the FILES panel (`ROOT`), use `＋` to browse and add any directory on
 the server host at runtime, or choose a workdir when creating a session from
-the left sidebar. Each session remembers its root across restarts; switching
-is rejected while a turn is running.
+the left sidebar. Each session remembers its root across restarts, and
+directories opened from the picker stay in it for later launches (entries
+whose directory has disappeared are dropped). Switching is rejected while a
+turn is running.
 
 Agent state is stored in `~/.gewu/gewu.db` (override with `--db-path`).
 
@@ -257,5 +259,8 @@ npm --prefix gewu-gui/tests/browser test
 This runs workspace tests, adapter contracts and fixture browser tests. Release
 packers and isolated-install acceptance live in the Marketplace repository.
 The disposable test HOME keeps personal plugin installations out of the fixtures.
+The browser suite runs four journeys in parallel (each owns a temp HOME,
+database and ephemeral ports); set `PLAYWRIGHT_WORKERS` to change the count and
+`GEWU_TEST_TIMING=1` to print per-fixture startup costs.
 Real application packages and native runtimes use the separate
 [application gate](docs/plugins/compatibility.md).

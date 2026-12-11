@@ -42,7 +42,8 @@
 //! }
 //! ```
 
-use crate::types::{Message, ProviderEvent, TokenUsage, ToolContext, ToolResult};
+pub use crate::session_state::SessionStateStore;
+use crate::types::{ContentPart, Message, ProviderEvent, TokenUsage, ToolContext, ToolResult};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
@@ -471,11 +472,32 @@ pub trait Memory: Send + Sync {
     /// Adds a message to the conversation history.
     async fn add_message(&mut self, message: Message);
 
+    /// Checked append for deliveries that must not be acknowledged on failure.
+    /// Persistent backends must override this to report durable write errors.
+    async fn try_add_message(&mut self, message: Message) -> anyhow::Result<()> {
+        let len = self.messages().len();
+        self.add_message(message.clone()).await;
+        anyhow::ensure!(
+            self.messages().len() == len + 1 && self.messages().last() == Some(&message),
+            "memory did not append the message"
+        );
+        Ok(())
+    }
+
     /// Persist a completed checkpoint before activating its context boundary.
     /// Backends that can fail writes must override this and propagate errors.
-    async fn add_checkpoint(&mut self, summary: String, recent: String) -> anyhow::Result<()> {
-        self.add_message(Message::Compaction { summary, recent })
-            .await;
+    async fn add_checkpoint(
+        &mut self,
+        summary: String,
+        recent: String,
+        media: Vec<ContentPart>,
+    ) -> anyhow::Result<()> {
+        self.add_message(Message::Compaction {
+            summary,
+            recent,
+            media,
+        })
+        .await;
         Ok(())
     }
 
@@ -511,23 +533,4 @@ impl Memory for Vec<Message> {
     async fn replace(&mut self, messages: Vec<Message>) {
         *self = messages;
     }
-}
-
-/// Persists small per-session JSON values keyed by tool-chosen keys.
-///
-/// This is the seam for per-session tool state (todo lists, reminders,
-/// scratchpads, ...): tools stay stateless and access their state through
-/// [`ToolContext::session_state`](crate::types::ToolContext), while the
-/// backing store decides where the values live (in memory, SQLite, ...).
-///
-/// Values are JSON-encoded strings; the typed accessors on
-/// [`SessionState`](crate::types::SessionState) handle (de)serialization, so
-/// tool state types must implement `serde::Serialize`/`Deserialize`.
-#[async_trait]
-pub trait SessionStateStore: Send + Sync {
-    /// Loads the value stored for `key` in `session_id`, if any.
-    async fn load(&self, session_id: &str, key: &str) -> anyhow::Result<Option<String>>;
-
-    /// Stores `value` for `key` in `session_id`, replacing any previous value.
-    async fn save(&self, session_id: &str, key: &str, value: String) -> anyhow::Result<()>;
 }

@@ -39,3 +39,9 @@ let agent = Agent::builder()
 Standalone helpers work directly on the pool: `list_sessions` (newest first),
 `load_session` (one session's messages), and `delete_session` (remove a
 session's stored messages, returning the number of rows removed).
+
+### Workspace roots
+
+`remember_workspace` records a runtime directory for the workspace picker,
+`known_workspaces` lists them oldest first, and `forget_workspace` drops one
+(for example after its directory disappears).

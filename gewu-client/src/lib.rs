@@ -72,8 +72,10 @@ pub struct ServerInfo {
 /// The session's context usage against the agent's context window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
-    /// Estimated tokens in the conversation (the same estimate compaction
-    /// uses); `0` when the server has no session to measure.
+    /// Tokens the conversation occupies: the provider-reported prompt size
+    /// of the last request plus an estimate of everything added since, or a
+    /// local estimate when nothing was measured yet (see [`Usage::measured`]);
+    /// `0` when the server has no session to measure.
     pub used_tokens: u64,
     /// The agent's context window in tokens; `0` when unknown.
     pub context_limit: u64,
@@ -87,6 +89,9 @@ pub struct Usage {
     /// provider reports usage; from it, `TokenUsage::cache_hit_rate_percent`
     /// gives the session cache-hit rate.
     pub provider_usage: Option<TokenUsage>,
+    /// Whether `used_tokens` is anchored to a provider-reported prompt size.
+    /// `false` means a local character-based estimate.
+    pub measured: bool,
 }
 
 /// Errors produced by the client.
@@ -135,6 +140,189 @@ pub struct AskBuilder<'a> {
 }
 
 impl Client {
+    /// Task control uses ordinary correlated requests, never the active ask slot.
+    pub async fn task(
+        &self,
+        owner: &str,
+        action: gewu_protocol::TaskAction,
+    ) -> Result<gewu_protocol::TaskReply> {
+        match self
+            .request(ClientRequest::task(
+                self.next_correlation_id(),
+                owner,
+                action,
+            ))
+            .await?
+        {
+            ServerMessage::Task { result, .. } => Ok(result),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "task")),
+        }
+    }
+
+    /// Admit one input. Reuse input_id with the identical payload after a lost reply.
+    pub async fn submit_task(
+        &self,
+        owner: &str,
+        input_id: &str,
+        request: gewu_protocol::TaskRequest,
+    ) -> Result<gewu_protocol::TaskReceipt> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Submit {
+                    input_id: input_id.into(),
+                    request,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Receipt(receipt) if receipt.input_id == input_id => {
+                Ok(receipt)
+            }
+            _ => Err(Error::Protocol("expected this task input's receipt".into())),
+        }
+    }
+
+    /// Wait only for the period covering this input. Timeout/drop does not cancel it.
+    pub async fn wait_task(
+        &self,
+        owner: &str,
+        receipt: &gewu_protocol::TaskReceipt,
+        timeout_ms: u64,
+    ) -> Result<gewu_protocol::TaskReport> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Wait {
+                    receipt: receipt.clone(),
+                    timeout_ms,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Report(report)
+                if report.owner_session_id == owner
+                    && report.task_id == receipt.task_id
+                    && report.input_ids.contains(&receipt.input_id) =>
+            {
+                Ok(report)
+            }
+            _ => Err(Error::Protocol(
+                "report does not cover this task input".into(),
+            )),
+        }
+    }
+
+    pub async fn task_status(
+        &self,
+        owner: &str,
+        task_id: &str,
+        input_id: Option<String>,
+    ) -> Result<gewu_protocol::TaskStatus> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Status {
+                    task_id: task_id.into(),
+                    input_id,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Status(status) if status.task_id == task_id => Ok(status),
+            _ => Err(Error::Protocol("expected this task's status".into())),
+        }
+    }
+
+    pub async fn cancel_task(
+        &self,
+        owner: &str,
+        task_id: &str,
+    ) -> Result<gewu_protocol::TaskStatus> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::Cancel {
+                    task_id: task_id.into(),
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Status(status) if status.task_id == task_id => Ok(status),
+            _ => Err(Error::Protocol(
+                "expected this task's cancellation status".into(),
+            )),
+        }
+    }
+
+    pub async fn read_task_report(
+        &self,
+        owner: &str,
+        task_id: &str,
+        report_id: &str,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<gewu_protocol::TaskReportPage> {
+        match self
+            .task(
+                owner,
+                gewu_protocol::TaskAction::ReadReport {
+                    task_id: task_id.into(),
+                    report_id: report_id.into(),
+                    cursor,
+                    limit,
+                },
+            )
+            .await?
+        {
+            gewu_protocol::TaskReply::Page(page)
+                if page.report.task_id == task_id && page.report.report_id == report_id =>
+            {
+                Ok(page)
+            }
+            _ => Err(Error::Protocol("expected this task's report page".into())),
+        }
+    }
+
+    pub async fn detach_bash(
+        &self,
+        owner: &str,
+        invocation_id: &str,
+    ) -> Result<gewu_protocol::BashDetachResult> {
+        let request = ClientRequest::detach_bash(self.next_correlation_id(), owner, invocation_id);
+        match self.request(request).await? {
+            ServerMessage::BashDetached { result, .. } if result.invocation_id == invocation_id => {
+                Ok(result)
+            }
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "bash_detached")),
+        }
+    }
+
+    pub async fn observe(
+        &self,
+        owner: &str,
+        query: gewu_protocol::Observation,
+    ) -> Result<serde_json::Value> {
+        let request = ClientRequest::observe(self.next_correlation_id(), owner, query);
+        match self.request(request).await? {
+            ServerMessage::Observation { result, .. } => Ok(result),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "observation")),
+        }
+    }
+
+    pub async fn list_bash_jobs(&self, owner: &str) -> Result<Vec<gewu_protocol::BashJobSummary>> {
+        let request = ClientRequest::list_bash_jobs(self.next_correlation_id(), owner);
+        match self.request(request).await? {
+            ServerMessage::BashJobs {
+                session_id, jobs, ..
+            } if session_id == owner => Ok(jobs),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "bash_jobs")),
+        }
+    }
     pub async fn workflow(
         &self,
         workspace: impl Into<String>,
@@ -156,6 +344,22 @@ impl Client {
     /// Observe this session across turn boundaries until the connection closes.
     pub async fn watch_session(&self, session_id: impl Into<String>) -> Result<AskStream> {
         let request = ClientRequest::subscribe_session(self.next_correlation_id(), session_id);
+        self.watch(request).await
+    }
+
+    /// Observe one owned child on a dedicated connection; never replaces a parent watch.
+    pub async fn watch_task(&self, owner: &str, task_id: &str) -> Result<AskStream> {
+        self.watch(ClientRequest::task(
+            self.next_correlation_id(),
+            owner,
+            gewu_protocol::TaskAction::Subscribe {
+                task_id: task_id.into(),
+            },
+        ))
+        .await
+    }
+
+    async fn watch(&self, request: ClientRequest) -> Result<AskStream> {
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(Command::Subscribe {
@@ -336,6 +540,35 @@ impl Client {
         self.request(request).await.map(|_| ())
     }
 
+    /// Stop a session without attaching a transcript or changing this connection's view.
+    pub async fn interrupt_session(&self, session_id: &str) -> Result<()> {
+        match self
+            .request(ClientRequest::interrupt(self.next_correlation_id()).with_session(session_id))
+            .await?
+        {
+            ServerMessage::Interrupted { .. } => Ok(()),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "interrupted")),
+        }
+    }
+
+    /// Release a session's running work (its turn, owned child tasks and
+    /// managed commands) without deleting its stored history, so a later view
+    /// can reopen it and delegate again.
+    pub async fn close_session(&self, session_id: &str) -> Result<()> {
+        match self
+            .request(ClientRequest::close_session(
+                self.next_correlation_id(),
+                session_id,
+            ))
+            .await?
+        {
+            ServerMessage::Interrupted { .. } => Ok(()),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "interrupted")),
+        }
+    }
+
     /// Inject a steering message into this connection's running ask.
     ///
     /// The message joins the conversation at the agent's next round
@@ -458,6 +691,32 @@ impl Client {
         match self.request(request).await? {
             ServerMessage::Agents { agents, .. } => Ok(agents),
             other => Err(unexpected(other, "agents")),
+        }
+    }
+
+    /// Save a display name without changing the session's history or identity.
+    pub async fn rename_session(&self, session_id: &str, name: String) -> Result<String> {
+        let mut request = ClientRequest::get_session(self.next_correlation_id(), session_id);
+        request.op = gewu_protocol::Op::RenameSession { name };
+        match self.request(request).await? {
+            ServerMessage::SessionRenamed { title, .. } => Ok(title),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "session_renamed")),
+        }
+    }
+
+    pub async fn rename_workspace(
+        &self,
+        workspace: &str,
+        name: String,
+    ) -> Result<WorkspaceSummary> {
+        let mut request = ClientRequest::list_sessions(self.next_correlation_id());
+        request.op = gewu_protocol::Op::RenameWorkspace { name };
+        request.workspace = Some(workspace.into());
+        match self.request(request).await? {
+            ServerMessage::WorkspaceRenamed { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_renamed")),
         }
     }
 
@@ -646,6 +905,17 @@ impl Client {
         }
     }
 
+    /// Record a directory for future workspace pickers without touching any
+    /// session.
+    pub async fn remember_workspace(&self, path: impl Into<String>) -> Result<WorkspaceSummary> {
+        let request = ClientRequest::remember_workspace(self.next_correlation_id(), path);
+        match self.request(request).await? {
+            ServerMessage::WorkspaceRemembered { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_remembered")),
+        }
+    }
+
     /// The session's context usage against the agent's context window.
     ///
     /// Pass the session id to have the server create/load that session before
@@ -663,12 +933,14 @@ impl Client {
                 context_limit,
                 busy,
                 provider_usage,
+                measured,
                 ..
             } => Ok(Usage {
                 used_tokens,
                 context_limit,
                 busy,
                 provider_usage,
+                measured,
             }),
             other => Err(unexpected(other, "usage")),
         }

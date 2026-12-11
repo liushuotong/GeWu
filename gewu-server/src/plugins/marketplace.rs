@@ -550,9 +550,10 @@ fn available_bytes(root: &Path) -> std::io::Result<u64> {
         return Err(std::io::Error::last_os_error());
     }
     let info = unsafe { info.assume_init() };
-    Ok(info
+    let bytes = info
         .f_bavail
-        .saturating_mul(info.f_frsize as libc::fsblkcnt_t) as u64)
+        .saturating_mul(info.f_frsize as libc::fsblkcnt_t);
+    Ok(bytes as _)
 }
 
 fn cache_error(error: impl fmt::Display) -> MarketplaceError {

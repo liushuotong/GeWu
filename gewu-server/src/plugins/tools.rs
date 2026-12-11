@@ -306,10 +306,10 @@ impl PluginHost {
                 .await
                 .unwrap_or_default();
             // Resource-scoped tools are selected explicitly through the gateway.
-            if instance.package.manifest.scope != Scope::Workspace {
-                if instance.package.manifest.scope != Scope::Session {
-                    continue;
-                }
+            if instance.package.manifest.scope != Scope::Workspace
+                && instance.package.manifest.scope != Scope::Session
+            {
+                continue;
             }
             for definition in instance.definitions().filter(|t| t.expose_to_agent) {
                 if !group_enabled(&state, &definition.group) {
@@ -712,7 +712,7 @@ async fn invoke(
         .ok_or_else(|| anyhow::anyhow!("missing workspace context"))?
         .canonicalize()?;
     anyhow::ensure!(
-        root == PathBuf::from(&instance.activation.workspace_root),
+        root.as_path() == std::path::Path::new(&instance.activation.workspace_root),
         "cross-workspace plugin tool call"
     );
     let args = args
@@ -741,8 +741,10 @@ async fn invoke(
         args,
         context,
         Some(tx),
-        true,
-        false,
+        invocation::InvocationOptions {
+            agent: true,
+            private: false,
+        },
     );
     tokio::pin!(work);
     let output = loop {

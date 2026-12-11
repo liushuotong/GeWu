@@ -298,10 +298,11 @@ impl PluginHost {
                 service_origins: Default::default(),
                 sources: Default::default(),
             });
-        if !entries.contains_key(id) && self.persist {
-            if let Some(enabled) = self.enabled_overrides().get(id) {
-                entry.enabled = *enabled;
-            }
+        if !entries.contains_key(id)
+            && self.persist
+            && let Some(enabled) = self.enabled_overrides().get(id)
+        {
+            entry.enabled = *enabled;
         }
         let loaded = (|| -> Result<_> {
             let generation = plugin_state
@@ -689,10 +690,10 @@ impl PluginHost {
                 !instance.adapter.is_closed(),
                 "adapter disconnected; close the instance before reopening"
             );
-            if meta.manifest.scope == Scope::Resource {
-                if let Some(session) = session_key.as_deref() {
-                    self.attach_resource(instance, session);
-                }
+            if meta.manifest.scope == Scope::Resource
+                && let Some(session) = session_key.as_deref()
+            {
+                self.attach_resource(instance, session);
             }
             return Ok(instance.clone());
         }
@@ -757,10 +758,10 @@ impl PluginHost {
             }
         };
         state.instance = Some(instance.clone());
-        if meta.manifest.scope == Scope::Resource {
-            if let Some(session) = session_key.as_deref() {
-                self.attach_resource(&instance, session);
-            }
+        if meta.manifest.scope == Scope::Resource
+            && let Some(session) = session_key.as_deref()
+        {
+            self.attach_resource(&instance, session);
         }
         Ok(instance)
     }

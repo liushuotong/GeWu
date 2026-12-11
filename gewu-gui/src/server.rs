@@ -6,6 +6,7 @@
 //! ticket-authorized HTML previews under `/preview`.
 //! When a token is configured, the first WebSocket frame must be
 //! `{"op":"auth","token":"…"}`.
+//! Then every client sends `{"op":"initialize","views":null}` (or saved views).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +27,7 @@ use tracing::{info, warn};
 
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
-use crate::protocol::{ClientMsg, ServerMsg};
+use crate::protocol::{ClientMsg, OpenViews, ServerMsg};
 use crate::session::GuiSession;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -67,6 +68,7 @@ const PREVIEW_CSP: &str =
 
 /// How long a client has to send its auth frame.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STARTUP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Shared state for every request.
 #[derive(Clone)]
@@ -106,8 +108,10 @@ pub fn router(state: AppState) -> Router {
     let middleware_state = state.clone();
     Router::new()
         .route("/", get(index))
-        .route("/app.js", get(app_js))
-        .route("/app.css", get(app_css))
+        .route("/app.js", get(|| js_module(APP_JS)))
+        .route("/app.css", get(|| stylesheet(APP_CSS)))
+        .route("/chat-ui/chat.js", get(|| js_module(gewu_chat_ui::JS)))
+        .route("/chat-ui/chat.css", get(|| stylesheet(gewu_chat_ui::CSS)))
         .route("/fonts/{name}", get(font))
         .route("/api/config", get(config))
         .route("/download/{ticket}", get(download).head(download_head))
@@ -175,25 +179,14 @@ async fn index(State(state): State<AppState>) -> impl IntoResponse {
         .into_response()
 }
 
-async fn app_js() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        APP_JS,
-    )
-}
-
-async fn app_css() -> impl IntoResponse {
+async fn stylesheet(source: &'static str) -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        APP_CSS,
+        source,
     )
 }
 
@@ -368,6 +361,28 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, chat: Option<Stri
         }
     }
 
+    let text = match timeout(AUTH_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => text,
+        _ => {
+            let _ = reject(&mut socket, "initialization timed out or disconnected").await;
+            return;
+        }
+    };
+    let views = match parse_startup(&text) {
+        Ok(views) => views,
+        Err(error) => {
+            let _ = send_json(
+                &mut socket,
+                &ServerMsg::Error {
+                    message: format!("Could not restore open views: {error}; using a default view"),
+                    key: None,
+                },
+            )
+            .await;
+            None
+        }
+    };
+
     match GuiSession::new(
         &state.endpoint,
         state.server_token.as_deref(),
@@ -375,6 +390,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, chat: Option<Stri
         state.updates.clone(),
         state.downloads.clone(),
         state.apps.clone(),
+        views,
     )
     .await
     {
@@ -396,6 +412,22 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, chat: Option<Stri
             let _ = socket.send(Message::Close(None)).await;
         }
     }
+}
+
+fn parse_startup(text: &str) -> anyhow::Result<Option<OpenViews>> {
+    anyhow::ensure!(text.len() <= MAX_STARTUP_BYTES, "startup exceeds 4 MiB");
+    let ClientMsg::Initialize { views } = serde_json::from_str(text)? else {
+        anyhow::bail!("expected initialize");
+    };
+    if let Some(views) = &views {
+        anyhow::ensure!(
+            views.tabs.len() <= crate::workspace::MAX_OPEN_VIEWS
+                && (views.active < views.tabs.len()
+                    || (views.tabs.is_empty() && views.active == 0)),
+            "invalid view count or selection"
+        );
+    }
+    Ok(views)
 }
 
 /// Enforce the shared token on the first frame. Returns whether the
@@ -499,6 +531,38 @@ mod tests {
         addr
     }
 
+    #[tokio::test]
+    async fn serves_shared_chat_assets() {
+        let addr = spawn_gui(test_state(None)).await;
+        let client = reqwest::Client::new();
+        for (path, mime, source) in [
+            (
+                "/chat-ui/chat.js",
+                "text/javascript; charset=utf-8",
+                gewu_chat_ui::JS,
+            ),
+            (
+                "/chat-ui/chat.css",
+                "text/css; charset=utf-8",
+                gewu_chat_ui::CSS,
+            ),
+        ] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            assert_eq!(response.text().await.unwrap(), source);
+        }
+    }
+
     /// A scripted upstream server that answers the ops the GUI uses.
     async fn spawn_fake_upstream() -> std::net::SocketAddr {
         spawn_recorded_fake_upstream().await.0
@@ -512,11 +576,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
+            let history = Arc::new(std::sync::Mutex::new(None));
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                tokio::spawn(handle_fake_connection(stream, tx.clone(), None, false));
+                tokio::spawn(handle_fake_connection(
+                    stream,
+                    tx.clone(),
+                    None,
+                    false,
+                    history.clone(),
+                ));
             }
         });
         (addr, rx)
@@ -559,12 +630,19 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let tracked = Arc::clone(&connections);
         tokio::spawn(async move {
+            let history = Arc::new(std::sync::Mutex::new(None));
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let tx = tx.clone();
-                let handle = tokio::spawn(handle_fake_connection(stream, tx, None, false));
+                let handle = tokio::spawn(handle_fake_connection(
+                    stream,
+                    tx,
+                    None,
+                    false,
+                    history.clone(),
+                ));
                 tracked
                     .lock()
                     .expect("connection list poisoned")
@@ -579,6 +657,7 @@ mod tests {
         ops: tokio::sync::mpsc::UnboundedSender<String>,
         records: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
         saved: bool,
+        history: Arc<std::sync::Mutex<Option<Value>>>,
     ) {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
@@ -626,12 +705,12 @@ mod tests {
             let replies: Vec<Value> = match op {
                 "subscribe_session" => vec![
                     json!({"type":"ready", "id":id, "request_id":"", "session_id":"sess-1", "agent":"build"}),
-                    json!({"type":"session_snapshot", "session_id":"sess-1", "messages":[{"role":"user", "content":[{"type":"text", "text":"run a tool"}]}], "frames":[
+                    history.lock().unwrap().clone().unwrap_or_else(|| json!({"type":"session_snapshot", "session_id":"sess-1", "messages":[{"role":"user", "content":[{"type":"text", "text":"run a tool"}]}], "frames":[
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"content_delta", "delta":"Working"}},
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"tool_start", "tool":"bash", "input":"seq 10"}},
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"tool_finish", "tool":"bash", "title":"seq 10", "output":"line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10"}},
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"content_delta", "delta":"hello world"}}
-                    ], "busy":false, "seq":4}),
+                    ], "busy":false, "seq":4})),
                 ],
                 "info" => vec![json!({
                     "type": "info", "id": id, "model": "fake-model", "provider": "fake",
@@ -695,12 +774,16 @@ mod tests {
                 "interrupt" => {
                     vec![json!({"type": "interrupted", "id": id, "request_id": "req-1"})]
                 }
+                "close_session" => {
+                    vec![json!({"type": "interrupted", "id": id, "request_id": "req-1"})]
+                }
                 "delete_session" => vec![
                     json!({"type":"error", "id":id, "error":"session deletion forbidden by test upstream"}),
                 ],
                 "ping" => vec![json!({"type": "pong", "id": id})],
                 "usage" => vec![json!({
                     "type": "usage", "id": id, "used_tokens": 1000, "context_limit": 10000,
+                    "measured": true,
                 })],
                 "ask" => {
                     let request_id = "req-1".to_string();
@@ -822,6 +905,24 @@ mod tests {
                         "type": "result", "id": null, "request_id": request_id,
                         "session_id": "sess-1", "response": "hello world",
                     }));
+                    // Replay the actual conversation, not a static unrelated tool card.
+                    let mut history = history.lock().unwrap();
+                    let snapshot = history.get_or_insert_with(|| json!({
+                        "type":"session_snapshot", "session_id":"sess-1",
+                        "messages":[], "frames":[], "busy":false, "seq":0,
+                    }));
+                    if snapshot["messages"].as_array().unwrap().is_empty() {
+                        snapshot["messages"] = json!([{"role":"user", "content":[{"type":"text", "text":prompt}]}]);
+                    } else {
+                        snapshot["frames"].as_array_mut().unwrap().push(json!({
+                            "type":"event", "id":null, "request_id":request_id,
+                            "event":{"type":"steered", "text":prompt},
+                        }));
+                    }
+                    snapshot["frames"].as_array_mut().unwrap().extend(
+                        replies.iter().filter(|reply| reply["type"] == "event").cloned(),
+                    );
+                    snapshot["seq"] = json!(snapshot["frames"].as_array().unwrap().len());
                     replies
                 }
                 _ => Vec::new(),
@@ -865,6 +966,23 @@ mod tests {
         }
     }
 
+    async fn connect_gui(
+        addr: std::net::SocketAddr,
+        views: Value,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        socket
+            .send(WsMessage::text(
+                json!({"op":"initialize","views":views}).to_string(),
+            ))
+            .await
+            .unwrap();
+        socket
+    }
+
     async fn next_json(
         ws: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -885,15 +1003,16 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let upstream = listener.local_addr().unwrap();
             tokio::spawn(async move {
+                let history = Arc::new(std::sync::Mutex::new(None));
                 while let Ok((stream, _)) = listener.accept().await {
-                    tokio::spawn(handle_fake_connection(stream, ops.clone(), Some(records.clone()), saved));
+                    tokio::spawn(handle_fake_connection(stream, ops.clone(), Some(records.clone()), saved, history.clone()));
                 }
             });
             let addr = spawn_gui(AppState {
                 endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port: upstream.port() },
                 ..test_state(None)
             }).await;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+            let mut ws = connect_gui(addr, Value::Null).await;
             let snapshot = next_json(&mut ws).await;
             assert_eq!(snapshot["type"], "snapshot");
             let mut tab = snapshot["active"].as_u64().unwrap();
@@ -1283,6 +1402,9 @@ mod tests {
         ws.send(WsMessage::text(r#"{"op":"auth","token":"secret"}"#))
             .await
             .unwrap();
+        ws.send(WsMessage::text(r#"{"op":"initialize","views":null}"#))
+            .await
+            .unwrap();
 
         // Passing auth must lead to a normal session snapshot.
         let value = next_json(&mut ws).await;
@@ -1305,9 +1427,7 @@ mod tests {
                 ..test_state(None)
             })
             .await;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-                .await
-                .unwrap();
+            let mut ws = connect_gui(addr, Value::Null).await;
             let initial = next_json(&mut ws).await["active"].as_u64().unwrap();
 
             // Bind the tab's upstream session so it has a cached client.
@@ -1380,9 +1500,7 @@ mod tests {
                 ..test_state(None)
             })
             .await;
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-                .await
-                .unwrap();
+            let mut ws = connect_gui(addr, Value::Null).await;
             let initial = next_json(&mut ws).await["active"].as_u64().unwrap();
             choose_test_workspace(&mut ws, initial).await;
             ws.send(WsMessage::text(
@@ -1407,7 +1525,7 @@ mod tests {
             loop {
                 let value = next_json(&mut ws).await;
                 assert_ne!(value["type"], "error");
-                if value["type"] == "tabs" {
+                if value["type"] == "tabs" && value["active"].as_u64() != Some(initial) {
                     assert_eq!(value["tabs"].as_array().unwrap().len(), 1);
                     assert_ne!(value["active"].as_u64().unwrap(), initial);
                     assert_eq!(value["tabs"][0]["workspace"], "");
@@ -1451,11 +1569,150 @@ mod tests {
             while let Ok(op) = ops.try_recv() {
                 observed.push(op);
             }
-            assert!(observed.iter().any(|op| op == "interrupt"));
+            assert!(observed.iter().any(|op| op == "close_session"));
             assert!(!observed.iter().any(|op| op == "delete_session"));
         })
         .await
         .expect("workspace close must not use the forbidden delete_session operation");
+    }
+
+    #[tokio::test]
+    async fn remembered_views_load_history_only_when_focused_and_keep_stale_ids_blank() {
+        timeout(Duration::from_secs(5), async {
+            let (records, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let (ops, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let history = Arc::new(std::sync::Mutex::new(None));
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_fake_connection(
+                        stream,
+                        ops.clone(),
+                        Some(records.clone()),
+                        true,
+                        history.clone(),
+                    ));
+                }
+            });
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            })
+            .await;
+            let mut socket = connect_gui(
+                addr,
+                json!({
+                    "tabs":[
+                        {"session_id":"gone","workspace":"cwd"},
+                        {"session_id":"sess-1","workspace":"cwd"},
+                        {"session_id":"sess-1","workspace":"cwd"},
+                        {"session_id":null,"workspace":"cwd"}
+                    ],
+                    "active":3
+                }),
+            )
+            .await;
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            // A vanished session keeps its view as a blank tab; the duplicate
+            // view is dropped.
+            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 3);
+            assert!(snapshot["tabs"][0]["session_id"].is_null());
+            assert_eq!(snapshot["tabs"][1]["session_id"], "sess-1");
+            assert!(snapshot["tabs"][2]["session_id"].is_null());
+            let blank = snapshot["tabs"][2]["id"].as_u64().unwrap();
+            let saved = snapshot["tabs"][1]["id"].as_u64().unwrap();
+            assert_eq!(snapshot["active"], blank);
+            while let Ok(record) = requests.try_recv() {
+                assert!(!matches!(
+                    record["request"]["op"].as_str(),
+                    Some("get_session" | "subscribe_session")
+                ));
+            }
+            for tab in [saved, blank, saved] {
+                socket
+                    .send(WsMessage::text(
+                        json!({"op":"switch_tab","tab":tab}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                loop {
+                    let message = next_json(&mut socket).await;
+                    assert_ne!(message["type"], "error", "{message}");
+                    if message["type"] == "file_tree" {
+                        break;
+                    }
+                }
+            }
+            let mut histories = Vec::new();
+            while let Ok(record) = requests.try_recv() {
+                if record["request"]["op"] == "get_session" {
+                    histories.push(record["request"]["session_id"].clone());
+                }
+            }
+            assert_eq!(histories, vec![json!("sess-1")]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remembered_views_reject_invalid_input_without_losing_the_connection() {
+        timeout(Duration::from_secs(5), async {
+            let upstream = spawn_fake_upstream().await;
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port: upstream.port() },
+                ..test_state(None)
+            }).await;
+            for text in [
+                "not json".into(),
+                json!({"op":"initialize","views":{"tabs":vec![json!({"session_id":null,"workspace":"cwd"});257],"active":0}}).to_string(),
+                json!({"op":"initialize","views":{"tabs":[{"session_id":null,"workspace":"cwd"}],"active":1}}).to_string(),
+                json!({"op":"initialize","views":{"tabs":"wrong","active":0}}).to_string(),
+                json!({"op":"initialize","views":{"tabs":[{"session_id":null,"workspace":"w".repeat(MAX_STARTUP_BYTES)}],"active":0}}).to_string(),
+            ] {
+                let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+                socket.send(WsMessage::text(text)).await.unwrap();
+                let error = next_json(&mut socket).await;
+                assert_eq!(error["type"], "error", "{error}");
+                assert!(error["message"].as_str().unwrap().contains("Could not restore open views"));
+                assert_eq!(next_json(&mut socket).await["type"], "snapshot");
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn creating_a_view_cannot_exceed_the_restoration_limit() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (upstream, _ops) = spawn_recorded_fake_upstream().await;
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port: upstream.port() },
+                ..test_state(None)
+            }).await;
+            let mut socket = connect_gui(addr, json!({
+                "tabs": (0..256).map(|_| json!({"session_id":null,"workspace":"cwd"})).collect::<Vec<_>>(),
+                "active":0
+            })).await;
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 256);
+            for request in [
+                json!({"op":"create_tab","workspace":"cwd","path":"/tmp/fake-project"}),
+                json!({"op":"reopen_session","session_id":"sess-1"}),
+            ] {
+                socket.send(WsMessage::text(request.to_string())).await.unwrap();
+                loop {
+                    let message = next_json(&mut socket).await;
+                    if message["type"] != "error" && message["type"] != "tabs" { continue; }
+                    assert_eq!(message["type"], "error", "{message}");
+                    assert!(message["message"].as_str().unwrap().contains("256"));
+                    break;
+                }
+            }
+        }).await.unwrap();
     }
 
     #[tokio::test]
@@ -1469,9 +1726,7 @@ mod tests {
             ..test_state(None)
         })
         .await;
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
         choose_test_workspace(&mut ws, snapshot["active"].as_u64().unwrap()).await;
@@ -1517,9 +1772,7 @@ mod tests {
             ..test_state(None)
         })
         .await;
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
         choose_test_workspace(&mut ws, snapshot["active"].as_u64().unwrap()).await;
@@ -1564,9 +1817,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         let sidebar = snapshot["session_sidebar"].as_str().unwrap();
         assert!(sidebar.contains("class=\"session-update\""), "{sidebar}");
@@ -1587,9 +1838,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert!(
             !snapshot["session_sidebar"]
@@ -1626,9 +1875,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
 
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
@@ -1753,9 +2000,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -1818,9 +2063,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
 
         // The initial snapshot renders the catalog as a picker with the
         // server default selected.
@@ -1869,9 +2112,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
 
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
@@ -1956,9 +2197,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -1989,10 +2228,13 @@ mod tests {
 
         // Let the ask's remaining terminal messages (status/tabs) drain so the
         // only thing after the toggle is its own reply.
-        while tokio::time::timeout(std::time::Duration::from_millis(150), next_json(&mut ws))
-            .await
-            .is_ok()
-        {}
+        while let Ok(value) =
+            tokio::time::timeout(Duration::from_millis(150), next_json(&mut ws)).await
+        {
+            if value["type"] == "transcript" {
+                transcript = value["html"].as_str().unwrap().to_string();
+            }
+        }
 
         // Take the block index straight from the rendered card.
         let marker = "data-action=\"toggle_tool\"";
@@ -2038,9 +2280,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         assert_eq!(next_json(&mut ws).await["type"], "snapshot");
 
         ws.send(WsMessage::text(
@@ -2067,10 +2307,13 @@ mod tests {
         assert!(!transcript.contains("<img"), "{transcript}");
         assert!(!transcript.contains("ZmFrZQ=="), "{transcript}");
 
-        while tokio::time::timeout(std::time::Duration::from_millis(150), next_json(&mut ws))
-            .await
-            .is_ok()
-        {}
+        while let Ok(value) =
+            tokio::time::timeout(Duration::from_millis(150), next_json(&mut ws)).await
+        {
+            if value["type"] == "transcript" {
+                transcript = value["html"].as_str().unwrap().to_string();
+            }
+        }
 
         // Take the block index straight from the rendered card.
         let marker = "data-action=\"toggle_tool\"";
@@ -2136,9 +2379,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -2200,9 +2441,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 
@@ -2234,10 +2473,13 @@ mod tests {
 
         // Let the ask's remaining terminal messages drain so the only thing
         // after the toggle is its own reply.
-        while tokio::time::timeout(std::time::Duration::from_millis(150), next_json(&mut ws))
-            .await
-            .is_ok()
-        {}
+        while let Ok(value) =
+            tokio::time::timeout(Duration::from_millis(150), next_json(&mut ws)).await
+        {
+            if value["type"] == "transcript" {
+                transcript = value["html"].as_str().unwrap().to_string();
+            }
+        }
 
         // Take the block index straight from the rendered toggle.
         let marker = "data-action=\"toggle_thought\"";
@@ -2281,9 +2523,7 @@ mod tests {
         })
         .await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .unwrap();
+        let mut ws = connect_gui(addr, Value::Null).await;
         let snapshot = next_json(&mut ws).await;
         assert_eq!(snapshot["type"], "snapshot");
 

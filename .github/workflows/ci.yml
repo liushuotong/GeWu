@@ -52,9 +52,6 @@ jobs:
         working-directory: gewu-gui/tests/browser
         run: npx playwright install --with-deps chromium
 
-      - name: Install media test dependency
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
@@ -68,6 +65,9 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test workspace
+        # A hung test used to consume the whole job budget and silently skip
+        # every later step (and, in release.yml, the publish jobs).
+        timeout-minutes: 20
         run: cargo test --workspace --locked
 
       - name: Test Python SDK
@@ -80,4 +80,8 @@ jobs:
 
       - name: Test Chromium journeys
         working-directory: gewu-gui/tests/browser
+        env:
+          # Each journey owns a temp HOME, database and ephemeral ports, so
+          # the suite runs in parallel; the config caps local runs similarly.
+          PLAYWRIGHT_WORKERS: 4
         run: npm test

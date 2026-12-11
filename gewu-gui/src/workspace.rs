@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use gewu_client::session::{Block, Phase, SessionModel};
-use gewu_protocol::{Message, TokenUsage};
+use gewu_protocol::{ChildSnapshot, Message, ServerMessage, SubagentSummary, TokenUsage};
 
 use crate::protocol::TabInfo;
 use crate::workflow::WfSnapshot;
@@ -16,6 +16,7 @@ use crate::workflow::WfSnapshot;
 /// to its actual width in CSS, so this only guards against pathologically
 /// large first prompts.
 const MAX_LABEL: usize = 200;
+pub const MAX_OPEN_VIEWS: usize = 256;
 
 /// Blocks rendered on first load and after eviction.
 pub const TRANSCRIPT_WINDOW_BLOCKS: usize = 100;
@@ -28,6 +29,15 @@ pub const TRANSCRIPT_MAX_BLOCKS: usize = 150;
 #[derive(Debug)]
 pub struct Tab {
     pub in_use_elsewhere: bool,
+    pub parent_session_id: Option<String>,
+    pub children: Vec<SubagentSummary>,
+    pub next_child_cursor: Option<i64>,
+    pub has_children: bool,
+    pub children_loaded: bool,
+    pub children_loading: bool,
+    pub children_epoch: u64,
+    pub child: Option<ChildHistory>,
+    pub block_keys: Vec<String>,
     pub agent: String,
     pub workspace: String,
     /// Stable id, unaffected by closing other tabs.
@@ -42,6 +52,9 @@ pub struct Tab {
     pub reasoning_effort: Option<String>,
     /// Context usage `(used tokens, context limit)`.
     pub context: Option<(u64, u64)>,
+    /// Whether `context.0` is anchored to a provider-reported prompt size
+    /// rather than a purely local estimate.
+    pub measured: bool,
     /// Provider-reported token accounting accumulated across the session,
     /// from which the status line derives the cache hit rate.
     pub cache: Option<TokenUsage>,
@@ -60,16 +73,46 @@ pub struct Tab {
     /// Latest live workflow-run state pushed by the server, keyed by run_id.
     /// Survives transcript rebuilds so cards keep their graphs.
     pub workflows: BTreeMap<String, WfSnapshot>,
+    /// Background Bash jobs of this tab's session, keyed by job id.
+    pub bash_jobs: BTreeMap<String, gewu_protocol::BashJobSummary>,
     /// First block index currently rendered in the transcript window.
     pub transcript_start: usize,
     /// Whether the browser is following output at the bottom of the transcript.
     pub follow: bool,
+    pub updated_at_ms: i64,
+    pub title: Option<String>,
+    pub pending_prompt: Option<String>,
+    pub pending_history: bool,
+}
+
+/// Storage cursors and public replay for one view, not a second conversation model.
+#[derive(Debug, Default)]
+pub struct ChildHistory {
+    pub snapshot: Option<ChildSnapshot>,
+    pub rows: BTreeMap<i64, Message>,
+    pub frames: Vec<ServerMessage>,
+    pub generation: u64,
+    pub loading: bool,
+    pub join_until: Option<i64>,
+    pub join_budget: usize,
+    pub join_next: Option<i64>,
+    pub connecting: bool,
+    pub error: Option<String>,
 }
 
 impl Tab {
     fn new(id: u64) -> Self {
         Self {
             in_use_elsewhere: false,
+            parent_session_id: None,
+            children: vec![],
+            next_child_cursor: None,
+            has_children: false,
+            children_loaded: false,
+            children_loading: false,
+            children_epoch: 0,
+            child: None,
+            block_keys: vec![],
             agent: "build".into(),
             workspace: String::new(),
             id,
@@ -78,6 +121,7 @@ impl Tab {
             model_selector: None,
             reasoning_effort: None,
             context: None,
+            measured: false,
             cache: None,
             expanded_groups: HashSet::new(),
             collapsed_groups: HashSet::new(),
@@ -85,13 +129,266 @@ impl Tab {
             expanded_thoughts: HashSet::new(),
             pending_steers: Vec::new(),
             workflows: BTreeMap::new(),
+            bash_jobs: BTreeMap::new(),
             transcript_start: 0,
             follow: true,
+            updated_at_ms: now_ms(),
+            title: None,
+            pending_prompt: None,
+            pending_history: false,
         }
     }
 
     pub fn busy(&self) -> bool {
         self.model.phase == Phase::Busy
+    }
+
+    /// Reconcile this session's background Bash jobs; `true` when the number
+    /// still running changed, which is what the sidebar pulse follows.
+    pub fn apply_bash_jobs(
+        &mut self,
+        session_id: &str,
+        full: bool,
+        jobs: &[gewu_protocol::BashJobSummary],
+    ) -> bool {
+        let before = self.running_jobs();
+        if full {
+            let retained: HashSet<&str> = jobs.iter().map(|job| job.job_id.as_str()).collect();
+            self.bash_jobs
+                .retain(|id, job| job.session_id != session_id || retained.contains(id.as_str()));
+        }
+        for job in jobs.iter().filter(|job| job.session_id == session_id) {
+            self.bash_jobs.insert(job.job_id.clone(), job.clone());
+        }
+        self.running_jobs() != before
+    }
+
+    /// Background Bash jobs of this session that are still running or still
+    /// own an unconfirmed process.
+    pub fn running_jobs(&self) -> u32 {
+        if self.parent_session_id.is_some() {
+            return 0;
+        }
+        let session = self.model.session_id.as_deref();
+        self.bash_jobs
+            .values()
+            .filter(|job| session.is_none_or(|id| job.session_id == id) && job_is_active(job))
+            .count() as u32
+    }
+
+    pub fn child_available(&self) -> bool {
+        self.child.as_ref().is_some_and(|h| {
+            !h.connecting && h.error.is_none() && h.snapshot.as_ref().is_some_and(|s| s.available)
+        })
+    }
+
+    pub fn block_key(&self, index: usize) -> String {
+        if let Some(Block::Tool {
+            invocation_id: Some(id),
+            ..
+        }) = self.model.blocks.get(index)
+        {
+            return format!("tool:{id}");
+        }
+        self.block_keys
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("block:{index}"))
+    }
+
+    pub fn record_child_keys(&mut self, before: usize, source: &str) {
+        for index in before..self.model.blocks.len() {
+            self.block_keys.push(format!("{source}:{}", index - before));
+        }
+    }
+
+    pub fn child_snapshot(
+        &mut self,
+        mut snapshot: ChildSnapshot,
+        messages: Vec<Message>,
+        frames: Vec<ServerMessage>,
+        busy: bool,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            snapshot.message_ids.len() == messages.len(),
+            "child snapshot row identity mismatch"
+        );
+        let history = self
+            .child
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("not a child view"))?;
+        let first = snapshot.message_ids.first().copied();
+        if let Some(old) = &history.snapshot {
+            let upper = history.join_until.unwrap_or(old.history_upper);
+            if !history.rows.is_empty() && snapshot.next_cursor.is_some_and(|c| c > upper) {
+                if history.join_until.is_none() {
+                    history.join_next = old.next_cursor;
+                }
+                history.join_until = Some(upper);
+                // shortcut: auto-join at most four bounded pages; Load earlier continues larger gaps.
+                history.join_budget = 4;
+            } else if history
+                .rows
+                .keys()
+                .next()
+                .zip(first)
+                .is_some_and(|(&old, new)| old < new)
+            {
+                snapshot.next_cursor = old.next_cursor;
+            }
+        }
+        history.rows.retain(|&id, _| id <= snapshot.history_upper);
+        history
+            .rows
+            .extend(snapshot.message_ids.iter().copied().zip(messages));
+        history.frames = frames;
+        history.snapshot = Some(snapshot);
+        history.connecting = false;
+        history.error = None;
+        history.loading = false;
+        self.model.phase = if busy { Phase::Busy } else { Phase::Idle };
+        let joined = history.join_until.is_none();
+        if joined {
+            self.rebuild_child();
+        }
+        Ok(joined)
+    }
+
+    pub fn child_page(
+        &mut self,
+        generation: u64,
+        period: &str,
+        upper: i64,
+        cursor: i64,
+        result: gewu_client::Result<serde_json::Value>,
+    ) -> anyhow::Result<bool> {
+        let Some(history) = self.child.as_mut() else {
+            return Ok(false);
+        };
+        let Some(snapshot) = history.snapshot.as_mut() else {
+            return Ok(false);
+        };
+        if history.generation != generation
+            || snapshot.period_id != period
+            || snapshot.history_upper != upper
+            || snapshot.next_cursor != Some(cursor)
+        {
+            return Ok(false);
+        }
+        history.loading = false;
+        let value = result?;
+        let joining = history.join_until.is_some();
+        let ids: Vec<i64> = serde_json::from_value(value["message_ids"].clone())?;
+        let messages: Vec<Message> = serde_json::from_value(value["messages"].clone())?;
+        let next = value["next_cursor"].as_i64();
+        anyhow::ensure!(
+            ids.len() == messages.len()
+                && ids.iter().all(|&id| id > 0 && id < cursor && id <= upper)
+                && next.is_none_or(|next| next > 0 && next < cursor),
+            "invalid child history page"
+        );
+        history.rows.extend(ids.into_iter().zip(messages));
+        snapshot.next_cursor = next;
+        if history
+            .join_until
+            .is_some_and(|boundary| next.is_none_or(|c| c <= boundary))
+        {
+            history.join_until = None;
+            snapshot.next_cursor = next.zip(history.join_next.take()).map(|(a, b)| a.min(b));
+        }
+        if history.join_until.is_none() {
+            self.rebuild_child();
+            if !joining && !self.follow {
+                self.transcript_start = 0;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn rebuild_child(&mut self) {
+        let first = self.block_key(self.transcript_start);
+        let expanded: Vec<_> = self
+            .expanded_outputs
+            .iter()
+            .map(|&i| self.block_key(i))
+            .collect();
+        let groups: Vec<_> = self
+            .expanded_groups
+            .iter()
+            .map(|&i| self.block_key(i))
+            .collect();
+        let Some(history) = &self.child else { return };
+        let mut model = SessionModel::new();
+        model.set_session(self.model.session_id.clone());
+        let mut keys = Vec::new();
+        for (&id, message) in &history.rows {
+            let before = model.blocks.len();
+            let pending_tool = if let Message::Tool { tool_name, .. } = message {
+                let open: Vec<_> = model
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| matches!(b, Block::Tool { output: None, .. }))
+                    .collect();
+                open.iter().find(|(_,b)| matches!(b,Block::Tool {tool,..} if tool_name.as_ref().is_none_or(|name| name==tool)))
+                    .or(open.first()).map(|(i,_)| *i)
+            } else {
+                None
+            };
+            model.apply_message(message);
+            for index in before..model.blocks.len() {
+                keys.push(format!("row:{id}:{}", index - before));
+            }
+            if let Some(index) = pending_tool {
+                keys[index] = format!("row:{id}:0");
+            }
+        }
+        let period = history
+            .snapshot
+            .as_ref()
+            .map(|s| s.period_id.as_str())
+            .unwrap_or("");
+        for (frame_index, frame) in history.frames.iter().enumerate() {
+            let before = model.blocks.len();
+            match frame {
+                ServerMessage::Event { event, .. } => {
+                    if let Ok(event) =
+                        serde_json::from_value::<gewu_protocol::AgentEvent>(event.clone())
+                    {
+                        model.apply_event(&event);
+                    }
+                }
+                ServerMessage::Result { .. } => model.finish_ask(),
+                ServerMessage::Error { error, .. } => model.fail(error.clone()),
+                _ => {}
+            }
+            for index in before..model.blocks.len() {
+                keys.push(format!("live:{period}:{frame_index}:{}", index - before));
+            }
+        }
+        model.phase = self.model.phase;
+        self.model = model;
+        self.block_keys = keys;
+        self.expanded_outputs = (0..self.model.blocks.len())
+            .filter(|&i| expanded.contains(&self.block_key(i)))
+            .collect();
+        self.expanded_groups = (0..self.model.blocks.len())
+            .filter(|&i| groups.contains(&self.block_key(i)))
+            .map(|mut i| {
+                while i > 0
+                    && crate::view::same_tool_run(&self.model.blocks[i - 1], &self.model.blocks[i])
+                {
+                    i -= 1;
+                }
+                i
+            })
+            .collect();
+        self.transcript_start = (0..self.model.blocks.len())
+            .find(|&i| self.block_key(i) == first)
+            .unwrap_or(0);
+        if self.follow {
+            self.reset_transcript_window();
+        }
     }
 
     /// Re-anchor the rendered window on the newest blocks.
@@ -147,8 +444,36 @@ impl Tab {
             waiting: self.busy() && self.model.has_pending_question(),
             session_id: self.model.session_id.clone(),
             workspace: self.workspace.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            children: self.children.clone(),
+            next_child_cursor: self.next_child_cursor,
+            has_children: self.has_children || !self.children.is_empty(),
+            children_loaded: self.children_loaded,
+            task_status: self
+                .child
+                .as_ref()
+                .and_then(|h| h.snapshot.as_ref())
+                .and_then(|s| s.status.as_ref())
+                .map(|s| s.status.clone()),
+            child_available: self.child_available(),
+            task_profile: self.parent_session_id.as_ref().map(|_| self.agent.clone()),
+            running_jobs: self.running_jobs(),
+            updated_at_ms: self.updated_at_ms,
         }
     }
+}
+
+/// Whether a background Bash job still holds work: running, or settled with
+/// owned processes whose exit is not confirmed yet.
+pub fn job_is_active(job: &gewu_protocol::BashJobSummary) -> bool {
+    job.status == gewu_protocol::BashJobStatus::Running || job.cleanup_pending
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Start index of a page ending before `before`, widened so a run of tool
@@ -193,19 +518,17 @@ impl Workspace {
         id
     }
 
-    /// Append a tab replaying a stored session and focus it.
-    pub fn open_session(&mut self, session_id: &str, messages: &[Message]) -> u64 {
-        let id = self.open_blank();
+    /// Restore a view without reading its transcript.
+    pub fn open_pending(&mut self, summary: &gewu_protocol::SessionSummary) -> u64 {
+        let id = self.open_blank_in_workspace(summary.workspace.as_deref().unwrap_or("cwd"));
         let tab = self.tab_mut(id).expect("just added");
-        tab.model.load_history(messages);
-        tab.model.set_session(Some(session_id.to_string()));
-        tab.model.note(format!(
-            "resumed session {} ({} stored message{})",
-            short_id(session_id),
-            messages.len(),
-            if messages.len() == 1 { "" } else { "s" }
-        ));
-        tab.reset_transcript_window();
+        tab.model.set_session(Some(summary.session_id.clone()));
+        tab.agent = summary.agent.clone();
+        tab.title = summary.title.clone();
+        tab.pending_prompt = summary.first_prompt.clone();
+        tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
+        tab.pending_history = true;
+        tab.has_children = summary.has_children;
         id
     }
 
@@ -273,14 +596,34 @@ impl Workspace {
     }
 }
 
-/// The tab's title: its first user prompt, falling back to the short session
-/// id, then `new` for a tab that never sent anything.
+/// Saved title, first user prompt, short session ID, then `new` for an unused tab.
 pub fn tab_title(tab: &Tab) -> String {
-    if let Some(Block::User(text)) = tab
+    if tab.parent_session_id.is_some() {
+        return format!(
+            "{} · {}",
+            tab.agent,
+            short_id(tab.model.session_id.as_deref().unwrap_or(""))
+        );
+    }
+    if let Some(title) = tab
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_string();
+    }
+    if let Some(text) = tab
         .model
         .blocks
         .iter()
-        .find(|b| matches!(b, Block::User(_)))
+        .find_map(|block| match block {
+            Block::User(text) | Block::UserMedia { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .or(tab.pending_prompt.as_deref())
     {
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut label: String = flat.chars().take(MAX_LABEL).collect();
@@ -308,7 +651,301 @@ pub fn short_id(session_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gewu_protocol::{AgentEvent, ContentPart};
+
+    fn child_snapshot(
+        ids: Vec<i64>,
+        upper: i64,
+        period: &str,
+        cursor: Option<i64>,
+    ) -> ChildSnapshot {
+        ChildSnapshot {
+            owner_session_id: "parent".into(),
+            profile: "explore".into(),
+            available: true,
+            status: None,
+            period_id: period.into(),
+            history_upper: upper,
+            message_ids: ids,
+            next_cursor: cursor,
+        }
+    }
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: vec![gewu_protocol::ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    fn job(
+        id: &str,
+        session_id: &str,
+        status: gewu_protocol::BashJobStatus,
+    ) -> gewu_protocol::BashJobSummary {
+        gewu_protocol::BashJobSummary {
+            session_id: session_id.into(),
+            job_id: id.into(),
+            invocation_id: None,
+            status,
+            exit_code: None,
+            signal: None,
+            elapsed_ms: 0,
+            cleanup_pending: false,
+        }
+    }
+
+    #[test]
+    fn bash_jobs_track_running_counts_and_ignore_other_sessions() {
+        let mut tab = Tab::new(1);
+        assert_eq!(tab.running_jobs(), 0);
+        assert!(tab.apply_bash_jobs(
+            "s",
+            true,
+            &[
+                job("a", "s", gewu_protocol::BashJobStatus::Running),
+                job("b", "other", gewu_protocol::BashJobStatus::Running),
+            ],
+        ));
+        assert_eq!(tab.running_jobs(), 1);
+        assert!(!tab.apply_bash_jobs(
+            "s",
+            false,
+            &[job("a", "s", gewu_protocol::BashJobStatus::Running)]
+        ));
+        assert!(tab.apply_bash_jobs(
+            "s",
+            true,
+            &[job("a", "s", gewu_protocol::BashJobStatus::Succeeded)]
+        ));
+        assert_eq!(tab.running_jobs(), 0);
+        assert_eq!(tab.info().running_jobs, 0);
+        tab.apply_bash_jobs(
+            "s",
+            true,
+            &[job("c", "s", gewu_protocol::BashJobStatus::Running)],
+        );
+        assert_eq!(tab.info().running_jobs, 1);
+    }
+
+    #[test]
+    fn a_settled_job_with_unconfirmed_cleanup_still_counts_as_running() {
+        let mut tab = Tab::new(1);
+        let mut settled = job("a", "s", gewu_protocol::BashJobStatus::Failed);
+        settled.cleanup_pending = true;
+        tab.apply_bash_jobs("s", true, &[settled]);
+        assert_eq!(tab.running_jobs(), 1);
+    }
+
+    #[test]
+    fn child_page_races_preserve_the_new_snapshot_cursor_and_loaded_rows() {
+        let mut tab = Tab::new(1);
+        tab.parent_session_id = Some("parent".into());
+        tab.child = Some(ChildHistory {
+            generation: 1,
+            ..Default::default()
+        });
+        tab.child_snapshot(
+            child_snapshot(vec![3], 3, "old", Some(3)),
+            vec![user("old row")],
+            vec![],
+            false,
+        )
+        .unwrap();
+        tab.child_snapshot(
+            child_snapshot(vec![4, 5], 5, "new", Some(4)),
+            vec![user("new 4"), user("new 5")],
+            vec![],
+            true,
+        )
+        .unwrap();
+        tab.child.as_mut().unwrap().loading = true;
+        assert!(
+            !tab.child_page(
+                1,
+                "old",
+                3,
+                3,
+                Err(gewu_client::Error::Connection("late failure".into()))
+            )
+            .unwrap()
+        );
+        assert!(tab.child.as_ref().unwrap().loading);
+        assert_eq!(
+            tab.child
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .next_cursor,
+            Some(4)
+        );
+        assert!(tab.child_page(1,"new",5,4,Ok(serde_json::json!({"message_ids":[2,3],"messages":[user("older 2"),user("old row")],"next_cursor":2}))).unwrap());
+        assert_eq!(tab.child.as_ref().unwrap().rows.len(), 4);
+        assert!(tab.model.blocks.iter().any(|b| b.text() == "new 5"));
+        let count = tab.model.blocks.len();
+        assert!(
+            !tab.child_page(0, "new", 5, 2, Ok(serde_json::json!({})))
+                .unwrap()
+        );
+        assert_eq!(tab.model.blocks.len(), count);
+    }
+
+    #[test]
+    fn a_child_page_join_remaps_expansion_by_invocation_instead_of_old_block_index() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(Default::default());
+        let tool:Message=serde_json::from_value(serde_json::json!({"role":"tool","tool_call_id":"call","invocation_id":"inv","tool_name":"read_file","content":"result"})).unwrap();
+        tab.child_snapshot(
+            child_snapshot(vec![2], 2, "period", Some(2)),
+            vec![tool],
+            vec![],
+            false,
+        )
+        .unwrap();
+        tab.expanded_outputs.insert(0);
+        let call:Message=serde_json::from_value(serde_json::json!({"role":"assistant","content":null,"reasoning":null,"replay":null,"tool_calls":[{"id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}}]})).unwrap();
+        tab.child_page(
+            0,
+            "period",
+            2,
+            2,
+            Ok(serde_json::json!({"message_ids":[1],"messages":[call],"next_cursor":null})),
+        )
+        .unwrap();
+        assert_eq!(tab.model.blocks.len(), 1);
+        assert!(tab.expanded_outputs.contains(&0));
+        assert_eq!(tab.block_key(0), "tool:inv");
+    }
+
+    #[test]
+    fn prepending_tools_moves_an_expanded_group_to_its_new_run_start() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(Default::default());
+        let tool = |id: &str, name: &str| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "role":"tool","tool_call_id":id,"invocation_id":id,
+                "tool_name":name,"content":"result"
+            }))
+            .unwrap()
+        };
+        tab.child_snapshot(
+            child_snapshot(vec![3, 4], 4, "period", Some(3)),
+            vec![tool("second", "read_file"), tool("third", "read_file")],
+            vec![],
+            false,
+        )
+        .unwrap();
+        tab.expanded_groups.insert(0);
+        tab.expanded_outputs.insert(1);
+        tab.child_page(0,"period",4,3,Ok(serde_json::json!({
+            "message_ids":[1,2],"messages":[tool("standalone","skill"),tool("first","read_file")],
+            "next_cursor":null
+        }))).unwrap();
+        assert_eq!(tab.expanded_groups, HashSet::from([1]));
+        assert_eq!(tab.expanded_outputs, HashSet::from([3]));
+        assert_eq!(tab.block_key(1), "tool:first");
+        assert_eq!(tab.block_key(3), "tool:third");
+    }
+
+    #[test]
+    fn snapshot_gap_preserves_the_old_window_until_bounded_pages_bridge_it() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(Default::default());
+        tab.child_snapshot(
+            child_snapshot(vec![10], 10, "old", Some(10)),
+            vec![user("old row")],
+            vec![],
+            false,
+        )
+        .unwrap();
+        assert!(
+            !tab.child_snapshot(
+                child_snapshot(vec![30], 30, "new", Some(30)),
+                vec![user("new row")],
+                vec![],
+                true
+            )
+            .unwrap()
+        );
+        assert_eq!(tab.model.blocks.len(), 1);
+        assert_eq!(tab.model.blocks[0].text(), "old row");
+        tab.child_page(
+            0,
+            "new",
+            30,
+            30,
+            Ok(serde_json::json!({
+                "message_ids":[20],"messages":[user("gap row")],"next_cursor":20
+            })),
+        )
+        .unwrap();
+        assert_eq!(tab.model.blocks.len(), 1);
+        tab.child_page(
+            0,
+            "new",
+            30,
+            20,
+            Ok(serde_json::json!({
+                "message_ids":[10],"messages":[user("old row")],"next_cursor":10
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            tab.model.blocks.iter().map(Block::text).collect::<Vec<_>>(),
+            vec!["old row", "gap row", "new row"]
+        );
+        assert_eq!(
+            tab.child
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .next_cursor,
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn following_children_reuse_the_transcript_window_and_reveal_cached_older_blocks() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(ChildHistory {
+            rows: (1..=200)
+                .map(|id| (id, user(&format!("row {id}"))))
+                .collect(),
+            ..Default::default()
+        });
+        tab.rebuild_child();
+        assert_eq!(tab.model.blocks.len(), 200);
+        assert_eq!(tab.transcript_start, 100);
+        assert_eq!(tab.load_earlier(), Some((50, 100)));
+        assert_eq!(tab.model.blocks[50].text(), "row 51");
+        assert!(!tab.follow);
+    }
+
+    #[test]
+    fn a_child_rebuild_preserves_the_loaded_window_while_reading_older_rows() {
+        let mut tab = Tab::new(1);
+        tab.child = Some(ChildHistory {
+            rows: (101..=300)
+                .map(|id| (id, user(&format!("row {id}"))))
+                .collect(),
+            ..Default::default()
+        });
+        tab.rebuild_child();
+        tab.transcript_start = 50;
+        tab.follow = false;
+        let anchor = tab.block_key(tab.transcript_start);
+        tab.child
+            .as_mut()
+            .unwrap()
+            .rows
+            .extend((1..=100).map(|id| (id, user(&format!("row {id}")))));
+        tab.rebuild_child();
+        assert_eq!(tab.block_key(tab.transcript_start), anchor);
+        assert_eq!(tab.model.blocks[tab.transcript_start].text(), "row 151");
+    }
+
+    use gewu_protocol::{AgentEvent, ContentPart, Message, SessionSummary};
 
     fn user_message(text: &str) -> Message {
         Message::User {
@@ -338,31 +975,44 @@ mod tests {
     }
 
     #[test]
-    fn open_session_replays_history_and_notes() {
+    fn pending_view_keeps_summary_metadata_without_loading_a_transcript() {
         let mut ws = Workspace::new();
-        let id = ws.open_session("abcdef123456", &[user_message("old question")]);
+        let id = ws.open_pending(&SessionSummary {
+            session_id: "abcdef123456".into(),
+            agent: "plan".into(),
+            workspace_path: None,
+            workspace: Some("project".into()),
+            title: None,
+            first_prompt: Some("old question".into()),
+            message_count: 1,
+            updated_at: "200".into(),
+            updated_at_ms: Some(200_000),
+            has_children: true,
+        });
         let tab = ws.tab(id).unwrap();
         assert_eq!(tab.model.session_id.as_deref(), Some("abcdef123456"));
-        assert_eq!(tab.model.blocks[0], Block::User("old question".into()));
-        assert!(
-            tab.model
-                .blocks
-                .iter()
-                .any(|b| matches!(b, Block::Info(text) if text.contains("abcdef12")))
-        );
+        assert_eq!(tab.workspace, "project");
+        assert_eq!(tab.agent, "plan");
+        assert_eq!(tab.updated_at_ms, 200_000);
+        assert!(tab.title.is_none());
+        assert!(tab.pending_history);
+        assert!(tab.has_children);
+        assert!(tab.model.blocks.is_empty());
+        assert_eq!(tab.info().label, "old question");
     }
 
     #[test]
-    fn open_session_renders_only_the_newest_window() {
+    fn loaded_history_renders_only_the_newest_window() {
         let mut ws = Workspace::new();
         let messages: Vec<Message> = (0..250)
             .map(|n| user_message(&format!("message {n}")))
             .collect();
-        let id = ws.open_session("s1", &messages);
-        let tab = ws.tab(id).unwrap();
-        // The resumed-session note is appended after the stored messages.
-        assert_eq!(tab.model.blocks.len(), 251);
-        assert_eq!(tab.transcript_start, 251 - TRANSCRIPT_WINDOW_BLOCKS);
+        let id = ws.open_blank();
+        let tab = ws.tab_mut(id).unwrap();
+        tab.model.load_history(&messages);
+        tab.reset_transcript_window();
+        assert_eq!(tab.model.blocks.len(), 250);
+        assert_eq!(tab.transcript_start, 250 - TRANSCRIPT_WINDOW_BLOCKS);
     }
 
     #[test]
@@ -371,8 +1021,10 @@ mod tests {
         let messages: Vec<Message> = (0..120)
             .map(|n| user_message(&format!("message {n}")))
             .collect();
-        let id = ws.open_session("s1", &messages);
+        let id = ws.open_blank();
         let tab = ws.tab_mut(id).unwrap();
+        tab.model.load_history(&messages);
+        tab.reset_transcript_window();
         let old_start = tab.transcript_start;
 
         assert_eq!(tab.load_earlier(), Some((0, old_start)));
@@ -398,6 +1050,7 @@ mod tests {
     #[test]
     fn window_never_starts_inside_a_tool_run() {
         let tool = || Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -481,6 +1134,27 @@ mod tests {
             .blocks
             .push(Block::User("  hello   world  ".into()));
         assert_eq!(tab_title(ws.tab(id).unwrap()), "hello world");
+    }
+
+    #[test]
+    fn title_uses_media_prompt_text_but_not_empty_media_captions() {
+        for (text, expected, after_next_prompt) in [
+            ("  describe this  ", "describe this", "describe this"),
+            ("", "one", "next prompt"),
+        ] {
+            let mut tab = Tab::new(1);
+            tab.model.set_session(Some("one".into()));
+            tab.model.blocks.push(Block::UserMedia {
+                text: text.into(),
+                media: vec![ContentPart::File {
+                    data: "aGk=".into(),
+                    mime_type: "application/pdf".into(),
+                }],
+            });
+            assert_eq!(tab.info().label, expected);
+            tab.model.blocks.push(Block::User("next prompt".into()));
+            assert_eq!(tab.info().label, after_next_prompt);
+        }
     }
 
     #[test]

@@ -439,11 +439,11 @@ impl StateStore {
         // never a state entry pointing at a directory that was moved away.
         self.save(&new_state)?;
         self.sync_active_pointer(plugin, &new_active);
-        if let Err(error) = fs::remove_dir_all(&destination) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(error)
-                    .context("state updated, but retired generation could not be deleted");
-            }
+        if let Err(error) = fs::remove_dir_all(&destination)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error)
+                .context("state updated, but retired generation could not be deleted");
         }
         if let Some(prefix) = retired_runtime {
             let prefix_text = prefix.to_string_lossy().to_string();

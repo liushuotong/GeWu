@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One open conversation, as shown in the browser's sessions sidebar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: u64,
     pub label: String,
@@ -19,6 +19,43 @@ pub struct TabInfo {
     pub session_id: Option<String>,
     #[serde(default)]
     pub workspace: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub children: Vec<gewu_protocol::SubagentSummary>,
+    #[serde(default)]
+    pub next_child_cursor: Option<i64>,
+    /// Stored subagent sessions exist even when their summaries are unloaded.
+    #[serde(default)]
+    pub has_children: bool,
+    /// The first child-summary page is present in `children`.
+    #[serde(default)]
+    pub children_loaded: bool,
+    #[serde(default)]
+    pub task_status: Option<String>,
+    #[serde(default)]
+    pub child_available: bool,
+    #[serde(default)]
+    pub task_profile: Option<String>,
+    /// Background Bash jobs of this session that are still running.
+    #[serde(default)]
+    pub running_jobs: u32,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenViews {
+    pub tabs: Vec<OpenView>,
+    pub active: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenView {
+    pub session_id: Option<String>,
+    pub workspace: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
 }
 
 /// Browser -> GUI commands.
@@ -27,6 +64,43 @@ pub struct TabInfo {
 pub enum ClientMsg {
     Settings {
         tab: u64,
+    },
+    /// Startup frame, after authentication and before the first snapshot.
+    Initialize {
+        views: Option<OpenViews>,
+    },
+    OpenChild {
+        tab: u64,
+        child_session_id: String,
+    },
+    LoadChildren {
+        tab: u64,
+        cursor: Option<i64>,
+    },
+    /// Hide a parent's child list and release its child views.
+    CollapseChildren {
+        tab: u64,
+    },
+    ReturnParent {
+        tab: u64,
+    },
+    RetryChild {
+        tab: u64,
+    },
+    Task {
+        tab: u64,
+        request: u64,
+        action: gewu_protocol::TaskAction,
+    },
+    BashDetach {
+        tab: u64,
+        invocation_id: String,
+    },
+    Observe {
+        tab: Option<u64>,
+        session_id: Option<String>,
+        request: u64,
+        query: gewu_protocol::Observation,
     },
     Workflow {
         tab: u64,
@@ -114,9 +188,26 @@ pub enum ClientMsg {
     },
     /// Open a fresh session in a new tab.
     OpenTab,
-    /// Close a tab and delete its stored session.
+    /// Close a view, keeping its saved history.
+    /// Release a view; the stored conversation stays on the server.
     CloseTab {
         tab: u64,
+    },
+    /// Delete the tab's stored conversation, after the browser confirmed it.
+    DeleteSession {
+        tab: u64,
+    },
+    OpenSessionHistory,
+    ReopenSession {
+        session_id: String,
+    },
+    RenameSession {
+        tab: u64,
+        name: String,
+    },
+    RenameWorkspace {
+        workspace: String,
+        name: String,
     },
     CloseWorkspace {
         workspace: String,
@@ -227,6 +318,33 @@ pub enum ServerMsg {
         efforts: Vec<String>,
         workspaces: Vec<gewu_protocol::WorkspaceSummary>,
     },
+    TaskReply {
+        tab: u64,
+        request: u64,
+        accepted: bool,
+        error: Option<String>,
+    },
+    /// A DB-page merge can change block indices; preserve stable row/tool anchors.
+    TranscriptMerge {
+        html: String,
+    },
+    BashDetached {
+        tab: u64,
+        invocation_id: String,
+    },
+    BashJobs {
+        tab: u64,
+        endpoint: String,
+        session_id: String,
+        full: bool,
+        jobs: Vec<gewu_protocol::BashJobSummary>,
+    },
+    Observation {
+        tab: u64,
+        request: u64,
+        html: String,
+        follow: bool,
+    },
     /// A durable workflow completion, independent of the current turn.
     WorkflowCompleted {
         tab: Option<u64>,
@@ -270,6 +388,10 @@ pub enum ServerMsg {
     SessionSidebar {
         html: String,
     },
+    SessionHistory {
+        html: String,
+    },
+    RenameSaved,
     /// Replace the active transcript with freshly rendered HTML.
     Transcript {
         html: String,
@@ -404,6 +526,20 @@ pub enum ServerMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_views_accept_children_with_or_without_a_parent() {
+        let views = serde_json::from_str::<OpenViews>(
+            r#"{"tabs":[
+                {"session_id":"root","workspace":"cwd"},
+                {"session_id":"child","workspace":"cwd","parent_session_id":"root"}
+            ],"active":1}"#,
+        )
+        .unwrap();
+        assert_eq!(views.active, 1);
+        assert_eq!(views.tabs[0].parent_session_id, None);
+        assert_eq!(views.tabs[1].parent_session_id.as_deref(), Some("root"));
+    }
 
     #[test]
     fn parses_client_commands() {
@@ -563,6 +699,7 @@ mod tests {
                 waiting: false,
                 session_id: None,
                 workspace: "cwd".into(),
+                ..Default::default()
             }],
             active: 1,
         };

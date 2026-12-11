@@ -88,9 +88,8 @@ async fn session_scoped_plugins_get_independent_instances_in_one_workspace() {
     let package = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-adapter");
-    for file in ["adapter.py"] {
-        std::fs::copy(fixture.join(file), package.path().join(file)).unwrap();
-    }
+    let file = "adapter.py";
+    std::fs::copy(fixture.join(file), package.path().join(file)).unwrap();
     std::fs::create_dir(package.path().join("web")).unwrap();
     std::fs::copy(
         fixture.join("web/index.html"),

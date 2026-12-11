@@ -131,8 +131,9 @@ impl<'a> Recorder<'a> {
                 used_tokens,
                 context_limit,
                 provider,
+                measured,
             } => (
-                json!({"type":"usage","used_tokens":used_tokens,"context_limit":context_limit,"provider":provider}),
+                json!({"type":"usage","used_tokens":used_tokens,"context_limit":context_limit,"provider":provider,"measured":measured}),
                 None,
             ),
             AgentEvent::Finish { .. } => {

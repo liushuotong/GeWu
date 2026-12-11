@@ -370,5 +370,5 @@ async fn a_failed_external_probe_does_not_activate_a_generation() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("probe"), "{error}");
-    assert!(manager.state.load().unwrap().plugins.get("demo").is_none());
+    assert!(!manager.state.load().unwrap().plugins.contains_key("demo"));
 }

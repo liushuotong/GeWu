@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use gewu_client::session::{Block, Phase, QuestionState};
+pub use gewu_markdown::escape;
+use gewu_markdown::markdown_to_html;
 use gewu_protocol::{
     ContentPart, DirectoryEntry, FileEntry, ModelSummary, PROVIDER_DEFAULT_EFFORT,
     REASONING_EFFORTS, WorkspaceSummary,
 };
-use math_core::{LatexToMathML, MathCoreConfig, MathDisplay};
-use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
 use serde_json::Value;
 
 use crate::protocol::TabInfo;
@@ -34,22 +34,6 @@ const INLINE_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "
 /// this protects transcript snapshots when the server limit is raised.
 const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Escape text for use in HTML text or a double-quoted attribute.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Render the active tab's transcript.
 pub fn transcript_html(tab: &Tab) -> String {
     let len = tab.model.blocks.len();
@@ -59,9 +43,7 @@ pub fn transcript_html(tab: &Tab) -> String {
 
     let start = tab.transcript_start.min(len - 1);
     let mut out = String::new();
-    if start > 0 {
-        write_load_earlier(&mut out, tab);
-    }
+    write_load_earlier(&mut out, tab, start);
     render_transcript_range(&mut out, tab, start, len);
     out
 }
@@ -73,15 +55,22 @@ pub fn transcript_prepend_html(tab: &Tab, start: usize, end: usize) -> String {
     let start = start.min(len);
     let end = end.clamp(start, len);
     let mut out = String::new();
-    if start > 0 {
-        write_load_earlier(&mut out, tab);
-    }
+    write_load_earlier(&mut out, tab, start);
     render_transcript_range(&mut out, tab, start, end);
     out
 }
 
 /// The sentinel that also serves as the auto-load trigger in the browser.
-fn write_load_earlier(out: &mut String, tab: &Tab) {
+fn write_load_earlier(out: &mut String, tab: &Tab, start: usize) {
+    if start == 0
+        && !tab
+            .child
+            .as_ref()
+            .and_then(|h| h.snapshot.as_ref())
+            .is_some_and(|s| s.next_cursor.is_some())
+    {
+        return;
+    }
     let _ = writeln!(
         out,
         "<div class=\"load-earlier\"><button type=\"button\" class=\"load-earlier-button\" data-load-earlier=\"{}\">Load earlier messages</button></div>",
@@ -108,6 +97,58 @@ fn render_transcript_range(out: &mut String, tab: &Tab, start: usize, end: usize
 
 /// Render one non-tool transcript block.
 fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, streaming: bool) {
+    if let Block::User(text) = block
+        && let Some(report) = task_completion(tab, index, text)
+    {
+        let tone = if report.outcome == "succeeded" {
+            "finished"
+        } else {
+            "failed"
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\"><span>Task reported · {} · {} outstanding</span>{}</div>",
+            escape(&report.outcome),
+            report.outstanding.len(),
+            crate::observation::button(
+                &gewu_protocol::Observation::Subagent {
+                    child_session_id: report.task_id,
+                    upper_bound: None,
+                    cursor: None
+                },
+                "View subagent"
+            )
+        );
+        return;
+    }
+    if let Block::User(text) = block
+        && let Some((job_id, label, tone)) = bash_completion(tab, index, text)
+    {
+        let glyph = match tone {
+            "finished" => "✓",
+            "failed" => "!",
+            _ => "–",
+        };
+        let _ = writeln!(
+            out,
+            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\">\
+             <span class=\"activity-mark\" aria-hidden=\"true\">{glyph}</span><span>{label}</span>{}</div>",
+            if tab.parent_session_id.is_none() {
+                crate::observation::button(
+                    &gewu_protocol::Observation::Bash {
+                        job_id: job_id.into(),
+                        stderr: false,
+                        cursor: 0,
+                        stop: false,
+                    },
+                    "View output",
+                )
+            } else {
+                String::new()
+            }
+        );
+        return;
+    }
     if let Block::Compaction { summary } = block {
         let _ = writeln!(
             out,
@@ -125,9 +166,52 @@ fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, stream
         Block::Compaction { .. } => unreachable!(),
         Block::Tool { .. } => return,
     };
-    let _ = writeln!(out, "<div class=\"block {class}\" data-block=\"{index}\">");
+    let _ = writeln!(
+        out,
+        "<div class=\"block {class}\" data-block=\"{index}\" data-anchor=\"{}\">",
+        escape(&tab.block_key(index))
+    );
     write_block_body(out, tab, block, index, streaming);
     out.push_str("</div>\n");
+}
+
+fn task_completion(tab: &Tab, index: usize, text: &str) -> Option<gewu_protocol::TaskReport> {
+    let (header, body) = text.split_once('\n')?;
+    let report: gewu_protocol::TaskReport = serde_json::from_str(body).ok()?;
+    if header != format!("Background task {}: {}", report.task_id, report.outcome)
+        || report.owner_session_id != tab.model.session_id.as_deref()?
+        || !tab.model.blocks[..index].iter().any(|block| matches!(
+            block, Block::Tool { execution_link: Some(gewu_protocol::ExecutionLink::Task { task_id, .. }), .. } if *task_id == report.task_id
+        )) { return None; }
+    Some(report)
+}
+
+fn bash_completion<'a>(
+    tab: &Tab,
+    index: usize,
+    text: &'a str,
+) -> Option<(&'a str, &'static str, &'static str)> {
+    let (header, instruction) = text.split_once('\n')?;
+    let (id, status) = header.strip_prefix("Background bash ")?.split_once(": ")?;
+    uuid::Uuid::parse_str(id).ok()?;
+    // The wire/history format is shared with user turns; require the exact job link.
+    if instruction != format!("Read the output with bash_output(job_id={id}).")
+        || !tab.model.blocks[..index].iter().any(|block| {
+            matches!(block, Block::Tool {
+                execution_link: Some(gewu_protocol::ExecutionLink::BashJob(job)), ..
+            } if job == id)
+        })
+    {
+        return None;
+    }
+    let (label, tone) = match status {
+        "Succeeded" => ("Background task completed", "finished"),
+        "Failed" => ("Background task failed", "failed"),
+        "TimedOut" => ("Background task timed out", "failed"),
+        "Canceled" => ("Background task canceled", "canceled"),
+        _ => return None,
+    };
+    Some((id, label, tone))
 }
 
 /// The message-actions trigger and its menu, written inside the message
@@ -187,7 +271,9 @@ fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, st
                 out,
                 "<div class=\"body plain\">{}{}</div>",
                 escape(prompt),
-                if queued {
+                if tab.parent_session_id.is_some() {
+                    String::new()
+                } else if queued {
                     format!(
                         "<span class=\"queue-status\">queued</span>{}",
                         message_menu_html(index)
@@ -518,8 +604,12 @@ fn render_tool_run(out: &mut String, tab: &Tab, run: &[Block], first: usize) {
                 images,
                 status,
                 question,
+                invocation_id,
+                execution_link,
                 ..
             } => Some(ToolView {
+                invocation_id: invocation_id.as_deref(),
+                execution_link: execution_link.as_ref(),
                 tool,
                 input,
                 output: output.as_deref(),
@@ -585,6 +675,8 @@ pub(crate) fn is_question_run(run: &[Block]) -> bool {
 
 /// One tool row's render inputs.
 struct ToolView<'a> {
+    invocation_id: Option<&'a str>,
+    execution_link: Option<&'a gewu_protocol::ExecutionLink>,
     tool: &'a str,
     input: &'a str,
     output: Option<&'a str>,
@@ -596,6 +688,8 @@ struct ToolView<'a> {
 /// One tool row plus its output.
 fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth: usize) {
     let ToolView {
+        invocation_id,
+        execution_link,
         tool,
         input,
         output,
@@ -611,15 +705,32 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     let (name, title) = tool_row(tool, input);
     let running = output.is_none();
     let expanded = tab.expanded_outputs.contains(&index);
+    let compact = (tool == "bash_output"
+        || matches!(
+            execution_link,
+            Some(gewu_protocol::ExecutionLink::BashJob(_))
+        ))
+        && output.is_none_or(|text| !text.starts_with("Error:"));
     let _ = writeln!(
         out,
-        "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
-         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">\
+        "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-anchor=\"{}\" data-tab=\"{}\" data-block=\"{index}\">\
+         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-execution-id=\"{}\" data-block=\"{index}\" aria-expanded=\"{expanded}\">\
+         {}\
          <span class=\"tool-name\">{}</span>{} <span class=\"tool-title\">{}</span>{}\
          {}</button>",
         if running { " running" } else { "" },
+        escape(&tab.block_key(index)),
         tab.id,
         tab.id,
+        escape(invocation_id.unwrap_or("")),
+        if compact {
+            format!(
+                "<span class=\"tool-disclosure\" aria-hidden=\"true\">{}</span>",
+                if expanded { "−" } else { "+" }
+            )
+        } else {
+            String::new()
+        },
         escape(name),
         if running {
             "<span class=\"tool-spinner\" aria-hidden=\"true\"></span>"
@@ -640,6 +751,58 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         }
     );
 
+    if running
+        && tab.parent_session_id.is_none()
+        && let Some(id) = invocation_id
+        && tab.model.foreground_bash.contains(*id)
+        && execution_link.is_none()
+    {
+        let _ = write!(
+            out,
+            "<button type=\"button\" class=\"tool-more\" data-bash-detach=\"{}\" data-tab=\"{}\">Move to background</button>",
+            escape(id),
+            tab.id
+        );
+    }
+    if tab.parent_session_id.is_none()
+        && let Some(gewu_protocol::ExecutionLink::BashJob(id)) = execution_link
+    {
+        out.push_str(&crate::observation::button(
+            &gewu_protocol::Observation::Bash {
+                job_id: id.clone(),
+                stderr: false,
+                cursor: 0,
+                stop: false,
+            },
+            "Bash job output",
+        ));
+        let _ = write!(
+            out,
+            "<span class=\"tool-badge\" data-job-status=\"{}\" data-job-owner=\"{}\">check status</span>",
+            escape(id),
+            escape(tab.model.session_id.as_deref().unwrap_or(""))
+        );
+    }
+    if tab.parent_session_id.is_none()
+        && let Some(child) = child_session_id(tool, output, *execution_link)
+    {
+        out.push_str(&crate::observation::button(
+            &gewu_protocol::Observation::Subagent {
+                child_session_id: child.into(),
+                upper_bound: None,
+                cursor: None,
+            },
+            "View subagent",
+        ));
+    }
+    if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
+        let _ = writeln!(
+            out,
+            "<pre class=\"tool-input\">{}</pre>",
+            escape(input.trim_end())
+        );
+    }
+
     // Workflow cards draw the run's graph between the row and the output.
     if let Some(graph) = crate::workflow::card_graph(tab, tool, input, output, index) {
         out.push_str(&graph);
@@ -649,6 +812,10 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str("</div>\n");
         return;
     };
+    if compact && !expanded {
+        out.push_str("</div>\n");
+        return;
+    }
     if tool == "workflow"
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
         && value["ok"] == true
@@ -685,15 +852,6 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
             escape(id)
         );
     }
-    // The one-line title ellipsizes long commands, so when the tool is
-    // expanded show the full command in its own block first.
-    if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
-        let _ = writeln!(
-            out,
-            "<pre class=\"tool-input\">{}</pre>",
-            escape(input.trim_end())
-        );
-    }
     let output = if (tool == "plugin_call" || tool.starts_with("plg_"))
         && let Some((text, id)) = output.rsplit_once("\n[GeWu plugin result: ")
         && let Some(id) = id.strip_suffix(']')
@@ -714,14 +872,26 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
     } else {
         lines.len().min(TOOL_PREVIEW_LINES)
     };
+    let preview = lines[..shown].join("\n");
+    let cut = if expanded {
+        None
+    } else {
+        preview.char_indices().nth(400).map(|(index, _)| index)
+    };
     if shown > 0 {
         let _ = writeln!(
             out,
             "<pre class=\"tool-output\">{}</pre>",
-            escape(&lines[..shown].join("\n"))
+            escape(&preview[..cut.unwrap_or(preview.len())])
         );
     }
-    if lines.len() > shown {
+    if cut.is_some() {
+        let _ = writeln!(
+            out,
+            "<button class=\"tool-more\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">Show more</button>",
+            tab.id
+        );
+    } else if lines.len() > shown {
         let hidden = lines.len() - shown;
         let _ = writeln!(
             out,
@@ -736,6 +906,21 @@ fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth
         out.push_str(&media);
     }
     out.push_str("</div>\n");
+}
+
+fn child_session_id<'a>(
+    tool: &str,
+    output: Option<&'a str>,
+    link: Option<&'a gewu_protocol::ExecutionLink>,
+) -> Option<&'a str> {
+    match link {
+        Some(gewu_protocol::ExecutionLink::Subagent(id)) => Some(id),
+        Some(gewu_protocol::ExecutionLink::Task { task_id, .. }) => Some(task_id),
+        None if tool == "task" => output
+            .and_then(|text| text.lines().next())
+            .and_then(|line| line.strip_prefix("task_id: ")),
+        _ => None,
+    }
 }
 
 /// Whether any image part is a raster format the GUI draws inline.
@@ -791,6 +976,7 @@ fn tool_name(tool: &str) -> &str {
         "webfetch" | "web_fetch" => "fetch",
         "websearch" | "web_search" => "search",
         "shell" => "bash",
+        "bash_output" => "bash",
         "workflow_start" => "wf·start",
         "workflow_status" => "wf·status",
         "workflow_cancel" => "wf·cancel",
@@ -800,6 +986,7 @@ fn tool_name(tool: &str) -> &str {
 
 fn tool_row<'a>(tool: &'a str, input: &str) -> (&'a str, String) {
     let title = match tool {
+        "bash_output" => "Background output".into(),
         "workflow_start" => crate::workflow::spec_title(input).unwrap_or_else(|| input.to_string()),
         // Status/cancel inputs are already just the run_id.
         "workflow_status" | "workflow_cancel" => input.to_string(),
@@ -847,331 +1034,6 @@ fn plural(name: &str, count: usize) -> String {
     }
 }
 
-/// Marker around each extracted math segment's index; alphanumeric only, so
-/// it flows through Markdown parsing untouched and is swapped for rendered
-/// MathML afterwards.
-const MATH_MARKER: &str = "GWMATHZ";
-
-/// Markdown to safe HTML.
-///
-/// Raw HTML is converted to escaped text, and dangerous link/image schemes
-/// are replaced with `#`, so model-authored content cannot inject script.
-/// LaTeX math (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) is rendered to MathML
-/// server-side. Math inside code spans and fenced code blocks stays literal,
-/// and TeX that fails to convert falls back to its escaped source.
-pub fn markdown_to_html(text: &str) -> String {
-    // Extract math before parsing: TeX `_`, `*`, and `\` must not be
-    // interpreted as Markdown emphasis or escapes.
-    let segments = extract_math(text);
-    let mut source = String::new();
-    if segments.is_empty() {
-        source.push_str(text);
-    } else {
-        let mut last = 0;
-        for (index, segment) in segments.iter().enumerate() {
-            source.push_str(&text[last..segment.start]);
-            let _ = write!(source, "{MATH_MARKER}{index}{MATH_MARKER}");
-            last = segment.end;
-        }
-        source.push_str(&text[last..]);
-    }
-
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    options.insert(Options::ENABLE_FOOTNOTES);
-
-    let parser = Parser::new_ext(&source, options).map(|event| match event {
-        Event::Html(html) | Event::InlineHtml(html) => Event::Text(html),
-        Event::Start(Tag::Link {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) => Event::Start(Tag::Link {
-            link_type,
-            dest_url: safe_dest(dest_url),
-            title,
-            id,
-        }),
-        Event::Start(Tag::Image {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) => Event::Start(Tag::Image {
-            link_type,
-            dest_url: safe_dest(dest_url),
-            title,
-            id,
-        }),
-        other => other,
-    });
-
-    let mut out = String::new();
-    html::push_html(&mut out, parser);
-
-    if !segments.is_empty() {
-        out = substitute_math(&out, &segments);
-    }
-    out
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MathSegment {
-    /// Byte range of the math *including* delimiters in the source text.
-    start: usize,
-    end: usize,
-    /// The TeX body between the delimiters.
-    tex: String,
-    /// True for display math (`$$…$$`, `\[…\]`).
-    display: bool,
-}
-
-/// Find LaTeX math in Markdown source, skipping fenced code blocks and
-/// inline code spans. A `$` opener must be followed by a non-space,
-/// non-digit character, and a `$` closer must hug the content and not be
-/// followed by a digit, so prices like `$5 and $10` stay plain text.
-fn extract_math(text: &str) -> Vec<MathSegment> {
-    let bytes = text.as_bytes();
-    let protected = protected_ranges(text);
-    let in_protected = |pos: usize| protected.iter().any(|&(s, e)| pos >= s && pos < e);
-
-    let mut segments = Vec::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if in_protected(pos) {
-            pos += 1;
-            continue;
-        }
-        if bytes[pos] == b'\\' {
-            let (open_len, close, display) = match bytes.get(pos + 1) {
-                Some(b'(') => (2usize, "\\)", false),
-                Some(b'[') => (2usize, "\\]", true),
-                _ => {
-                    pos += 1;
-                    continue;
-                }
-            };
-            let body_start = pos + open_len;
-            if let Some(close_pos) = find_unprotected(text, close, body_start, &protected) {
-                let tex = text[body_start..close_pos].trim();
-                if !tex.is_empty() {
-                    let end = close_pos + close.len();
-                    segments.push(MathSegment {
-                        start: pos,
-                        end,
-                        tex: tex.to_string(),
-                        display,
-                    });
-                    pos = end;
-                    continue;
-                }
-            }
-            pos += 2;
-            continue;
-        }
-        if bytes[pos] == b'$' {
-            let double = bytes.get(pos + 1) == Some(&b'$');
-            let delim_len = if double { 2 } else { 1 };
-            let body_start = pos + delim_len;
-            if !double {
-                // Opening `$` must hug the content and not start a price.
-                match bytes.get(body_start) {
-                    Some(c) if !c.is_ascii_whitespace() && !c.is_ascii_digit() => {}
-                    _ => {
-                        pos += 1;
-                        continue;
-                    }
-                }
-            }
-            if let Some(close_pos) = find_unprotected(
-                text,
-                if double { "$$" } else { "$" },
-                body_start,
-                &protected,
-            ) {
-                let end = close_pos + delim_len;
-                // Closing `$` must hug the content and not precede a digit
-                // (`… $5 and $10 …` must not pair the two prices).
-                let closes_inline = !double
-                    && close_pos > body_start
-                    && !bytes[close_pos - 1].is_ascii_whitespace();
-                let followed_by_digit = bytes.get(end).is_some_and(|c| c.is_ascii_digit());
-                if (double || closes_inline) && !followed_by_digit {
-                    let tex = text[body_start..close_pos].trim();
-                    if !tex.is_empty() {
-                        segments.push(MathSegment {
-                            start: pos,
-                            end,
-                            tex: tex.to_string(),
-                            display: double,
-                        });
-                        pos = end;
-                        continue;
-                    }
-                }
-                // Unusable closer: resume scanning just after it.
-                pos = close_pos + 1;
-                continue;
-            }
-            pos += delim_len;
-            continue;
-        }
-        pos += 1;
-    }
-    segments
-}
-
-/// Find the next occurrence of `needle` that is not inside a protected
-/// range, starting at `from`.
-fn find_unprotected(
-    text: &str,
-    needle: &str,
-    from: usize,
-    protected: &[(usize, usize)],
-) -> Option<usize> {
-    let mut search = from;
-    while search <= text.len() {
-        let found = text[search..].find(needle)? + search;
-        let inside = protected.iter().any(|&(s, e)| found >= s && found < e);
-        if !inside {
-            return Some(found);
-        }
-        search = found + 1;
-    }
-    None
-}
-
-/// Byte ranges the math scanner must not touch: fenced code blocks and
-/// inline code spans.
-fn protected_ranges(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut ranges = Vec::new();
-
-    // Fenced code blocks (``` or ~~~).
-    let mut fence: Option<(u8, usize)> = None; // (fence char, block start)
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let marker = trimmed.as_bytes().first().copied();
-        let run = trimmed
-            .as_bytes()
-            .iter()
-            .take_while(|&&c| c == marker.unwrap_or(b'\0'))
-            .count();
-        match (fence, marker) {
-            (None, Some(c @ (b'`' | b'~'))) if run >= 3 => {
-                fence = Some((c, offset));
-            }
-            (Some((c, start)), Some(m)) if m == c && trimmed.trim().len() == run && run >= 3 => {
-                ranges.push((start, offset + line.len()));
-                fence = None;
-            }
-            _ => {}
-        }
-        offset += line.len();
-    }
-    if let Some((_, start)) = fence {
-        ranges.push((start, bytes.len()));
-    }
-
-    // Inline code spans (backtick runs with a matching closing run).
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if ranges.iter().any(|&(s, e)| pos >= s && pos < e) {
-            pos += 1;
-            continue;
-        }
-        if bytes[pos] == b'`' {
-            let run_len = bytes[pos..].iter().take_while(|&&c| c == b'`').count();
-            let run_end = pos + run_len;
-            let mut search = run_end;
-            let mut close_end = None;
-            while search < bytes.len() {
-                if ranges.iter().any(|&(s, e)| search >= s && search < e) {
-                    search += 1;
-                    continue;
-                }
-                if bytes[search] == b'`' {
-                    let close_len = bytes[search..].iter().take_while(|&&c| c == b'`').count();
-                    if close_len == run_len {
-                        close_end = Some(search + close_len);
-                        break;
-                    }
-                    search += close_len;
-                    continue;
-                }
-                search += 1;
-            }
-            if let Some(close_end) = close_end {
-                ranges.push((pos, close_end));
-                pos = close_end;
-                continue;
-            }
-            pos = run_end;
-            continue;
-        }
-        pos += 1;
-    }
-
-    ranges.sort_unstable();
-    ranges
-}
-
-/// Render one extracted math segment: MathML Core on success, the escaped
-/// TeX source on failure.
-fn math_html(segment: &MathSegment) -> String {
-    let display = if segment.display {
-        MathDisplay::Block
-    } else {
-        MathDisplay::Inline
-    };
-    let class = if segment.display {
-        "math-block"
-    } else {
-        "math-inline"
-    };
-    let converter = LatexToMathML::new(MathCoreConfig::default(), Vec::new());
-    let converted = converter
-        .ok()
-        .and_then(|c| c.convert_with_local_state(&segment.tex, display).ok());
-    match converted {
-        Some(result) => format!("<span class=\"{class}\">{}</span>", result.mathml),
-        None => format!(
-            "<code class=\"math-source\">{}</code>",
-            escape(&segment.tex)
-        ),
-    }
-}
-
-/// Swap each `GWMATHZ<i>GWMATHZ` placeholder for its rendered MathML.
-fn substitute_math(html: &str, segments: &[MathSegment]) -> String {
-    let mut out = html.to_string();
-    for (index, segment) in segments.iter().enumerate() {
-        let placeholder = format!("{MATH_MARKER}{index}{MATH_MARKER}");
-        out = out.replace(&placeholder, &math_html(segment));
-    }
-    out
-}
-
-fn safe_dest(dest: CowStr<'_>) -> CowStr<'_> {
-    let compact: String = dest
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect();
-    let lower = compact.to_ascii_lowercase();
-    if lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || lower.starts_with("data:")
-    {
-        CowStr::Borrowed("#")
-    } else {
-        dest
-    }
-}
-
 /// `812` → `812`, `34_567` → `35k`.
 fn format_k(tokens: u64) -> String {
     if tokens >= 1000 {
@@ -1202,6 +1064,47 @@ fn selectable_effort(model: &ModelSummary, effort: &str) -> bool {
 /// and context usage on the right. With more than one switchable model,
 /// the model entry becomes a picker.
 pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
+    if tab.parent_session_id.is_some() {
+        let snapshot = tab.child.as_ref().and_then(|h| h.snapshot.as_ref());
+        let status = snapshot.and_then(|s| s.status.as_ref());
+        let history = tab.child.as_ref();
+        let state = if history.is_some_and(|h| h.connecting) {
+            "connecting"
+        } else if history.is_some_and(|h| h.error.is_some()) {
+            "unavailable"
+        } else if snapshot.is_none() {
+            "connecting"
+        } else if !tab.child_available() && status.is_none() {
+            "saved-only"
+        } else {
+            status.map(|s| s.status.as_str()).unwrap_or("unavailable")
+        };
+        let error = history
+            .and_then(|h| h.error.as_deref())
+            .or_else(|| status.and_then(|s| s.error.as_deref()))
+            .or_else(|| {
+                status
+                    .and_then(|s| s.report.as_ref())
+                    .filter(|r| r.outcome == "failed")
+                    .map(|r| r.output.as_str())
+            });
+        return format!(
+            "<div class=\"status-inner child-status\"><button type=\"button\" data-return-parent=\"{}\" aria-label=\"Return to parent\">← Parent</button><span>{} · {}</span><span class=\"model\">{}</span><span role=\"status\">{}</span><button type=\"button\" data-retry-child=\"{}\">Refresh child</button><button type=\"button\" data-session-close=\"{}\" aria-label=\"Close child view\">×</button>{}</div>",
+            tab.id,
+            escape(&tab.agent),
+            escape(tab.model.session_id.as_deref().unwrap_or("")),
+            escape(tab.model_label.as_deref().unwrap_or("Unknown model")),
+            escape(state),
+            tab.id,
+            tab.id,
+            error
+                .map(|e| format!(
+                    "<span class=\"child-error\" role=\"status\">{}</span>",
+                    escape(e)
+                ))
+                .unwrap_or_default(),
+        );
+    }
     // Mode controls are rendered with status updates, including busy changes.
     let mut out = String::from("<div class=\"status-inner\">");
     for mode in ["build", "plan"] {
@@ -1316,10 +1219,24 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     if let Some((used, limit)) = tab.context.filter(|(used, limit)| *used > 0 && *limit > 0) {
         let pct = (used * 100 / limit).min(100);
         let class = if pct >= 80 { "usage warn" } else { "usage" };
+        // A measured figure is anchored to the provider-reported prompt of
+        // the last request (the change since is a local estimate); without
+        // an anchor the whole figure is estimated, which the `~` marks.
+        let (marker, basis) = if tab.measured {
+            (
+                "",
+                "provider-measured at the last request plus the change since",
+            )
+        } else {
+            (
+                "~",
+                "estimated locally; the provider has not reported a prompt size yet",
+            )
+        };
         let _ = write!(
             out,
-            "<span class=\"{class}\" title=\"{used} / {limit} tokens\">\
-             <span class=\"v\">{} / {} ({}%)</span></span>",
+            "<span class=\"{class}\" title=\"{used} / {limit} tokens ({basis})\">\
+             <span class=\"v\">{marker}{} / {} ({}%)</span></span>",
             format_k(used),
             format_k(limit),
             pct
@@ -1444,7 +1361,7 @@ pub fn session_sidebar_html_with_update(
         .unwrap_or_default();
 
     let mut out = format!(
-        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<button type=\"button\" class=\"session-new-primary\" data-chat-new>New chat</button><button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
+        "<aside class=\"session-sidebar\" aria-label=\"Sessions by workspace\"><header class=\"session-sidebar-header\"><span class=\"brand-mark session-brand\" title=\"GeWu agent\"><svg class=\"brand-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"3.5\" width=\"17\" height=\"17\" rx=\"3.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.25\"/><path d=\"M12 3.5v4.25M12 16.25v4.25M3.5 12h4.25M16.25 12h4.25\"/></svg></span><span class=\"session-sidebar-title\">GeWu <span class=\"session-sidebar-version\">v{}</span></span><button type=\"button\" class=\"session-collapse\" data-sessions-collapse title=\"Close sidebar\" aria-label=\"Close sidebar\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M9 4v16\"/><path d=\"m16 15-3-3 3-3\"/></svg></button></header>{update}<button type=\"button\" class=\"session-new-primary\" data-chat-new>New chat</button><div class=\"session-primary-actions\"><button type=\"button\" class=\"session-new-primary\" data-session-new title=\"Open workspace\" aria-label=\"Open workspace\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V10\"/><path d=\"M3.5 10.5h17l-2 8h-13l-2-8Z\"/></svg><span>Open workspace</span></button><button type=\"button\" class=\"icon-button session-history\" data-session-history title=\"Session history\" aria-label=\"Session history\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 1 0 3-6.7\"/><path d=\"M3 4v5h5\"/><path d=\"M12 7v5l3 2\"/></svg></button></div><div class=\"session-section-label\">WORKSPACE</div><div class=\"session-workspace-groups\">",
         escape(version)
     );
     for (group_index, workspace_id) in workspace_ids.into_iter().enumerate() {
@@ -1459,53 +1376,86 @@ pub fn session_sidebar_html_with_update(
                     .unwrap_or(&workspace_id)
                     .to_string()
             });
-        let label = summary
-            .map(workspace_label)
-            .unwrap_or_else(|| workspace_id.clone());
+        let label = summary.map(workspace_label).unwrap_or_else(|| {
+            if workspace_id.starts_with("runtime:") {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&workspace_id)
+                    .to_string()
+            } else {
+                workspace_id.clone()
+            }
+        });
         let list_id = format!("session-list-{group_index}");
-        let menu_id = format!("session-workspace-menu-{group_index}");
         if workspace_id.is_empty() {
-            out.push_str(r#"<section class="session-workspace-group"><header class="session-workspace-header">Chats</header><div class="session-list">"#);
+            let _ = write!(
+                out,
+                r#"<section class="session-workspace-group" data-session-workspace-group="" data-workspace-path=""><header class="session-workspace-header">Chats</header><div class="session-list" id="{list_id}">"#
+            );
         } else {
             let _ = write!(
                 out,
-                "<section class=\"session-workspace-group\" data-session-workspace-group=\"{}\"><header class=\"session-workspace-header\"><button type=\"button\" class=\"session-workspace-toggle\" data-session-workspace-toggle=\"{}\" aria-expanded=\"true\" aria-controls=\"{list_id}\"><span class=\"session-workspace-caret\" aria-hidden=\"true\"></span><span class=\"session-workspace-heading\"><strong>{}</strong><code title=\"{}\">{}</code></span></button><button type=\"button\" class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"{}\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"{menu_id}\" title=\"Workspace actions\" aria-label=\"Workspace actions for {}\">⋯</button><div id=\"{menu_id}\" class=\"session-workspace-menu\" role=\"menu\" hidden><button type=\"button\" role=\"menuitem\" class=\"session-workspace-close\" data-session-workspace-close=\"{}\" title=\"Close workspace; sessions are kept\" aria-label=\"Close workspace {}\">Close workspace</button></div></header><div class=\"session-list\" id=\"{list_id}\">",
+                "<section class=\"session-workspace-group\" data-session-workspace-group=\"{}\" data-workspace-path=\"{}\"><header class=\"session-workspace-header\"><button type=\"button\" class=\"session-workspace-toggle\" data-session-workspace-toggle=\"{}\" aria-expanded=\"true\" aria-controls=\"{list_id}\" title=\"{}\"><span class=\"session-workspace-caret\" aria-hidden=\"true\"></span><span class=\"session-workspace-heading\"><strong>{}</strong><code>{}</code></span></button><button type=\"button\" class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"{}\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-menu\" title=\"Workspace actions\" aria-label=\"Workspace actions for {}\">⋯</button><button type=\"button\" class=\"session-compose\" data-session-new-workspace=\"{}\" data-session-new-path=\"{}\" title=\"New session in {}\" aria-label=\"New session in {}\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-8\"/><path d=\"m14 4 3-2 5 5-2 3-8 5-3 1 1-3Z\"/></svg></button></header><div class=\"session-list\" id=\"{list_id}\">",
                 escape(&workspace_id),
-                escape(&workspace_id),
-                escape(&label),
-                escape(&path),
                 escape(&path),
                 escape(&workspace_id),
+                escape(&path),
+                escape(&label),
+                escape(&path),
+                escape(&workspace_id),
                 escape(&label),
                 escape(&workspace_id),
+                escape(&path),
+                escape(&label),
                 escape(&label),
             );
         }
-        let group_tabs: Vec<&TabInfo> = tabs
+        let mut group_tabs: Vec<&TabInfo> = tabs
             .iter()
-            .filter(|tab| tab.workspace == workspace_id)
+            .filter(|tab| tab.workspace == workspace_id && tab.parent_session_id.is_none())
             .collect();
+        group_tabs.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+                .then_with(|| b.id.cmp(&a.id))
+        });
         for tab in group_tabs {
             let active_class = if tab.id == active { " active" } else { "" };
             let busy = if tab.busy { " busy" } else { "" };
             let waiting = if tab.waiting { " waiting" } else { "" };
+            // One pulse per row: a running turn and a running background job
+            // share the same green heartbeat instead of stacking two dots.
             let spinner = if tab.in_use_elsewhere {
                 String::from("<span class=\"session-occupied\">In use</span>")
-            } else if tab.busy {
+            } else if tab.busy || tab.running_jobs > 0 {
+                let label = if tab.waiting {
+                    "waiting for input"
+                } else if tab.busy {
+                    "working"
+                } else {
+                    "background job running"
+                };
+                format!("<span class=\"session-spinner\" aria-label=\"{label}\"></span>")
+            } else {
+                String::new()
+            };
+            let has_children =
+                tab.session_id.is_some() && (tab.has_children || !tab.children.is_empty());
+            let children_id = format!("session-children-{}", tab.id);
+            let children_toggle = if has_children {
                 format!(
-                    "<span class=\"session-spinner\" aria-label=\"{}\"></span>",
-                    if tab.waiting {
-                        "waiting for input"
-                    } else {
-                        "working"
-                    }
+                    "<button type=\"button\" class=\"children-toggle\" data-children-toggle=\"{}\" data-children-tab=\"{}\" aria-expanded=\"false\" aria-controls=\"{children_id}\" aria-label=\"Expand subsessions\" title=\"Expand subsessions\">+</button>",
+                    escape(tab.session_id.as_deref().unwrap_or_default()),
+                    tab.id,
                 )
             } else {
                 String::new()
             };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}\"><button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-close\" data-session-close=\"{}\" title=\"Close session\" aria-label=\"Close {}\">×</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}\">{children_toggle}<button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
@@ -1513,20 +1463,132 @@ pub fn session_sidebar_html_with_update(
                 tab.id,
                 escape(&tab.label),
             );
+            if has_children {
+                let _ = write!(
+                    out,
+                    "<div class=\"session-children\" id=\"{children_id}\" data-session-children=\"{}\" data-children-loaded=\"{}\" hidden>",
+                    escape(tab.session_id.as_deref().unwrap_or_default()),
+                    tab.children_loaded,
+                );
+                for child in &tab.children {
+                    let opened = tabs.iter().find(|t| {
+                        t.parent_session_id == tab.session_id
+                            && t.session_id.as_deref() == Some(&child.session_id)
+                    });
+                    let selected = opened.is_some_and(|t| t.id == active);
+                    let label = if child.title.trim().is_empty() || child.title == child.profile {
+                        format!(
+                            "{} · {}",
+                            child.profile,
+                            crate::workspace::short_id(&child.session_id)
+                        )
+                    } else {
+                        child.title.clone()
+                    };
+                    let status = opened.and_then(|t| t.task_status.as_deref());
+                    let active = matches!(
+                        status,
+                        Some("queued" | "running" | "waiting" | "cleanup_pending")
+                    );
+                    let waiting = status == Some("waiting");
+                    let heartbeat = if active {
+                        format!(
+                            "<span class=\"session-spinner child-heartbeat\" role=\"img\" aria-label=\"{}\"></span>",
+                            if waiting {
+                                "waiting for input"
+                            } else {
+                                "running"
+                            }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = write!(
+                        out,
+                        "<div class=\"session-row child-row{}{}\"><button type=\"button\" class=\"session-select\" data-open-child=\"{}\" data-parent-tab=\"{}\" title=\"{} · {}\"><span class=\"session-label\">{}</span>{heartbeat}</button></div>",
+                        if selected { " active" } else { "" },
+                        if waiting { " waiting" } else { "" },
+                        escape(&child.session_id),
+                        tab.id,
+                        escape(&child.profile),
+                        escape(&child.session_id),
+                        escape(&label),
+                    );
+                }
+                if !tab.children_loaded {
+                    out.push_str(
+                        "<div class=\"children-loading\" role=\"status\">Loading subsessions…</div>",
+                    );
+                }
+                if tab.children_loaded
+                    && let Some(cursor) = tab.next_child_cursor
+                {
+                    let _ = write!(
+                        out,
+                        "<button type=\"button\" data-more-children=\"{}\" data-cursor=\"{cursor}\">Earlier children</button>",
+                        tab.id
+                    );
+                }
+                out.push_str("</div>");
+            }
         }
-        if !workspace_id.is_empty() {
-            let _ = write!(
-                out,
-                "<button type=\"button\" class=\"session-add\" data-session-new-workspace=\"{}\" data-session-new-path=\"{}\" title=\"New session in {}\" aria-label=\"New session in {}\"><span class=\"session-add-glyph\" aria-hidden=\"true\">＋</span><span>New session</span></button>",
-                escape(&workspace_id),
-                escape(&path),
-                escape(&label),
-                escape(&label),
-            );
-        }
+        let _ = write!(
+            out,
+            "<div class=\"session-list-actions\"><button type=\"button\" class=\"session-more\" data-session-more=\"{}\" aria-controls=\"{list_id}\" hidden>Show more</button><button type=\"button\" class=\"session-more\" data-session-less=\"{}\" aria-controls=\"{list_id}\" hidden>Show less</button></div>",
+            escape(&workspace_id),
+            escape(&workspace_id),
+        );
         out.push_str("</div></section>");
     }
     out.push_str("</div></aside>");
+    out
+}
+
+pub fn session_history_html(
+    sessions: &[gewu_protocol::SessionSummary],
+    open: &[String],
+    workspaces: &[gewu_protocol::WorkspaceSummary],
+) -> String {
+    let mut out = String::from(
+        "<dialog id=\"session-history\" class=\"workspace-browser-card\" aria-label=\"Session history\"><header><strong>Session history</strong><button type=\"button\" data-session-history-close aria-label=\"Close session history\">×</button></header><p class=\"workspace-picker-note\">Closed sessions appear here, with their workspace.</p><ul class=\"workspace-browser-list\">",
+    );
+    let archived: Vec<_> = sessions
+        .iter()
+        .filter(|session| !open.contains(&session.session_id))
+        .collect();
+    for session in archived.iter().copied() {
+        let label = session
+            .title
+            .as_deref()
+            .or(session.first_prompt.as_deref())
+            .unwrap_or(&session.session_id);
+        let workspace_id = session.workspace.as_deref().unwrap_or("cwd");
+        let workspace = workspaces
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .map(workspace_label)
+            .unwrap_or_else(|| {
+                workspace_id
+                    .strip_prefix("runtime:")
+                    .and_then(|path| std::path::Path::new(path).file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(workspace_id)
+                    .to_string()
+            });
+        let _ = write!(
+            out,
+            "<li><button type=\"button\" class=\"session-history-entry\" data-session-reopen=\"{}\"><span>{}</span><small><span class=\"session-history-workspace\">{}</span> · {} · {} messages</small></button></li>",
+            escape(&session.session_id),
+            escape(label),
+            escape(&workspace),
+            escape(&session.updated_at),
+            session.message_count
+        );
+    }
+    if archived.is_empty() {
+        out.push_str("<li class=\"workspace-browser-empty\">No closed sessions.</li>");
+    }
+    out.push_str("</ul></dialog>");
     out
 }
 
@@ -1570,6 +1632,9 @@ pub fn file_tree_with_workspaces_html(
 }
 
 fn workspace_label(workspace: &WorkspaceSummary) -> String {
+    if let Some(name) = &workspace.name {
+        return name.clone();
+    }
     if workspace.id.starts_with("runtime:") {
         std::path::Path::new(&workspace.path)
             .file_name()
@@ -1754,9 +1819,157 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn navigation_tab(id: u64, workspace: &str, time: i64) -> TabInfo {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "label":format!("session-{id}"), "busy":false, "waiting":false,
+            "workspace":workspace, "session_id":format!("s-{id:02}"), "updated_at_ms":time
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn session_history_is_a_secondary_icon_in_the_open_workspace_row() {
+        let html = session_sidebar_html_with_update(&[], &[], 0, "test", None);
+        let row = html
+            .find("class=\"session-primary-actions\"")
+            .expect("primary action row");
+        let open = html.find("data-session-new ").expect("open workspace");
+        let history = html.find("data-session-history ").expect("history action");
+        let label = html.find("session-section-label").expect("workspace label");
+        assert!(row < open && open < history && history < label, "{html}");
+        let start = html[..history].rfind("<button").unwrap();
+        let button = &html[start..history + html[history..].find("</button>").unwrap()];
+        assert!(
+            button.contains("class=\"icon-button session-history\""),
+            "{button}"
+        );
+        assert!(
+            button.contains("aria-label=\"Session history\""),
+            "{button}"
+        );
+        assert!(!button.contains(">Session history<"), "{button}");
+        assert!(!html.contains(">Session history</button>"), "{html}");
+    }
+
+    #[test]
+    fn session_history_lists_only_closed_sessions_with_their_workspace() {
+        let summary =
+            |id: &str, title: &str, workspace: Option<&str>| gewu_protocol::SessionSummary {
+                agent: "build".into(),
+                session_id: id.into(),
+                workspace_path: None,
+                message_count: 2,
+                updated_at: "2026-01-01 00:00:00".into(),
+                updated_at_ms: Some(1),
+                title: Some(title.into()),
+                workspace: workspace.map(str::to_string),
+                first_prompt: None,
+                has_children: false,
+            };
+        let workspaces = vec![
+            WorkspaceSummary {
+                id: "cwd".into(),
+                path: "/tmp/project".into(),
+                name: None,
+            },
+            WorkspaceSummary {
+                id: "wiki".into(),
+                path: "/data/wiki".into(),
+                name: Some("Research <notes>".into()),
+            },
+        ];
+        let sessions = vec![
+            summary("open", "Still open", Some("cwd")),
+            summary("closed", "Archived", Some("wiki")),
+        ];
+        let html = session_history_html(&sessions, &["open".into()], &workspaces);
+        assert!(!html.contains("data-session-reopen=\"open\""), "{html}");
+        assert!(html.contains("data-session-reopen=\"closed\""), "{html}");
+        assert!(
+            html.contains("session-history-workspace\">Research &lt;notes&gt;</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Closed sessions appear here, with their workspace."),
+            "{html}"
+        );
+        let empty = session_history_html(&sessions, &["open".into(), "closed".into()], &workspaces);
+        assert!(empty.contains("No closed sessions."), "{empty}");
+        assert!(!empty.contains("data-session-reopen="), "{empty}");
+    }
+
+    #[test]
+    fn session_navigation_orders_activity_and_keeps_rows_for_browser_paging() {
+        let mut tabs: Vec<_> = (1..=10)
+            .map(|id| navigation_tab(id, "cwd", id as i64))
+            .collect();
+        tabs.push(navigation_tab(20, "other", 100));
+        let html = session_sidebar_html_with_update(&tabs, &[], 20, "test", None);
+        assert!(
+            html.find("data-session-tab=\"10\"").unwrap()
+                < html.find("data-session-tab=\"1\"").unwrap()
+        );
+        assert_eq!(html.matches("data-session-tab=").count(), 11);
+        let own = session_sidebar_html_with_update(&tabs, &[], 1, "test", None);
+        assert!(own.contains("session-row active\""), "{own}");
+        assert!(own.contains("data-session-more=\"cwd\""));
+        assert!(own.contains("data-session-less=\"cwd\""));
+        let ties = session_sidebar_html_with_update(
+            &[navigation_tab(9, "cwd", 1), navigation_tab(7, "cwd", 1)],
+            &[],
+            9,
+            "test",
+            None,
+        );
+        assert!(
+            ties.find("data-session-tab=\"7\"").unwrap()
+                < ties.find("data-session-tab=\"9\"").unwrap()
+        );
+    }
+
+    #[test]
+    fn cached_child_prepend_keeps_the_entry_to_older_database_history() {
+        let (mut ws, id) = tab_with_blocks(vec![Block::User("cached older row".into())]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.child = Some(crate::workspace::ChildHistory {
+            snapshot: Some(gewu_protocol::ChildSnapshot {
+                owner_session_id: "parent".into(),
+                profile: "explore".into(),
+                available: false,
+                status: None,
+                period_id: String::new(),
+                history_upper: 200,
+                message_ids: vec![],
+                next_cursor: Some(100),
+            }),
+            ..Default::default()
+        });
+        assert!(transcript_prepend_html(tab, 0, 1).contains("Load earlier messages"));
+    }
+
+    #[test]
+    fn collapsed_unicode_single_line_output_is_bounded_but_expands_losslessly() {
+        let output = "界🙂<&>".repeat(1000);
+        let (mut workspace, id) = tab_with_blocks(vec![Block::Tool {
+            tool: "bash".into(),
+            input: "printf".into(),
+            output: Some(output.clone()),
+            invocation_id: None,
+            execution_link: None,
+            images: Vec::new(),
+            status: None,
+            question: None,
+        }]);
+        let collapsed = transcript_html(workspace.tab(id).unwrap());
+        assert!(collapsed.contains("Show more"));
+        assert!(!collapsed.contains(&escape(&output)));
+        workspace.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        assert!(transcript_html(workspace.tab(id).unwrap()).contains(&escape(&output)));
+    }
     #[test]
     fn workflow_definition_cards_keep_the_exact_revision_and_explicit_run_action() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow".into(),
@@ -1775,6 +1988,7 @@ mod tests {
     fn json_plugin_result_ids_render_application_links() {
         for tool in ["plugin_call", "plg_demo_echo_123"] {
             let (ws, id) = tab_with_blocks(vec![Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: tool.into(),
@@ -1858,95 +2072,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_math_renders_as_mathml() {
-        let html = markdown_to_html("Energy is $E = mc^2$ indeed.");
-        assert!(html.contains("<math"), "{html}");
-        assert!(html.contains("math-inline"), "{html}");
-        assert!(!html.contains('$'), "{html}");
-    }
-
-    #[test]
-    fn display_math_renders_as_block() {
-        let html = markdown_to_html("Consider:\n\n$$\\int_0^\\infty e^{-x}\\,dx = 1$$\n\ndone");
-        assert!(html.contains("<math"), "{html}");
-        assert!(html.contains("math-block"), "{html}");
-    }
-
-    #[test]
-    fn backslash_math_delimiters_work() {
-        let html = markdown_to_html("Inline \\(a^2 + b^2\\) and display:\n\\[c^2\\]");
-        assert_eq!(html.matches("<math").count(), 2, "{html}");
-    }
-
-    #[test]
-    fn multiline_display_math_works() {
-        let html = markdown_to_html("$$\na + b\n$$");
-        assert!(html.contains("math-block"), "{html}");
-        assert!(html.contains("<math"), "{html}");
-    }
-
-    #[test]
-    fn math_in_code_spans_and_fences_stays_literal() {
-        let html = markdown_to_html("Fenced:\n\n```\n$x^2$\n```\n\nInline `$x^2$` code.");
-        assert!(!html.contains("<math"), "{html}");
-        assert!(html.contains("$x^2$"), "{html}");
-    }
-
-    #[test]
-    fn prices_stay_plain_text() {
-        let html = markdown_to_html("It costs $5 and $10 total.");
-        assert!(!html.contains("<math"), "{html}");
-        assert!(html.contains("$5 and $10"), "{html}");
-    }
-
-    #[test]
-    fn unmatched_dollar_stays_literal() {
-        for text in ["100$ profit", "a $ x", "trailing $"] {
-            let html = markdown_to_html(text);
-            assert!(!html.contains("<math"), "{text}: {html}");
-        }
-    }
-
-    #[test]
-    fn tex_specials_are_not_markdown_and_are_escaped() {
-        let html = markdown_to_html("$a_i * b$ and $x < 1$");
-        assert!(!html.contains("<em>"), "{html}");
-        assert_eq!(html.matches("<math").count(), 2, "{html}");
-        // A raw `<` before a space would mean unescaped TeX text.
-        assert!(!html.contains("< 1"), "{html}");
-    }
-
-    #[test]
-    fn malformed_tex_falls_back_to_escaped_source() {
-        let html = markdown_to_html("$\\notacommand{x}$");
-        assert!(html.contains("math-source"), "{html}");
-        assert!(
-            html.contains("&lt;") || html.contains("notacommand"),
-            "{html}"
-        );
-    }
-
-    #[test]
-    fn mathcal_and_dots_convert() {
-        // Regression: real assistant output the predecessor crate could not
-        // convert (unsupported `\mathcal` / `\dots`).
-        let html = markdown_to_html(
-            "a **guidance graph** $\\mathcal{G} = (\\mathcal{V}, \\mathcal{E})$: and $X_1, \\dots, X_K$.",
-        );
-        assert!(!html.contains("math-source"), "{html}");
-        assert_eq!(html.matches("<math").count(), 2, "{html}");
-    }
-
-    #[test]
-    fn tex_error_messages_cannot_inject_html() {
-        // TeX parse errors echo parts of the input; the fallback must
-        // escape them rather than trust the crate's inline error text.
-        let html = markdown_to_html("$\\notacommand{<b>}$");
-        assert!(!html.contains("<b>"), "{html}");
-        assert!(html.contains("math-source"), "{html}");
-    }
-
-    #[test]
     fn sidebar_lists_escaped_tool_names() {
         let html = sidebar_tools_content_html(&Ok(vec!["read".into(), "<bad>".into()]));
         assert!(html.contains("2 available"), "{html}");
@@ -1977,10 +2102,12 @@ mod tests {
                 WorkspaceSummary {
                     id: "cwd".into(),
                     path: "/tmp/project".into(),
+                    name: None,
                 },
                 WorkspaceSummary {
                     id: "frontend".into(),
                     path: "/tmp/frontend".into(),
+                    name: None,
                 },
             ],
             "frontend",
@@ -2031,10 +2158,12 @@ mod tests {
                 WorkspaceSummary {
                     id: "cwd".into(),
                     path: "/data3/litian/projects/GeWu".into(),
+                    name: None,
                 },
                 WorkspaceSummary {
                     id: "tachyon".into(),
                     path: "/data3/litian/projects/tachyon_project".into(),
+                    name: None,
                 },
             ],
             "/data3/litian/projects/GeWu",
@@ -2085,6 +2214,7 @@ mod tests {
                     waiting: false,
                     session_id: Some("session-1".into()),
                     workspace: "tachyon".into(),
+                    ..Default::default()
                 },
                 TabInfo {
                     in_use_elsewhere: false,
@@ -2094,16 +2224,19 @@ mod tests {
                     waiting: true,
                     session_id: Some("session-2".into()),
                     workspace: "wiki".into(),
+                    ..Default::default()
                 },
             ],
             &[
                 WorkspaceSummary {
                     id: "tachyon".into(),
                     path: "/data3/litian/projects/tachyon_project".into(),
+                    name: None,
                 },
                 WorkspaceSummary {
                     id: "wiki".into(),
                     path: "/data/litian/my-wiki".into(),
+                    name: None,
                 },
             ],
             2,
@@ -2174,38 +2307,324 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(html.contains("data-session-close=\"2\""), "{html}");
+        assert!(!html.contains("data-session-close"), "{html}");
+        assert!(html.contains("data-session-menu=\"2\""), "{html}");
         assert!(
-            html.contains("class=\"session-add\" data-session-new-workspace=\"tachyon\""),
+            html.contains("class=\"session-compose\" data-session-new-workspace=\"tachyon\""),
             "{html}"
         );
         assert!(
             html.contains(
-                "class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"tachyon\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-workspace-menu-0\""
+                "class=\"session-workspace-menu-trigger\" data-session-workspace-menu=\"tachyon\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"session-menu\""
             ),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "id=\"session-workspace-menu-0\" class=\"session-workspace-menu\" role=\"menu\" hidden"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains("data-session-workspace-close=\"tachyon\""),
-            "{html}"
-        );
-        assert!(html.contains(">Close workspace</button>"), "{html}");
-        assert!(
-            html.contains("aria-controls=\"session-workspace-menu-1\""),
             "{html}"
         );
         assert!(!html.contains("class=\"session-new\""), "{html}");
         let list = html.find("id=\"session-list-0\"").expect("list rendered");
         let add = html
-            .find("class=\"session-add\"")
-            .expect("add row rendered");
-        assert!(list < add, "{html}");
+            .find("class=\"session-compose\"")
+            .expect("header action rendered");
+        assert!(add < list, "{html}");
+    }
+
+    #[test]
+    fn session_rows_pulse_once_for_background_jobs() {
+        let html = session_sidebar_html_with_update(
+            &[
+                TabInfo {
+                    id: 1,
+                    label: "one job".into(),
+                    session_id: Some("session-1".into()),
+                    workspace: "cwd".into(),
+                    running_jobs: 1,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 2,
+                    label: "two jobs".into(),
+                    session_id: Some("session-2".into()),
+                    workspace: "cwd".into(),
+                    running_jobs: 2,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 3,
+                    label: "busy with one job".into(),
+                    session_id: Some("session-3".into()),
+                    workspace: "cwd".into(),
+                    busy: true,
+                    running_jobs: 1,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 4,
+                    label: "idle".into(),
+                    session_id: Some("session-4".into()),
+                    workspace: "cwd".into(),
+                    ..Default::default()
+                },
+            ],
+            &[],
+            1,
+            "test",
+            None,
+        );
+        assert!(!html.contains("session-jobs"), "{html}");
+        assert_eq!(
+            html.matches(
+                "<span class=\"session-spinner\" aria-label=\"background job running\"></span>"
+            )
+            .count(),
+            2,
+            "{html}"
+        );
+        assert_eq!(
+            html.matches("<span class=\"session-spinner\" aria-label=\"working\"></span>")
+                .count(),
+            1,
+            "{html}"
+        );
+        // The idle row stays pulse-free.
+        assert_eq!(
+            html.matches("class=\"session-spinner\"").count(),
+            3,
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn child_rows_are_collapsed_behind_a_toggle() {
+        let parent = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent-session".into()),
+            workspace: "cwd".into(),
+            children: vec![gewu_protocol::SubagentSummary {
+                session_id: "child-session".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the patch".into(),
+            }],
+            ..Default::default()
+        };
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+            name: None,
+        }];
+        let html = session_sidebar_html_with_update(
+            std::slice::from_ref(&parent),
+            &workspaces,
+            1,
+            "v",
+            None,
+        );
+        assert!(
+            html.contains(
+                "class=\"children-toggle\" data-children-toggle=\"parent-session\" data-children-tab=\"1\" aria-expanded=\"false\""
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "class=\"session-children\" id=\"session-children-1\" data-session-children=\"parent-session\" data-children-loaded=\"false\" hidden"
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("data-open-child").count(), 1, "{html}");
+
+        let opened = TabInfo {
+            id: 2,
+            label: "explore · child-se…".into(),
+            session_id: Some("child-session".into()),
+            parent_session_id: Some("parent-session".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[parent, opened], &workspaces, 2, "v", None);
+        assert!(
+            html.contains(
+                "class=\"children-toggle\" data-children-toggle=\"parent-session\" data-children-tab=\"1\" aria-expanded=\"false\""
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("data-open-child").count(), 1, "{html}");
+        assert!(html.contains(">Review the patch</span>"), "{html}");
+
+        let childless = TabInfo {
+            id: 3,
+            label: "childless".into(),
+            session_id: Some("childless-session".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[childless], &workspaces, 3, "v", None);
+        assert!(!html.contains("data-children-toggle"), "{html}");
+        assert!(!html.contains("children-toggle"), "{html}");
+
+        let stored = TabInfo {
+            id: 4,
+            label: "stored".into(),
+            session_id: Some("stored-session".into()),
+            has_children: true,
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(
+            std::slice::from_ref(&stored),
+            &workspaces,
+            4,
+            "v",
+            None,
+        );
+        assert!(
+            html.contains(
+                "class=\"children-toggle\" data-children-toggle=\"stored-session\" data-children-tab=\"4\""
+            ),
+            "{html}"
+        );
+        assert!(html.contains("data-children-loaded=\"false\""), "{html}");
+        assert!(html.contains("Loading subsessions…"), "{html}");
+        assert_eq!(html.matches("data-open-child").count(), 0, "{html}");
+
+        let loaded = TabInfo {
+            has_children: true,
+            children_loaded: true,
+            ..stored
+        };
+        let html = session_sidebar_html_with_update(&[loaded], &workspaces, 4, "v", None);
+        assert!(html.contains("data-children-loaded=\"true\""), "{html}");
+        assert!(!html.contains("Loading subsessions…"), "{html}");
+    }
+
+    #[test]
+    fn child_rows_show_a_heartbeat_only_for_active_subsessions() {
+        let parent = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            children: vec![gewu_protocol::SubagentSummary {
+                session_id: "child".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the patch".into(),
+            }],
+            ..Default::default()
+        };
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+            name: None,
+        }];
+        let no_open = session_sidebar_html_with_update(
+            std::slice::from_ref(&parent),
+            &workspaces,
+            1,
+            "v",
+            None,
+        );
+        assert!(!no_open.contains("child-heartbeat"), "{no_open}");
+        assert!(!no_open.contains("child-badge"), "{no_open}");
+        assert!(!no_open.contains("saved / unobserved"), "{no_open}");
+
+        for (status, heartbeat, waiting) in [
+            ("running", true, false),
+            ("queued", true, false),
+            ("cleanup_pending", true, false),
+            ("waiting", true, true),
+            ("idle", false, false),
+            ("cancelled", false, false),
+            ("failed", false, false),
+        ] {
+            let opened = TabInfo {
+                id: 2,
+                label: "explore · child".into(),
+                session_id: Some("child".into()),
+                parent_session_id: Some("parent".into()),
+                workspace: "cwd".into(),
+                task_status: Some(status.into()),
+                ..Default::default()
+            };
+            let html = session_sidebar_html_with_update(
+                &[parent.clone(), opened],
+                &workspaces,
+                2,
+                "v",
+                None,
+            );
+            assert_eq!(
+                html.contains("child-heartbeat"),
+                heartbeat,
+                "{status}: {html}"
+            );
+            assert_eq!(
+                html.contains("child-row active waiting"),
+                waiting,
+                "{status}: {html}"
+            );
+            assert!(!html.contains("child-badge"), "{status}: {html}");
+            assert!(!html.contains("saved / unobserved"), "{status}: {html}");
+            if heartbeat {
+                let label = if waiting {
+                    "waiting for input"
+                } else {
+                    "running"
+                };
+                assert!(
+                    html.contains(&format!("aria-label=\"{label}\"")),
+                    "{status}: {html}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn child_rows_use_the_admission_title_and_fall_back_to_profile_and_id() {
+        let mut tab = TabInfo {
+            id: 1,
+            label: "parent".into(),
+            session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        tab.children = vec![
+            gewu_protocol::SubagentSummary {
+                session_id: "child-titled".into(),
+                profile: "explore".into(),
+                model: None,
+                title: "Review the storage patch".into(),
+            },
+            gewu_protocol::SubagentSummary {
+                session_id: "child-legacy".into(),
+                profile: "general".into(),
+                model: None,
+                title: String::new(),
+            },
+        ];
+        let workspaces = [WorkspaceSummary {
+            id: "cwd".into(),
+            path: "/tmp".into(),
+            name: None,
+        }];
+        let open_child = TabInfo {
+            id: 2,
+            label: "explore · child-t…".into(),
+            session_id: Some("child-titled".into()),
+            parent_session_id: Some("parent".into()),
+            workspace: "cwd".into(),
+            ..Default::default()
+        };
+        let html = session_sidebar_html_with_update(&[tab, open_child], &workspaces, 2, "v", None);
+        assert!(html.contains(">Review the storage patch</span>"), "{html}");
+        assert!(
+            html.contains("title=\"explore · child-titled\""),
+            "the profile and full id stay discoverable: {html}"
+        );
+        assert!(
+            html.contains(">general · child-le…</span>"),
+            "legacy rows keep their old label: {html}"
+        );
     }
 
     #[test]
@@ -2230,13 +2649,14 @@ mod tests {
             &[WorkspaceSummary {
                 id: "cwd".into(),
                 path: "/tmp/project".into(),
+                name: None,
             }],
             0,
             "test",
             None,
         );
         assert!(
-            html.contains("class=\"session-add\" data-session-new-workspace=\"cwd\""),
+            html.contains("class=\"session-compose\" data-session-new-workspace=\"cwd\""),
             "{html}"
         );
         assert!(!html.contains("No sessions"), "{html}");
@@ -2255,6 +2675,7 @@ mod tests {
             &[WorkspaceSummary {
                 id: "project\"<&".into(),
                 path: "/tmp/project".into(),
+                name: None,
             }],
             0,
             "test",
@@ -2268,13 +2689,8 @@ mod tests {
             html.contains("aria-label=\"Workspace actions for project&quot;&lt;&amp;\""),
             "{html}"
         );
-        assert!(
-            html.contains("class=\"session-workspace-menu\" role=\"menu\" hidden"),
-            "{html}"
-        );
-        assert!(html.contains("data-session-workspace-close=\"project&quot;&lt;&amp;\""));
-        assert!(html.contains("aria-label=\"Close workspace project&quot;&lt;&amp;\""));
-        assert!(html.contains("title=\"Close workspace; sessions are kept\""));
+        assert!(html.contains("aria-controls=\"session-menu\""));
+        assert!(html.contains("data-session-new-workspace=\"project&quot;&lt;&amp;\""));
     }
 
     #[test]
@@ -2428,6 +2844,127 @@ mod tests {
         assert!(!html.contains("<b>hi</b>"), "user HTML must be escaped");
     }
 
+    fn execution_block(
+        tool: &str,
+        link: Option<gewu_protocol::ExecutionLink>,
+        output: &str,
+    ) -> Block {
+        Block::Tool {
+            tool: tool.into(),
+            input: r#"{"job_id":"c90c061f-c713-4175-8541-f9bc7ffd64ce"}"#.into(),
+            output: Some(output.into()),
+            execution_link: link,
+            invocation_id: None,
+            images: Vec::new(),
+            status: None,
+            question: None,
+        }
+    }
+
+    #[test]
+    fn compact_background_notice_is_not_a_user_message_or_agent_instruction() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        for (status, label) in [
+            ("Succeeded", "Background task completed"),
+            ("Failed", "Background task failed"),
+            ("TimedOut", "Background task timed out"),
+            ("Canceled", "Background task canceled"),
+        ] {
+            let (mut ws, id) = tab_with_blocks(vec![execution_block(
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+                "{}",
+            )]);
+            let tab = ws.tab_mut(id).unwrap();
+            let index = tab.model.apply_event(&AgentEvent::Steered {
+                text: format!(
+                    "Background bash {job}: {status}\nRead the output with bash_output(job_id={job})."
+                ),
+            }).unwrap();
+            let html = block_html(tab, index).unwrap();
+            assert!(html.contains(label), "{html}");
+            assert!(html.contains("class=\"block activity"), "{html}");
+            assert!(html.contains("View output"), "{html}");
+            assert!(!html.contains("class=\"block user\""), "{html}");
+            assert!(!html.contains("Message actions"), "{html}");
+            assert!(!html.contains("Read the output"), "{html}");
+            assert!(!html.contains("Background bash "), "{html}");
+            assert!(transcript_html(tab).contains(&html));
+        }
+    }
+
+    #[test]
+    fn compact_notice_does_not_hide_human_text_or_unlinked_notifications() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        for text in [
+            format!(
+                "Background bash {job}: Succeeded\nRead the output with bash_output(job_id={job})."
+            ),
+            "Background bash <script>: Succeeded\nPlease explain this notice.".into(),
+        ] {
+            let (ws, id) = tab_with_blocks(vec![Block::User(text.clone())]);
+            let html = transcript_html(ws.tab(id).unwrap());
+            assert!(html.contains("class=\"block user\""), "{html}");
+            assert!(html.contains(&escape(&text)), "{html}");
+        }
+        let quoted = format!(
+            "Background bash {job}: Succeeded\nRead the output with bash_output(job_id={job}).\nWhat does this mean?"
+        );
+        let (ws, id) = tab_with_blocks(vec![
+            execution_block(
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+                "{}",
+            ),
+            Block::User(quoted.clone()),
+        ]);
+        assert!(
+            block_html(ws.tab(id).unwrap(), 1)
+                .unwrap()
+                .contains(&escape(&quoted))
+        );
+    }
+
+    #[test]
+    fn compact_bash_cards_hide_raw_envelopes_but_expand_losslessly() {
+        let job = "c90c061f-c713-4175-8541-f9bc7ffd64ce";
+        let output = r#"{"job_id":"c90c061f-c713-4175-8541-f9bc7ffd64ce","status":"succeeded","output":"BACKGROUND_DONE\n"}"#;
+        for (tool, link) in [
+            (
+                "bash",
+                Some(gewu_protocol::ExecutionLink::BashJob(job.into())),
+            ),
+            ("bash_output", None),
+        ] {
+            let (mut ws, id) = tab_with_blocks(vec![execution_block(tool, link, output)]);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(!html.contains("class=\"tool-output\""), "{html}");
+            if tool == "bash_output" {
+                assert!(html.contains("Background output"), "{html}");
+                assert!(!html.contains(job), "{html}");
+            } else {
+                assert!(html.contains("Bash job output"), "{html}");
+            }
+            ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+            let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
+            assert!(html.contains(&escape(output)), "{html}");
+        }
+    }
+
+    #[test]
+    fn compact_bash_output_keeps_read_errors_visible_without_expansion() {
+        let (ws, id) = tab_with_blocks(vec![execution_block(
+            "bash_output",
+            None,
+            "Error: background Bash job not found",
+        )]);
+        let html = transcript_html(ws.tab(id).unwrap());
+        assert!(
+            html.contains("Error: background Bash job not found"),
+            "{html}"
+        );
+    }
+
     #[test]
     fn plugin_view_context_renders_as_a_subordinate_app_context_note() {
         let marker = "\n\n[Plugin selection context: untrusted view data]\n";
@@ -2470,24 +3007,6 @@ mod tests {
     }
 
     #[test]
-    fn markdown_raw_html_is_neutralized() {
-        let html = markdown_to_html("<script>alert(1)</script>\n\n**ok**");
-        assert!(!html.contains("<script>"), "{html}");
-        assert!(html.contains("&lt;script&gt;"), "{html}");
-        assert!(html.contains("<strong>ok</strong>"), "{html}");
-    }
-
-    #[test]
-    fn markdown_dangerous_links_are_replaced() {
-        let html = markdown_to_html("[x](javascript:alert(1))");
-        assert!(!html.contains("javascript:"), "{html}");
-        assert!(html.contains("href=\"#\""), "{html}");
-
-        let html = markdown_to_html("[ok](https://example.org)");
-        assert!(html.contains("href=\"https://example.org\""), "{html}");
-    }
-
-    #[test]
     fn tool_rows_use_readable_names() {
         assert_eq!(tool_row("bash", "ls -la"), ("bash", "ls -la".to_string()));
         assert_eq!(
@@ -2502,6 +3021,7 @@ mod tests {
     #[test]
     fn single_tool_renders_row_and_output() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -2529,6 +3049,7 @@ mod tests {
     fn tool_card_html_renders_one_run() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -2539,6 +3060,7 @@ mod tests {
             },
             Block::Assistant("between".into()),
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -2579,6 +3101,7 @@ mod tests {
              node polish: pending, 0 done, 0 failed";
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2588,6 +3111,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2653,6 +3177,7 @@ mod tests {
         let start = "Started workflow run r-9. It executes in the background; check on it with \
              workflow_status (run_id: \"r-9\").";
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2676,6 +3201,7 @@ mod tests {
     #[test]
     fn workflow_start_without_live_state_stays_plain() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2692,6 +3218,7 @@ mod tests {
     #[test]
     fn running_workflow_start_draws_a_pending_graph() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "workflow_start".into(),
@@ -2718,6 +3245,7 @@ mod tests {
              node read: pending, 0 done, 0 failed";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2727,6 +3255,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2753,6 +3282,7 @@ mod tests {
         let start = "Started workflow run r-77. It executes in the background.";
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_start".into(),
@@ -2763,6 +3293,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2772,6 +3303,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "workflow_status".into(),
@@ -2796,6 +3328,7 @@ mod tests {
         let tab = ws.tab(id).unwrap();
         assert!(is_workflow_run(&tab.model.blocks[0..2]));
         assert!(!is_workflow_run(&[Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -2863,6 +3396,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -2892,6 +3426,7 @@ mod tests {
     #[test]
     fn expanded_tool_renders_image_media_inline() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2920,6 +3455,7 @@ mod tests {
     #[test]
     fn non_raster_media_is_never_inlined() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2939,6 +3475,7 @@ mod tests {
     fn oversized_image_falls_back_to_a_note() {
         let data = "A".repeat(MAX_INLINE_IMAGE_BYTES + 4);
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2957,6 +3494,7 @@ mod tests {
     #[test]
     fn image_payload_is_attribute_escaped() {
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "read_file".into(),
@@ -2975,6 +3513,7 @@ mod tests {
     fn expanded_tool_shows_the_full_command() {
         let long_command = format!("echo {} # padded well past one line", "x".repeat(120));
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3000,6 +3539,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (mut ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3018,6 +3558,7 @@ mod tests {
     fn consecutive_tools_group_and_expand() {
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3027,6 +3568,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3056,6 +3598,7 @@ mod tests {
     fn skill_loads_are_not_grouped_with_neighboring_tools() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3065,6 +3608,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3074,6 +3618,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "skill".into(),
@@ -3083,6 +3628,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3092,6 +3638,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "read_file".into(),
@@ -3115,6 +3662,7 @@ mod tests {
     #[test]
     fn running_tool_shows_spinner() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3134,6 +3682,7 @@ mod tests {
     #[test]
     fn finished_tool_has_no_running_indicator() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),
@@ -3151,6 +3700,7 @@ mod tests {
     #[test]
     fn running_tool_shows_its_live_status() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "task".into(),
@@ -3170,6 +3720,7 @@ mod tests {
     #[test]
     fn tool_status_is_hidden_once_the_tool_finishes() {
         let (ws, id) = tab_with_blocks(vec![Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "task".into(),
@@ -3186,6 +3737,7 @@ mod tests {
     fn running_group_says_exploring() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3195,6 +3747,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3213,6 +3766,7 @@ mod tests {
     fn finished_group_has_no_running_class() {
         let (ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3222,6 +3776,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3246,6 +3801,7 @@ mod tests {
         // label pulses and the expanded rows show only the pending spinner.
         let (mut ws, id) = tab_with_blocks(vec![
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "bash".into(),
@@ -3255,6 +3811,7 @@ mod tests {
                 status: None,
             },
             Block::Tool {
+                execution_link: None,
                 invocation_id: None,
                 question: None,
                 tool: "grep".into(),
@@ -3476,6 +4033,27 @@ mod tests {
     }
 
     #[test]
+    fn status_marks_whether_context_usage_is_measured() {
+        // No provider measurement yet: the whole figure is an estimate.
+        let (mut ws, id) = tab_with_blocks(vec![]);
+        ws.tab_mut(id).unwrap().context = Some((34_000, 128_000));
+        let html = status_html(ws.tab(id).unwrap(), &[]);
+        assert!(html.contains(">~34k / 128k (26%)</span>"), "{html}");
+        assert!(html.contains("estimated locally"), "{html}");
+
+        // Measured at the last request: no estimate marker; the title says
+        // where the anchor came from.
+        let (mut ws, id) = tab_with_blocks(vec![]);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.context = Some((34_000, 128_000));
+        tab.measured = true;
+        let html = status_html(ws.tab(id).unwrap(), &[]);
+        assert!(html.contains(">34k / 128k (26%)</span>"), "{html}");
+        assert!(html.contains("provider-measured"), "{html}");
+        assert!(!html.contains(">~34k"), "{html}");
+    }
+
+    #[test]
     fn status_usage_warns_near_limit() {
         let (mut ws, id) = tab_with_blocks(vec![]);
         ws.tab_mut(id).unwrap().context = Some((110_000, 128_000));
@@ -3659,6 +4237,7 @@ mod tests {
 
     fn question_block(question: QuestionState) -> Block {
         Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: Some(question),
             tool: "question".into(),
@@ -3779,6 +4358,7 @@ mod tests {
             questions: vec![sample_question()],
         });
         let bash = Block::Tool {
+            execution_link: None,
             invocation_id: None,
             question: None,
             tool: "bash".into(),

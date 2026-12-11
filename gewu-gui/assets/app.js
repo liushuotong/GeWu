@@ -5,6 +5,7 @@
 // inserted with textContent, never innerHTML.
 
 import {panelHost} from './panels.mjs';
+import {mountChat} from '/chat-ui/chat.js';
 
 (() => {
   "use strict";
@@ -12,8 +13,12 @@ import {panelHost} from './panels.mjs';
   const TOKEN_KEY = "gewu-gui-token";
   const SIDEBAR_KEY = "gewu-gui-sidebar";
   const SESSIONS_KEY = "gewu-gui-sessions";
-  const WORKSPACES_KEY = "gewu-gui-collapsed-workspaces";
+  const GROUPS_KEY = "gewu-gui-session-visible-counts";
+  const SESSION_PAGE = 5;
+  const SESSIONS_WIDTH_KEY = "gewu-gui-session-sidebar-width";
   const MAX_RECONNECT_MS = 60000;
+  const OPEN_VIEWS_KEY = endpoint => `gewu-open-views.v2:${endpoint}`;
+  const LAST_VIEWS_KEY = endpoint => `gewu-last-views.v2:${endpoint}`;
 
   const el = {
     app: document.getElementById("app"),
@@ -25,20 +30,29 @@ import {panelHost} from './panels.mjs';
     status: document.getElementById("status"),
     composer: document.getElementById("composer"),
     prompt: document.getElementById("prompt"),
-    send: document.getElementById("send"),
     toasts: document.getElementById("toasts"),
     alerts: document.getElementById("alerts"),
+    jobsChip: document.getElementById("jobs-chip"),
+    jobsMenu: document.getElementById("jobs-menu"),
     login: document.getElementById("login"),
     loginForm: document.getElementById("login-form"),
     loginError: document.getElementById("login-error"),
     token: document.getElementById("token"),
     sidebar: document.getElementById("sidebar"),
     sessionSidebar: document.getElementById("session-sidebar"),
+    sessionsResizer: document.getElementById("sessions-resizer"),
     sessionsExpand: document.getElementById("sessions-expand"),
     filesExpand: document.getElementById("files-expand"),
     drawerBackdrop: document.getElementById("drawer-backdrop"),
     filePreview: document.getElementById("file-preview"),
     fileMenu: document.getElementById("file-menu"),
+    sessionMenu: document.getElementById("session-menu"),
+    renameDialog: document.getElementById("rename-dialog"),
+    renameForm: document.getElementById("rename-form"),
+    renameName: document.getElementById("rename-name"),
+    deleteDialog: document.getElementById("delete-dialog"),
+    deleteForm: document.getElementById("delete-form"),
+    deleteMessage: document.getElementById("delete-message"),
     workflowZoom: document.getElementById("workflow-zoom"),
     pluginHost: document.getElementById("plugin-host"),
     sidebarResizer: document.getElementById("sidebar-resizer"),
@@ -73,7 +87,14 @@ import {panelHost} from './panels.mjs';
     // base64 `data` for inline media or a workspace-relative `path` for
     // uploaded references.
     attachments: [],
+    drafts: new Map(),
+    revisions: new Map(),
+    pendingInputs: new Map(),
+    pendingStops: new Map(),
+    taskRequest: 0,
+    parentCanvasFocus: false,
   };
+  const chat = mountChat(el.composer.closest(".gewu-chat"), {onSend: submitPrompt});
 
   function loadToken() {
     try {
@@ -134,6 +155,7 @@ import {panelHost} from './panels.mjs';
     if (!open) setCanvasFocus(false);
     el.app.classList.toggle("sidebar-collapsed", !open);
     el.filesExpand.setAttribute("aria-expanded", String(open));
+    if (open && !narrowScreen()) setPanelWidth(loadPanelWidth(), false);
     if (!remember) return;
     try {
       localStorage.setItem(SIDEBAR_KEY, open ? "open" : "closed");
@@ -178,6 +200,69 @@ import {panelHost} from './panels.mjs';
     return Number.isFinite(saved) && saved >= PANEL_MIN ? saved : 240;
   }
 
+  function loadSessionsWidth() {
+    try {
+      const width = Number(localStorage.getItem(SESSIONS_WIDTH_KEY));
+      if (Number.isFinite(width) && width >= 200) return width;
+    } catch {}
+    return 280;
+  }
+
+  function sessionsWidthMax() {
+    const dock = el.app.classList.contains("sidebar-collapsed") ? 0
+      : el.sidebar.getBoundingClientRect().width;
+    return Math.max(200, Math.min(560, Math.floor(window.innerWidth - dock - TRANSCRIPT_MIN)));
+  }
+
+  function setSessionsWidth(px, remember) {
+    const max = sessionsWidthMax();
+    const width = px <= 0 ? 0 : Math.min(max, Math.max(200, Math.round(px)));
+    el.app.style.setProperty("--session-sidebar-width", `${width}px`);
+    el.sessionsResizer.setAttribute("aria-valuemax", String(max));
+    el.sessionsResizer.setAttribute("aria-valuenow", String(width));
+    if (remember && width > 0) {
+      try { localStorage.setItem(SESSIONS_WIDTH_KEY, String(width)); } catch {}
+    }
+  }
+
+  function installSessionsResizer() {
+    const handle = el.sessionsResizer;
+    let startX = 0, startWidth = 0;
+    const move = event => setSessionsWidth(startWidth + event.clientX - startX, false);
+    const stop = () => {
+      if (!handle.classList.contains("dragging")) return;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+      handle.classList.remove("dragging");
+      el.app.classList.remove("resizing");
+      setSessionsWidth(el.sessionSidebar.getBoundingClientRect().width, true);
+    };
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || el.app.classList.contains("sessions-collapsed")) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      startX = event.clientX;
+      startWidth = el.sessionSidebar.getBoundingClientRect().width;
+      handle.classList.add("dragging");
+      el.app.classList.add("resizing");
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", stop, {once:true});
+    });
+    handle.addEventListener("pointercancel", stop);
+    handle.addEventListener("lostpointercapture", stop);
+    handle.addEventListener("keydown", event => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      setSessionsWidth(el.sessionSidebar.getBoundingClientRect().width
+        + (event.key === "ArrowRight" ? 24 : -24), true);
+    });
+    window.addEventListener("resize", () => {
+      if (narrowScreen() || el.app.classList.contains("canvas-focus")) return;
+      if (!el.app.classList.contains("sessions-collapsed")) setSessionsWidth(loadSessionsWidth(), false);
+      if (!el.app.classList.contains("sidebar-collapsed")) setPanelWidth(loadPanelWidth(), false);
+    });
+  }
+
   function installSidebarResizer() {
     setPanelWidth(loadPanelWidth(), false);
     const handle = el.sidebarResizer;
@@ -219,6 +304,9 @@ import {panelHost} from './panels.mjs';
   function setSessionsOpen(open, remember) {
     el.app.classList.toggle("sessions-collapsed", !open);
     el.sessionsExpand.setAttribute("aria-expanded", String(open));
+    setSessionsWidth(open ? loadSessionsWidth() : 0, false);
+    if (!narrowScreen() && !el.app.classList.contains("sidebar-collapsed")
+        && !el.app.classList.contains("canvas-focus")) setPanelWidth(loadPanelWidth(), false);
     if (!remember) return;
     try {
       localStorage.setItem(SESSIONS_KEY, open ? "open" : "closed");
@@ -227,36 +315,63 @@ import {panelHost} from './panels.mjs';
     }
   }
 
-  function loadCollapsedWorkspaces() {
+  const visibleCounts = (() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(WORKSPACES_KEY) || "[]");
-      return Array.isArray(saved)
-        ? new Set(saved.filter((id) => typeof id === "string"))
-        : new Set();
-    } catch {
-      return new Set();
-    }
+      const saved = JSON.parse(localStorage.getItem(GROUPS_KEY) || "[]");
+      if (Array.isArray(saved)) return new Map(saved.filter(entry =>
+        Array.isArray(entry) && typeof entry[0] === "string"
+        && Number.isSafeInteger(entry[1]) && entry[1] >= 0));
+    } catch {}
+    return new Map();
+  })();
+
+  // Child summaries start collapsed; this set only keeps the reader's
+  // expansion while the page is open, and survives sidebar redraws.
+  const expandedChildren = new Set();
+
+  function setChildrenExpanded(toggle, expanded) {
+    const list = document.getElementById(toggle.getAttribute("aria-controls"));
+    const row = toggle.closest(".session-row");
+    const open = expanded && !!row && !row.hidden;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "−" : "+";
+    const label = open ? "Collapse subsessions" : "Expand subsessions";
+    toggle.setAttribute("aria-label", label);
+    toggle.title = label;
+    if (list) list.hidden = !open;
   }
 
-  const collapsedWorkspaces = loadCollapsedWorkspaces();
-
-  function saveCollapsedWorkspaces() {
-    try {
-      localStorage.setItem(WORKSPACES_KEY, JSON.stringify([...collapsedWorkspaces]));
-    } catch {
-      // The state still applies to this page.
-    }
+  function toggleChildren(toggle) {
+    const id = toggle.dataset.childrenToggle;
+    if (expandedChildren.has(id)) expandedChildren.delete(id);
+    else expandedChildren.add(id);
+    setChildrenExpanded(toggle, expandedChildren.has(id));
   }
 
-  function applyWorkspaceCollapseState() {
+  function applySessionFoldState() {
     for (const group of el.sessionSidebar.querySelectorAll("[data-session-workspace-group]")) {
-      const collapsed = collapsedWorkspaces.has(group.dataset.sessionWorkspaceGroup);
-      group.classList.toggle("collapsed", collapsed);
-      const toggle = group.querySelector("[data-session-workspace-toggle]");
-      if (toggle) toggle.setAttribute("aria-expanded", String(!collapsed));
-      const list = group.querySelector(".session-list");
-      if (list) list.hidden = collapsed;
+      const count = visibleCounts.get(group.dataset.sessionWorkspaceGroup) ?? SESSION_PAGE;
+      const rows = [...group.querySelectorAll(".session-list > .session-row")];
+      group.classList.toggle("collapsed", count === 0);
+      group.querySelector("[data-session-workspace-toggle]")?.setAttribute("aria-expanded", String(count > 0));
+      group.querySelector(".session-list").hidden = count === 0;
+      rows.forEach((row,index) => { row.hidden = index >= count && !row.classList.contains("active"); });
+      for (const toggle of group.querySelectorAll("[data-children-toggle]")) {
+        setChildrenExpanded(toggle, expandedChildren.has(toggle.dataset.childrenToggle));
+      }
+      const remaining = rows.filter(row => row.hidden).length;
+      const more = group.querySelector("[data-session-more]");
+      more.hidden = remaining === 0;
+      more.textContent = `Show ${Math.min(SESSION_PAGE, remaining)} more`;
+      more.setAttribute("aria-expanded", String(count > SESSION_PAGE));
+      group.querySelector("[data-session-less]").hidden = count <= SESSION_PAGE;
     }
+  }
+
+  function setVisibleCount(id, count) {
+    visibleCounts.set(id, count);
+    try { localStorage.setItem(GROUPS_KEY, JSON.stringify([...visibleCounts])); } catch {}
+    applySessionFoldState();
   }
 
   function setSessionSidebarHtml(html) {
@@ -266,22 +381,23 @@ import {panelHost} from './panels.mjs';
     const scroller = el.sessionSidebar.querySelector(".session-workspace-groups");
     const scrollTop = scroller ? scroller.scrollTop : 0;
     el.sessionSidebar.innerHTML = html || "";
-    applyWorkspaceCollapseState();
+    applySessionFoldState();
+    if (sessionMenuTarget) {
+      const target = sessionTargetElement(sessionMenuTarget);
+      if (!target) closeSessionMenu();
+      else target.closest(".session-row, .session-workspace-group")
+        .querySelector('[aria-controls="session-menu"]').setAttribute("aria-expanded", "true");
+    }
     const replaced = el.sessionSidebar.querySelector(".session-workspace-groups");
     if (replaced) replaced.scrollTop = scrollTop;
   }
 
   function toggleWorkspaceGroup(id) {
-    if (collapsedWorkspaces.has(id)) collapsedWorkspaces.delete(id);
-    else collapsedWorkspaces.add(id);
-    saveCollapsedWorkspaces();
-    applyWorkspaceCollapseState();
+    setVisibleCount(id, (visibleCounts.get(id) ?? SESSION_PAGE) === 0 ? SESSION_PAGE : 0);
   }
 
   function expandWorkspace(id) {
-    if (!collapsedWorkspaces.delete(id)) return;
-    saveCollapsedWorkspaces();
-    applyWorkspaceCollapseState();
+    if (visibleCounts.get(id) === 0) setVisibleCount(id, SESSION_PAGE);
   }
 
   function toggleSessions() {
@@ -302,6 +418,7 @@ import {panelHost} from './panels.mjs';
   });
 
   document.addEventListener("keydown", (event) => {
+    if (document.querySelector("dialog[open]")) return;
     if (event.key !== "Escape" || !narrowScreen()) return;
     if (!el.app.classList.contains("sessions-collapsed")) {
       setSessionsOpen(false, false);
@@ -323,11 +440,30 @@ import {panelHost} from './panels.mjs';
 
   // -- connection ---------------------------------------------------------
 
+  // Accepts a stored view snapshot, or null when it is unusable.
+  function storedViews(saved) {
+    if (Array.isArray(saved?.tabs) && saved.tabs.length <= 256
+        && Number.isSafeInteger(saved.active) && saved.active >= 0
+        && saved.tabs.every(tab => tab && typeof tab.workspace === "string"
+          && (tab.session_id === null || typeof tab.session_id === "string")
+          && (tab.parent_session_id == null || typeof tab.parent_session_id === "string"))) return saved;
+    return null;
+  }
+
+  function readViews(storage, key) {
+    try { return storedViews(JSON.parse(storage.getItem(key))); } catch { return null; }
+  }
+
   async function boot() {
     try {
       const response = await fetch("/api/config", { cache: "no-store" });
       const config = await response.json();
       state.authRequired = Boolean(config.auth_required);
+      state.endpoint = config.server || "";
+      // This browser tab's live views win; a fresh tab or window reopens the
+      // last set any window left behind instead of a default view.
+      state.openViews = readViews(sessionStorage, OPEN_VIEWS_KEY(state.endpoint))
+        || readViews(localStorage, LAST_VIEWS_KEY(state.endpoint));
     } catch (error) {
       showAlert(`Could not reach gewu-gui: ${error.message}`);
     }
@@ -356,9 +492,13 @@ import {panelHost} from './panels.mjs';
     clearReconnect();
 
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-    let resume = "";
-    try { resume = sessionStorage.getItem("gewu-active-chat") || ""; } catch {}
-    const url = `${scheme}//${location.host}/ws?chat=${encodeURIComponent(resume)}`;
+    const url = new URL(`${scheme}//${location.host}/ws`);
+    if (!state.openViews) {
+      try {
+        const resume = sessionStorage.getItem("gewu-active-chat");
+        if (resume) url.searchParams.set("chat", resume);
+      } catch {}
+    }
     const ws = new WebSocket(url);
     state.ws = ws;
 
@@ -376,6 +516,7 @@ import {panelHost} from './panels.mjs';
       if (state.authRequired) {
         send({ op: "auth", token: state.token });
       }
+      send({op:"initialize", views:state.openViews || null});
     });
 
     ws.addEventListener("message", (event) => {
@@ -398,6 +539,17 @@ import {panelHost} from './panels.mjs';
       state.follow.clear();
       state.loadingEarlier = false;
       closePendingPreview();
+      closeObservation();
+      pendingDetach.clear();
+      for (const pending of state.pendingInputs.values()) {
+        clearTimeout(pending.timer);pending.inflight=false;
+      }
+      for (const pending of state.pendingStops.values()) clearTimeout(pending.timer);
+      state.pendingStops.clear();
+      closeSessionMenu();
+      el.renameDialog.close();
+      el.deleteDialog.close();
+      document.getElementById("session-history")?.close();
       updateComposer();
       if (state.authRequired && !state.token) {
         setOffline(false);
@@ -615,6 +767,10 @@ import {panelHost} from './panels.mjs';
       el.sidebarResizer.setAttribute('aria-valuemin', String(PANEL_MIN));
       el.sidebarResizer.setAttribute('aria-valuemax', String(panelWidthMax()));
       el.sidebarResizer.setAttribute('aria-valuenow', getComputedStyle(el.app).getPropertyValue('--panel-width').trim().replace('px',''));
+      if (!narrowScreen()) {
+        if (!el.app.classList.contains('sessions-collapsed')) setSessionsWidth(loadSessionsWidth(), false);
+        if (!el.app.classList.contains('sidebar-collapsed')) setPanelWidth(loadPanelWidth(), false);
+      }
     }
     syncCanvasDock();
     return {maximized:on};
@@ -733,16 +889,62 @@ import {panelHost} from './panels.mjs';
     setSidebarTab(state.sidebarTab || 'files');
   }
 
+  function rememberViews(tabs, active) {
+    state.openViews = {
+      tabs: tabs.map(tab => ({
+        session_id: tab.session_id,
+        workspace: tab.workspace,
+        parent_session_id: tab.parent_session_id ?? null,
+      })),
+      active: tabs.findIndex(tab => tab.id === active),
+    };
+    const serialized = JSON.stringify(state.openViews);
+    try { sessionStorage.setItem(OPEN_VIEWS_KEY(state.endpoint), serialized); } catch {}
+    try { localStorage.setItem(LAST_VIEWS_KEY(state.endpoint), serialized); } catch {}
+  }
+
   function syncPanels(message) {
+    rememberViews(message.tabs, message.active);
     pluginTabs = message.tabs;
-    panels.switchTab(pluginTabs.find(tab=>tab.id===message.active));
+    if (activeView()?.parent_session_id) {
+      clearTimeout(panelSyncTimer);
+      return;
+    }
+    panels.switchTab(activeView());
     mountPanels();
     schedulePanelSync();
   }
 
   function schedulePanelSync() {
     clearTimeout(panelSyncTimer);
-    panelSyncTimer = setTimeout(() => panels.sync(), 120);
+    if (!activeView()?.parent_session_id) panelSyncTimer = setTimeout(() => panels.sync(), 120);
+  }
+
+  function activeView() { return pluginTabs.find(tab=>tab.id===state.active); }
+
+  function selectView(message) {
+    if (state.active && state.active !== message.active) {
+      state.drafts.set(state.active, {
+        text:el.prompt.value,start:el.prompt.selectionStart,end:el.prompt.selectionEnd,
+        attachments:state.attachments,revision:state.revisions.get(state.active)||0,
+      });
+      if (state.transcriptTab != null) state.scrollTops.set(state.transcriptTab,el.transcript.scrollTop);
+      const draft=state.drafts.get(message.active);
+      el.prompt.value=draft?.text||'';
+      state.attachments=draft?.attachments||[];
+      el.prompt.setSelectionRange(draft?.start||0,draft?.end||0);
+      renderAttachments();autosize();
+    }
+    state.active=message.active;
+    pluginTabs=message.tabs;
+    syncJobsChip();
+    const child=!!activeView()?.parent_session_id, wasChild=el.app.classList.contains('child-view');
+    if (child && !wasChild) {
+      state.parentCanvasFocus=el.app.classList.contains('canvas-focus');
+      if (state.parentCanvasFocus) setCanvasFocus(false);
+    } else if (!child && wasChild && state.parentCanvasFocus) setCanvasFocus(true);
+    el.app.classList.toggle('child-view',child);
+    el.prompt.placeholder=activeView()?.parent_session_id?'Follow-up instructions for this child':'Message GeWu…';
   }
 
   // -- server messages ----------------------------------------------------
@@ -798,7 +1000,8 @@ import {panelHost} from './panels.mjs';
         }
         break;
       case "snapshot":
-        state.active = message.active;
+        if (observation?.tab && observation.tab !== message.active) closeObservation();
+        selectView(message);
         state.ready = true;
         state.transcriptTab = message.active;
         state.loadingEarlier = false;
@@ -813,11 +1016,12 @@ import {panelHost} from './panels.mjs';
         syncPanels(message);
         break;
       case "tabs": {
+        if (observation?.tab && observation.tab !== message.active) closeObservation();
         if (state.active !== message.active) {
           const active = message.tabs.find((tab) => tab.id === message.active);
           if (active) expandWorkspace(active.workspace);
         }
-        state.active = message.active;
+        selectView(message);
         const alive = new Set(message.tabs.map((tab) => tab.id));
         for (const id of state.scrollTops.keys()) {
           if (!alive.has(id)) state.scrollTops.delete(id);
@@ -829,6 +1033,41 @@ import {panelHost} from './panels.mjs';
         state.inUseElsewhere = message.tabs.some((tab) => tab.id === message.active && tab.in_use_elsewhere);
         setBusy(message.tabs.some((tab) => tab.id === message.active && tab.busy));
         syncPanels(message);
+        for (const id of state.drafts.keys()) if (!alive.has(id)) state.drafts.delete(id);
+        for (const [id,pending] of state.pendingInputs) if (!alive.has(id)) {
+          clearTimeout(pending.timer);state.pendingInputs.delete(id);
+        }
+        for (const [id,pending] of state.pendingStops) if (!alive.has(id)) {
+          clearTimeout(pending.timer);state.pendingStops.delete(id);
+        }
+        break;
+      }
+      case 'task_reply': {
+        if (!pluginTabs.some(tab=>tab.id===message.tab)) break;
+        const pending=state.pendingInputs.get(message.tab);
+        if (pending?.request===message.request) {
+          clearTimeout(pending.timer);
+          pending.inflight=false;
+          if (message.accepted) {
+            if (message.tab===state.active) {
+              if ((state.revisions.get(message.tab)||0)===pending.revision && el.prompt.value===pending.draft) {
+                el.prompt.value='';autosize();
+              }
+            } else {
+              const draft=state.drafts.get(message.tab);
+              if (draft?.revision===pending.revision && draft.text===pending.draft) {
+                draft.text='';draft.start=0;draft.end=0;
+              }
+            }
+            state.pendingInputs.delete(message.tab);
+          }
+        }
+        const stop=state.pendingStops.get(message.tab);
+        if (stop?.request===message.request) {
+          clearTimeout(stop.timer);state.pendingStops.delete(message.tab);
+        }
+        if (message.error) showAlert(message.error,'error');
+        updateComposer();
         break;
       }
       case 'plugin': {
@@ -839,6 +1078,7 @@ import {panelHost} from './panels.mjs';
         if (tab && !tab.session_id && message.session_id) {
           const bound={...tab,session_id:message.session_id};
           pluginTabs=pluginTabs.map(item=>item.id===bound.id ? bound : item);
+          rememberViews(pluginTabs, state.active);
           if (state.active===entry.tab) panels.switchTab(bound);
         }
         if (message.error) entry.reject(Error(message.error)); else entry.resolve(message.result);
@@ -847,6 +1087,31 @@ import {panelHost} from './panels.mjs';
       case 'workflow':
         coreWorkflowReply(message);
         break;
+      case "bash_detached":
+        pendingDetach.delete(`${message.tab}:${message.invocation_id}`);
+        syncLiveWork();
+        break;
+      case "bash_jobs":
+        receiveBashJobs(message);
+        break;
+      case "observation": {
+        if (!observation || message.request !== observation.request) break;
+        if (message.tab !== state.active) { closeObservation(); break; }
+        observation.tab = message.tab;
+        observation.busy = false;
+        const old = document.getElementById('observation');
+        const scroll = old?.querySelector('pre')?.scrollTop || 0;
+        const focus = document.activeElement?.dataset.observe;
+        old?.remove();
+        el.app.insertAdjacentHTML('beforeend', message.html);
+        const panel = document.getElementById('observation');
+        if (panel?.querySelector('pre')) panel.querySelector('pre').scrollTop = scroll;
+        if (focus) [...panel.querySelectorAll('[data-observe]')].find(button => button.dataset.observe === focus)?.focus();
+        observation.query.stop = false;
+        observation.follow = message.follow;
+        if (message.follow) observationTimer = setTimeout(pollObservation, 450);
+        break;
+      }
       case "workflow_completed": {
         const seenKey = String(message.notification_id || message.run_id);
         if (workflowCompletionSeen.has(seenKey)) break;
@@ -866,6 +1131,22 @@ import {panelHost} from './panels.mjs';
       case "session_sidebar":
         setSessionSidebarHtml(message.html);
         break;
+      case "rename_saved":
+        el.renameDialog.close();
+        break;
+      case "session_history": {
+        document.getElementById("session-history")?.remove();
+        if (message.html) el.app.insertAdjacentHTML("beforeend", message.html);
+        const dialog = document.getElementById("session-history");
+        if (dialog) {
+          dialog.addEventListener("close", () => {
+            dialog.remove();
+            el.sessionSidebar.querySelector("[data-session-history]")?.focus();
+          }, {once:true});
+          dialog.showModal();
+        }
+        break;
+      }
       case "transcript":
         state.loadingEarlier = false;
         setTranscript(message.html, false);
@@ -873,6 +1154,9 @@ import {panelHost} from './panels.mjs';
         break;
       case "transcript_prepend":
         prependTranscript(message.html);
+        break;
+      case "transcript_merge":
+        mergeTranscript(message.html);
         break;
       case "tool_card":
         replaceToolCard(message.first, message.html);
@@ -900,6 +1184,12 @@ import {panelHost} from './panels.mjs';
         if (flow) {
           flow.pending = null;
           flowFeedback.textContent = message.message;
+        }
+        if (el.renameDialog.open) {
+          const error = document.getElementById("rename-error");
+          error.textContent = message.message;
+          error.hidden = false;
+          el.renameForm.querySelector('[type="submit"]').disabled = false;
         }
         state.loadingEarlier = false;
         closePendingPreview();
@@ -1119,6 +1409,7 @@ import {panelHost} from './panels.mjs';
   function setTranscript(html, forceScroll) {
     const switched = state.transcriptTab !== state.active;
     const previousTop = el.transcript.scrollTop;
+    const following = state.stuck;
     if (!switched && state.transcriptTab != null) {
       state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
     }
@@ -1133,12 +1424,25 @@ import {panelHost} from './panels.mjs';
       if (!forceScroll && !switched) {
         // Same-tab refresh: keep the reader's approximate position.
         el.transcript.scrollTop = previousTop;
-        state.stuck = nearBottom();
+        state.stuck = following;
       }
       if (state.stuck) scrollToBottom();
     }
     syncFollow();
     maybeLoadEarlier();
+  }
+
+  function mergeTranscript(html) {
+    const top=el.transcript.getBoundingClientRect().top;
+    const anchor=[...el.transcript.querySelectorAll('[data-anchor]')].find(node=>node.getBoundingClientRect().bottom>top);
+    const key=anchor?.dataset.anchor, offset=anchor?.getBoundingClientRect().top-top;
+    const previous=el.transcript.scrollTop, following=state.stuck;
+    state.loadingEarlier=false;
+    el.transcript.innerHTML=html;
+    const next=key && [...el.transcript.querySelectorAll('[data-anchor]')].find(node=>node.dataset.anchor===key);
+    if (next) el.transcript.scrollTop+=next.getBoundingClientRect().top-top-offset;
+    else el.transcript.scrollTop=previous;
+    state.stuck=following;syncFollow();
   }
 
   // Auto-load the previous page when the top sentinel comes into view. The
@@ -1236,7 +1540,10 @@ import {panelHost} from './panels.mjs';
   }
 
   function setStatus(html) {
+    const refocus = document.activeElement === el.jobsChip;
     el.status.innerHTML = html;
+    syncJobsChip();
+    if (refocus && !el.jobsChip.hidden) el.jobsChip.focus();
   }
 
   // Swap one card's contents in place: keeping the `.tool-card` node avoids
@@ -1326,15 +1633,21 @@ import {panelHost} from './panels.mjs';
   // -- composer -----------------------------------------------------------
 
   function updateComposer() {
-    el.send.disabled = !state.connected || !state.ready || state.inUseElsewhere;
+    const view=activeView(), child=!!view?.parent_session_id;
+    if (state.ready) el.prompt.disabled = false;
+    const enabled = state.connected && state.ready && !state.inUseElsewhere;
+    chat.setEnabled(enabled && !(child && (!view.child_available || state.pendingInputs.get(state.active)?.inflight)));
     el.prompt.readOnly = state.inUseElsewhere;
     el.prompt.placeholder = state.inUseElsewhere
       ? "In use in another GeWu instance · select this conversation to retry"
       : "Enter send · Shift+Enter newline";
-    document.getElementById("edit-workflow").disabled = el.send.disabled;
-    document.getElementById("open-settings").disabled = el.send.disabled;
-    el.interrupt.classList.toggle("hidden", !state.busy);
-    el.interrupt.disabled = !state.connected;
+    document.getElementById("edit-workflow").disabled = !enabled || child;
+    document.getElementById("open-settings").disabled = !enabled || child;
+    const stoppable=child && view.child_available && ['queued','running','waiting','cleanup_pending'].includes(view.task_status);
+    el.interrupt.classList.toggle("hidden", child ? !stoppable : !state.busy);
+    el.interrupt.disabled = !state.connected || state.pendingStops.has(state.active);
+    el.interrupt.setAttribute('aria-label',child?'Stop task':'Interrupt');
+    el.interrupt.title=child?'Stop task':'Interrupt (Esc)';
     el.prompt.classList.toggle("locked", false);
   }
 
@@ -1343,13 +1656,31 @@ import {panelHost} from './panels.mjs';
     el.prompt.style.height = `${Math.min(el.prompt.scrollHeight, 220)}px`;
   }
 
-  function submitPrompt() {
-    const text = el.prompt.value.trim();
-    if (!text && !state.attachments.length) return;
-    if (state.inUseElsewhere) return;
+  function submitPrompt(text) {
+    if (!text && !state.attachments.length) return false;
+    if (state.inUseElsewhere) return false;
     if (!state.ready) {
       showAlert("Still loading the session; try again in a moment");
-      return;
+      return false;
+    }
+    const view=activeView();
+    if (view?.parent_session_id) {
+      if (!view.child_available || state.pendingInputs.get(state.active)?.inflight || !text) return false;
+      const revision=state.revisions.get(state.active)||0;
+      let pending=state.pendingInputs.get(state.active);
+      if (!pending || pending.prompt!==text || pending.revision!==revision || pending.task!==view.session_id || pending.owner!==view.parent_session_id)
+        pending={id:crypto.randomUUID(),prompt:text,revision,draft:el.prompt.value,task:view.session_id,owner:view.parent_session_id};
+      pending.request=++state.taskRequest;
+      pending.inflight=true;
+      state.pendingInputs.set(state.active,pending);
+      if (!send({op:'task',tab:state.active,request:pending.request,action:{action:'submit',input_id:pending.id,request:{
+        task_id:view.session_id,subagent_type:view.task_profile,description:'Follow-up instructions',prompt:text,
+      }}})) pending.inflight=false;
+      if (pending.inflight) pending.timer=setTimeout(()=>{
+        pending.inflight=false;updateComposer();
+        showAlert('Admission reply not received. Retry explicitly; the same input ID will be reused.','warning');
+      },10000);
+      updateComposer();return false;
     }
     if (text === "/build" || text === "/plan") {
       if (state.busy) { showAlert("Wait for the current turn before switching modes"); return; }
@@ -1373,33 +1704,20 @@ import {panelHost} from './panels.mjs';
         ...(attachment.data !== undefined ? { data: attachment.data } : { path: attachment.path }),
       }));
     }
-    if (!send(message)) return;
-    el.prompt.value = "";
+    if (!send(message)) return false;
     clearAttachments();
-    autosize();
     el.prompt.focus();
+    return true;
   }
 
   // -- events -------------------------------------------------------------
 
-  el.composer.addEventListener("submit", (event) => {
-    event.preventDefault();
-    submitPrompt();
-  });
-
-  el.prompt.addEventListener("input", autosize);
-
-  el.prompt.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      submitPrompt();
-    } else if (event.key === "Escape" && state.busy) {
-      event.preventDefault();
-      send({ op: "interrupt", tab: state.active });
-    }
+  el.prompt.addEventListener("input", () => {
+    state.revisions.set(state.active,(state.revisions.get(state.active)||0)+1);autosize();
   });
 
   document.addEventListener("keydown", (event) => {
+    if (document.querySelector("dialog[open]")) return;
     // Escape inside a question form must not interrupt the ask that is
     // waiting for it.
     if (event.key === "Escape" && event.target.closest(".question-form")) return;
@@ -1407,6 +1725,9 @@ import {panelHost} from './panels.mjs';
       send({ op: "close_workflow_zoom" });
     } else if (event.key === "Escape" && !el.filePreview.classList.contains("hidden")) {
       send({ op: "close_preview" });
+    } else if (event.key === "Escape" && activeView()?.parent_session_id) {
+      event.preventDefault();
+      send({op:'return_parent',tab:state.active});
     } else if (event.key === "Escape" && state.busy && el.login.classList.contains("hidden")) {
       send({ op: "interrupt", tab: state.active });
     } else if (
@@ -1441,6 +1762,250 @@ import {panelHost} from './panels.mjs';
     return true;
   }
   const workflowCompletionSeen=new Set();
+  const pendingDetach = new Set();
+  const bashJobs = new Map();
+  const knownJobOwners = new Set();
+  let jobEndpoint = '';
+  let bashCompletionSeen;
+  try { bashCompletionSeen = new Set(JSON.parse(sessionStorage.getItem('gewu-bash-completions') || '[]').slice(-256)); }
+  catch { bashCompletionSeen = new Set(); }
+  let observation = null;
+  let observationTimer;
+  let observationRequest = 0;
+  let observationFocus;
+
+  function syncLiveWork() {
+    for (const button of el.transcript.querySelectorAll('[data-bash-detach]')) button.disabled = pendingDetach.has(`${button.dataset.tab}:${button.dataset.bashDetach}`);
+    for (const badge of el.transcript.querySelectorAll('[data-job-status]')) {
+      const status = bashJobs.get(badge.dataset.jobStatus)?.status || (knownJobOwners.has(badge.dataset.jobOwner) ? 'unavailable' : 'check status');
+      if (badge.textContent !== status) badge.textContent = status;
+    }
+  }
+
+  function receiveBashJobs(message) {
+    if (jobEndpoint && jobEndpoint !== message.endpoint) { bashJobs.clear(); knownJobOwners.clear(); }
+    jobEndpoint = message.endpoint;
+    if (message.full) {
+      knownJobOwners.add(message.session_id);
+      while (knownJobOwners.size > 1024) knownJobOwners.delete(knownJobOwners.values().next().value);
+      const retained = new Set(message.jobs.map(job => job.job_id));
+      for (const [id, job] of bashJobs) if (job.session_id === message.session_id && !retained.has(id)) bashJobs.delete(id);
+    }
+    for (const job of message.jobs) {
+      const previous = bashJobs.get(job.job_id);
+      if (previous && previous.status !== 'running' && job.status === 'running') continue;
+      job.received_at = Date.now();
+      bashJobs.set(job.job_id, job);
+      while (bashJobs.size > 1024) bashJobs.delete(bashJobs.keys().next().value);
+      if (job.status === 'running') continue;
+      const key = JSON.stringify([message.endpoint, job.session_id, job.job_id]);
+      if (bashCompletionSeen.has(key)) continue;
+      const label = document.querySelector(`[data-session-tab="${message.tab}"] .session-label`)?.textContent || job.session_id.slice(0, 8);
+      const level = job.status === 'succeeded' ? 'finished' : job.status === 'canceled' ? 'canceled' : 'failed';
+      const text = `${label.slice(0,48)} · Background task ${job.status.replaceAll('_', ' ')}${job.cleanup_pending ? ' (cleanup pending)' : ''}`;
+      const open = () => requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
+      showAlert(text, level, `bash:${key}`, {label: 'View output', onClick: open});
+      const notice = el.alerts.querySelector(`.alert[data-alert-key="${CSS.escape(`bash:${key}`)}"]`);
+      if (notice) {
+        notice.dataset.bashCompletion = job.job_id;
+        // The whole notice opens the output, like the badge it replaces; the
+        // action and dismiss buttons keep their own handlers.
+        notice.addEventListener('click', (event) => {
+          if (event.target.closest('button')) return;
+          removeAlert(notice);
+          open();
+        });
+      }
+      while (el.alerts.querySelectorAll('[data-bash-completion]').length > 32) el.alerts.querySelector('[data-bash-completion]').remove();
+      bashCompletionSeen.add(key);
+      while (bashCompletionSeen.size > 256) bashCompletionSeen.delete(bashCompletionSeen.values().next().value);
+      try { sessionStorage.setItem('gewu-bash-completions', JSON.stringify([...bashCompletionSeen])); } catch {}
+    }
+    syncLiveWork();
+    syncJobsChip();
+  }
+
+  const jobIsActive = (job) => job.status === 'running' || job.cleanup_pending;
+  let jobsTicker = null;
+
+  function jobSessionLabel(session_id) {
+    const label = pluginTabs.find(tab => tab.session_id === session_id)?.label?.trim();
+    return label || session_id.slice(0, 8);
+  }
+
+  function formatJobElapsed(job) {
+    const elapsed = Math.max(0, job.elapsed_ms + (Date.now() - (job.received_at || Date.now())));
+    const seconds = Math.round(elapsed / 1000);
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  }
+
+  function runningJobs() {
+    const alive = new Set(pluginTabs.filter(tab => !tab.parent_session_id).map(tab => tab.session_id).filter(Boolean));
+    const jobs = [];
+    for (const [id, job] of bashJobs) {
+      if (alive.size && !alive.has(job.session_id)) { bashJobs.delete(id); continue; }
+      if (jobIsActive(job)) jobs.push(job);
+    }
+    return jobs.sort((left, right) => jobSessionLabel(left.session_id).localeCompare(jobSessionLabel(right.session_id)) || left.job_id.localeCompare(right.job_id));
+  }
+
+  // The status strip describes the active conversation, so its chip follows
+  // that conversation's jobs; other rows show their own sidebar pulse.
+  function activeSessionJobs() {
+    const session_id = activeView()?.session_id;
+    return session_id ? runningJobs().filter(job => job.session_id === session_id) : [];
+  }
+
+  // Keep the chip in the phase slot, replacing "idle" while a background job
+  // runs. Server status updates rebuild #status, so this re-mounts the node
+  // after every swap; the node and its handlers survive the move.
+  function mountJobsChip() {
+    const inner = el.status.querySelector('.status-inner');
+    if (!inner) return;
+    const phase = inner.querySelector('.phase');
+    if (phase) {
+      phase.hidden = !el.jobsChip.hidden;
+      if (phase.nextElementSibling !== el.jobsChip) phase.after(el.jobsChip);
+    } else if (el.jobsChip.parentNode !== inner) {
+      inner.prepend(el.jobsChip);
+    }
+  }
+
+  function syncJobsChip() {
+    const jobs = activeSessionJobs();
+    el.jobsChip.hidden = jobs.length === 0 || !!activeView()?.busy;
+    mountJobsChip();
+    if (!jobs.length) { closeJobsMenu(); return; }
+    const text = `${jobs.length} background job${jobs.length === 1 ? '' : 's'}`;
+    const count = el.jobsChip.querySelector('.jobs-chip-count');
+    if (count.textContent !== text) count.textContent = text;
+    const label = `${text} running`;
+    if (el.jobsChip.getAttribute('aria-label') !== label) el.jobsChip.setAttribute('aria-label', label);
+    const title = jobs.map(job => `${jobSessionLabel(job.session_id)} · ${job.status.replaceAll('_', ' ')}`).join('\n');
+    if (el.jobsChip.title !== title) el.jobsChip.title = title;
+    if (!el.jobsMenu.hidden) renderJobsMenu();
+  }
+
+  function renderJobsMenu() {
+    const jobs = activeSessionJobs();
+    if (!jobs.length) { closeJobsMenu(); return; }
+    const focused = document.activeElement?.closest?.('.jobs-menu-row')?.dataset.jobId;
+    el.jobsMenu.replaceChildren();
+    const head = document.createElement('div');
+    head.className = 'jobs-menu-head';
+    head.textContent = `Running · ${jobs.length}`;
+    el.jobsMenu.append(head);
+    for (const job of jobs) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'jobs-menu-row';
+      row.setAttribute('role', 'menuitem');
+      row.dataset.jobId = job.job_id;
+      const label = document.createElement('span');
+      label.className = 'jobs-menu-label';
+      label.textContent = jobSessionLabel(job.session_id);
+      const meta = document.createElement('span');
+      meta.className = 'jobs-menu-meta';
+      const status = job.status === 'running' && job.cleanup_pending ? 'cleanup pending' : job.status.replaceAll('_', ' ');
+      meta.textContent = `${status} · ${formatJobElapsed(job)}`;
+      row.append(label, meta);
+      row.addEventListener('click', () => {
+        closeJobsMenu();
+        requestObservation({kind:'bash',job_id:job.job_id,stderr:false,cursor:0,stop:false}, {session_id:job.session_id});
+      });
+      el.jobsMenu.append(row);
+    }
+    if (focused) el.jobsMenu.querySelector(`.jobs-menu-row[data-job-id="${CSS.escape(focused)}"]`)?.focus();
+  }
+
+  function openJobsMenu() {
+    const rect = el.jobsChip.getBoundingClientRect();
+    el.jobsMenu.style.left = `${rect.left}px`;
+    el.jobsMenu.style.top = `${rect.top}px`;
+    el.jobsMenu.hidden = false;
+    renderJobsMenu();
+    if (el.jobsMenu.hidden) return;
+    el.jobsChip.setAttribute('aria-expanded', 'true');
+    const menu = el.jobsMenu.getBoundingClientRect();
+    el.jobsMenu.style.left = `${Math.max(8, Math.min(rect.right - menu.width, window.innerWidth - menu.width - 8))}px`;
+    el.jobsMenu.style.top = `${Math.max(8, rect.top - menu.height - 8)}px`;
+    el.jobsMenu.querySelector('.jobs-menu-row')?.focus();
+    clearInterval(jobsTicker);
+    jobsTicker = setInterval(() => { if (!el.jobsMenu.hidden) renderJobsMenu(); }, 1000);
+  }
+
+  function closeJobsMenu(restoreFocus = false) {
+    clearInterval(jobsTicker);
+    jobsTicker = null;
+    if (el.jobsMenu.hidden) return;
+    el.jobsMenu.hidden = true;
+    el.jobsChip.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) el.jobsChip.focus();
+  }
+
+  function closeObservation() {
+    clearTimeout(observationTimer);
+    observation = null;
+    document.getElementById('observation')?.remove();
+    if (observationFocus?.isConnected) observationFocus.focus();
+    observationFocus = null;
+  }
+
+  function requestObservation(query, target = {tab:state.active}) {
+    if (query.kind==='subagent') {
+      send({op:'open_child',tab:target.tab||state.active,child_session_id:query.child_session_id});return;
+    }
+    clearTimeout(observationTimer);
+    observation = {...target, query, request:++observationRequest, busy:true};
+    document.querySelectorAll('#observation [data-observe]').forEach(button => { button.disabled = true; });
+    send({op:'observe', ...target, request:observation.request, query});
+  }
+
+  function pollObservation() {
+    if (!observation || observation.busy || !observation.follow || document.hidden || !state.connected) return;
+    requestObservation(observation.query, {tab:observation.tab});
+  }
+
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollObservation(); });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && document.getElementById('observation')) {
+      closeObservation(); event.preventDefault(); event.stopPropagation();
+    }
+  }, true);
+  new MutationObserver(syncLiveWork).observe(el.transcript, {childList:true,subtree:true});
+  el.app.addEventListener('click', event => {
+    const child=event.target.closest('[data-open-child]'), back=event.target.closest('[data-return-parent]');
+    const more=event.target.closest('[data-more-children]');
+    const retry=event.target.closest('[data-retry-child]');
+    const closeChild=activeView()?.parent_session_id && event.target.closest('#status [data-session-close]');
+    if (child || back || more || retry || closeChild) {
+      event.preventDefault();event.stopPropagation();
+      if (child) send({op:'open_child',tab:Number(child.dataset.parentTab),child_session_id:child.dataset.openChild});
+      else if(back) send({op:'return_parent',tab:Number(back.dataset.returnParent)});
+      else if(more) send({op:'load_children',tab:Number(more.dataset.moreChildren),cursor:Number(more.dataset.cursor)});
+      else if(retry) send({op:'retry_child',tab:Number(retry.dataset.retryChild)});
+      else send({op:'close_tab',tab:Number(closeChild.dataset.sessionClose)});
+      return;
+    }
+    const detach = event.target.closest('[data-bash-detach]');
+    const inspect = event.target.closest('[data-observe]');
+    const close = event.target.closest('[data-observation-close]');
+    if (!detach && !inspect && !close) return;
+    event.preventDefault(); event.stopPropagation();
+    if (close) { closeObservation(); return; }
+    if (detach) {
+      const key = `${detach.dataset.tab}:${detach.dataset.bashDetach}`;
+      if (pendingDetach.has(key)) return;
+      pendingDetach.add(key); syncLiveWork();
+      send({op:'bash_detach',tab:Number(detach.dataset.tab),invocation_id:detach.dataset.bashDetach});
+    } else if (!inspect.disabled) {
+      if (!inspect.closest('#observation')) observationFocus = inspect;
+      requestObservation(JSON.parse(inspect.dataset.observe), {tab:observation?.tab || state.active});
+    }
+  }, true);
   const workflowCardCache=new Map();
   const workflowShows=new Set();
   function workflowShowKey(card){return JSON.stringify([card.dataset.tab,card.closest('[data-card]')?.dataset.card,card.dataset.workflowCard,card.dataset.workflowNode]);}
@@ -1484,7 +2049,7 @@ import {panelHost} from './panels.mjs';
   el.status.addEventListener("click", (event) => {
     const button = event.target.closest("[data-mode]");
     if (button && !state.busy) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
-    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]")) el.prompt.focus();
+    if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
   });
   el.status.addEventListener("change", (event) => {
     const picker = event.target.closest("[data-model-picker]");
@@ -1498,7 +2063,20 @@ import {panelHost} from './panels.mjs';
   });
 
   el.interrupt.addEventListener("click", () => {
-    send({ op: "interrupt", tab: state.active });
+    const view=activeView();
+    if (view?.parent_session_id) {
+      if (state.pendingStops.has(state.active)) return;
+      const tab=state.active, request=++state.taskRequest;
+      const timer=setTimeout(()=>{
+        state.pendingStops.delete(tab);updateComposer();
+        showAlert('Stop reply not received. Retry explicitly to check or finish cancellation.','warning');
+      },10000);
+      state.pendingStops.set(tab,{request,timer});
+      if (!send({op:'task',tab,request,action:{action:'cancel',task_id:view.session_id}})) {
+        clearTimeout(timer);state.pendingStops.delete(tab);
+      }
+      updateComposer();
+    } else send({ op: "interrupt", tab: state.active });
   });
 
   el.retry.addEventListener("click", () => {
@@ -1702,13 +2280,58 @@ import {panelHost} from './panels.mjs';
     }
   }
 
-  function closeWorkspaceMenus(restoreFocus = false) {
-    for (const trigger of el.sessionSidebar.querySelectorAll('.session-workspace-menu-trigger[aria-expanded="true"]')) {
+  let sessionMenuTarget = null;
+  let renameTarget = null;
+  let deleteTarget = null;
+
+  function sessionTarget(node) {
+    const group = node.closest("[data-session-workspace-group]");
+    if (!group) return null;
+    const row = node.closest(".session-row");
+    return {
+      tab: row ? Number(row.querySelector("[data-session-tab]").dataset.sessionTab) : null,
+      workspace: group.dataset.sessionWorkspaceGroup,
+      path: group.dataset.workspacePath,
+      name: (row ? row.querySelector(".session-label") : group.querySelector("strong")).textContent,
+    };
+  }
+
+  function sessionTargetElement(target) {
+    if (!target) return null;
+    const selector = target.tab !== null ? `[data-session-tab="${target.tab}"]`
+      : `[data-session-workspace-toggle="${CSS.escape(target.workspace)}"]`;
+    return el.sessionSidebar.querySelector(selector);
+  }
+
+  function focusSessionTarget(target) {
+    sessionTargetElement(target)?.focus({preventScroll:true});
+  }
+
+  function closeSessionMenu(restoreFocus = false) {
+    if (el.sessionMenu.hidden) return;
+    el.sessionMenu.hidden = true;
+    for (const trigger of el.sessionSidebar.querySelectorAll('[aria-controls="session-menu"]')) {
       trigger.setAttribute("aria-expanded", "false");
-      const menu = document.getElementById(trigger.getAttribute("aria-controls"));
-      if (menu) menu.hidden = true;
-      if (restoreFocus) trigger.focus();
     }
+    if (restoreFocus) focusSessionTarget(sessionMenuTarget);
+    sessionMenuTarget = null;
+  }
+
+  function openSessionMenu(node, x, y) {
+    const target = sessionTarget(node);
+    if (!target) return;
+    closeSessionMenu();
+    closeFileMenu();
+    sessionMenuTarget = target;
+    el.sessionMenu.setAttribute("aria-label", target.tab === null ? "Workspace actions" : "Session actions");
+    el.sessionMenu.querySelector('[data-session-action="new"]').hidden = target.tab !== null;
+    el.sessionMenu.querySelector('[data-session-action="delete"]').hidden = target.tab === null;
+    el.sessionMenu.hidden = false;
+    const rect = el.sessionMenu.getBoundingClientRect();
+    el.sessionMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth-rect.width-8))}px`;
+    el.sessionMenu.style.top = `${Math.max(8, Math.min(y, window.innerHeight-rect.height-8))}px`;
+    node.closest('[aria-controls="session-menu"]')?.setAttribute("aria-expanded", "true");
+    el.sessionMenu.querySelector("button:not([hidden])").focus();
   }
 
   function openFileMenu(entry, x, y) {
@@ -1772,19 +2395,45 @@ import {panelHost} from './panels.mjs';
 
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".block.user")) closeMessageMenus();
-    if (!event.target.closest(".session-workspace-menu") && !event.target.closest("[data-session-workspace-menu]")) {
-      closeWorkspaceMenus();
+    if (!event.target.closest("#session-menu") && !event.target.closest('[aria-controls="session-menu"]')) {
+      closeSessionMenu();
     }
     if (!event.target.closest("#file-menu")) closeFileMenu();
+    if (!event.target.closest("#jobs-menu") && !event.target.closest("#jobs-chip")) closeJobsMenu();
   });
   document.addEventListener("contextmenu", (event) => {
+    if (!event.target.closest("#session-menu, #session-sidebar")) closeSessionMenu();
     if (event.target.closest("#file-menu")) return;
     if (event.target.closest("[data-path].tree-file, [data-path].tree-dir")) return;
     closeFileMenu();
   });
   document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && el.renameDialog.open) {
+      el.renameDialog.close();
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (event.key === "Escape" && el.deleteDialog.open) {
+      el.deleteDialog.close();
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (event.key === "Escape" && !el.sessionMenu.hidden) {
+      closeSessionMenu(true);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     if (event.key === "Escape" && !el.fileMenu.hidden) {
       closeFileMenu(true);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (event.key === "Escape" && !el.jobsMenu.hidden) {
+      closeJobsMenu(true);
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
@@ -1794,12 +2443,82 @@ import {panelHost} from './panels.mjs';
       event.preventDefault();
       event.stopImmediatePropagation();
     }
-    if (event.key === "Escape" && el.sessionSidebar.querySelector('.session-workspace-menu-trigger[aria-expanded="true"]')) {
-      closeWorkspaceMenus(true);
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    }
   }, true);
+
+  el.sessionSidebar.addEventListener("contextmenu", event => {
+    if (!sessionTarget(event.target)) return;
+    event.preventDefault();
+    openSessionMenu(event.target, event.clientX, event.clientY);
+  });
+  el.sessionSidebar.addEventListener("keydown", event => {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    if (!sessionTarget(event.target)) return;
+    event.preventDefault();
+    const rect = event.target.getBoundingClientRect();
+    openSessionMenu(event.target, rect.left+12, rect.bottom);
+  });
+  el.sessionMenu.addEventListener("keydown", event => {
+    const items = [...el.sessionMenu.querySelectorAll("button:not([hidden])")];
+    const index = items.indexOf(document.activeElement);
+    if (event.key === "ArrowDown") items[(index+1)%items.length].focus();
+    else if (event.key === "ArrowUp") items[(index+items.length-1)%items.length].focus();
+    else if (event.key === "Home") items[0].focus();
+    else if (event.key === "End") items.at(-1).focus();
+    else { if (event.key === "Tab") closeSessionMenu(); return; }
+    event.preventDefault();
+  });
+  el.sessionMenu.addEventListener("click", event => {
+    const action = event.target.closest("[data-session-action]")?.dataset.sessionAction;
+    const target = sessionMenuTarget;
+    if (!action || !target) return;
+    closeSessionMenu();
+    if (action === "rename") {
+      renameTarget = target;
+      document.getElementById("rename-title").textContent = target.tab === null ? "Rename workspace" : "Rename session";
+      el.renameName.value = target.name;
+      document.getElementById("rename-error").hidden = true;
+      el.renameForm.querySelector('[type="submit"]').disabled = false;
+      el.renameDialog.showModal();
+      el.renameName.focus();
+      el.renameName.select();
+    } else if (action === "close") {
+      send(target.tab === null ? {op:"close_workspace", workspace:target.workspace} : {op:"close_tab", tab:target.tab});
+    } else if (action === "delete") {
+      if (target.tab !== null) confirmDelete(target.tab, target.name);
+    } else if (action === "new") {
+      expandWorkspace(target.workspace);
+      send({op:"create_tab", workspace:target.workspace, path:target.path});
+    }
+  });
+  el.renameForm.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!renameTarget || !el.renameForm.reportValidity()) return;
+    const name = el.renameName.value;
+    el.renameForm.querySelector('[type="submit"]').disabled = true;
+    send(renameTarget.tab === null ? {op:"rename_workspace", workspace:renameTarget.workspace, name}
+      : {op:"rename_session", tab:renameTarget.tab, name});
+  });
+  el.renameDialog.querySelector("[data-rename-cancel]").addEventListener("click", () => el.renameDialog.close());
+  el.renameDialog.addEventListener("close", () => { focusSessionTarget(renameTarget); renameTarget = null; });
+
+  function confirmDelete(tab, label) {
+    deleteTarget = {tab, label: label || ""};
+    el.deleteMessage.textContent = deleteTarget.label
+      ? `Deleting ${deleteTarget.label} permanently removes its stored conversation and its subagent sessions.`
+      : "Deleting this session permanently removes its stored conversation and its subagent sessions.";
+    el.deleteDialog.showModal();
+    el.deleteDialog.querySelector("[data-delete-cancel]").focus();
+  }
+  el.deleteForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const target = deleteTarget;
+    el.deleteDialog.close();
+    if (target) send({op:"delete_session", tab:target.tab});
+  });
+  el.deleteDialog.querySelector("[data-delete-cancel]").addEventListener("click", () => el.deleteDialog.close());
+  el.deleteDialog.addEventListener("close", () => { focusSessionTarget(deleteTarget); deleteTarget = null; });
+  window.addEventListener("resize", () => closeSessionMenu());
+  el.sessionSidebar.addEventListener("scroll", () => closeSessionMenu(), true);
 
   el.sidebar.addEventListener("click", (event) => {
     if (event.target.closest("[data-sidebar-collapse]")) {
@@ -1838,6 +2557,11 @@ import {panelHost} from './panels.mjs';
     openFileMenu(entry, rect.left + 16, rect.bottom);
   });
 
+  el.jobsChip.addEventListener("click", () => {
+    if (el.jobsMenu.hidden) openJobsMenu();
+    else closeJobsMenu(true);
+  });
+
   el.fileMenu.addEventListener("click", (event) => {
     if (event.target.closest("[data-file-preview]")) {
       const path = state.fileMenu.path;
@@ -1855,10 +2579,38 @@ import {panelHost} from './panels.mjs';
     if (path) send({ op: "download", path });
   });
 
-  window.addEventListener("resize", () => closeFileMenu());
+  window.addEventListener("resize", () => { closeFileMenu(); closeJobsMenu(); });
   el.sidebar.addEventListener("scroll", () => closeFileMenu(), true);
 
   el.sessionSidebar.addEventListener("click", (event) => {
+    if (event.target.closest("[data-session-history]")) {
+      send({op:"open_session_history"});
+      return;
+    }
+    const more = event.target.closest("[data-session-more]");
+    if (more) {
+      const id = more.dataset.sessionMore;
+      setVisibleCount(id, (visibleCounts.get(id) ?? SESSION_PAGE) + SESSION_PAGE);
+      return;
+    }
+    const less = event.target.closest("[data-session-less]");
+    if (less) {
+      setVisibleCount(less.dataset.sessionLess, SESSION_PAGE);
+      return;
+    }
+    const childrenToggle = event.target.closest("[data-children-toggle]");
+    if (childrenToggle) {
+      const expanding = childrenToggle.getAttribute("aria-expanded") !== "true";
+      const list = document.getElementById(childrenToggle.getAttribute("aria-controls"));
+      toggleChildren(childrenToggle);
+      const tab = Number(childrenToggle.dataset.childrenTab);
+      if (expanding && list?.dataset.childrenLoaded !== "true") {
+        send({op:"load_children", tab, cursor:null});
+      } else if (!expanding) {
+        send({op:"collapse_children", tab});
+      }
+      return;
+    }
     if (event.target.closest("[data-sessions-collapse]")) {
       setSessionsOpen(false, true);
       return;
@@ -1871,32 +2623,13 @@ import {panelHost} from './panels.mjs';
       send({ op: "open_tab" });
       return;
     }
-    const workspaceMenu = event.target.closest("[data-session-workspace-menu]");
+    const workspaceMenu = event.target.closest("[data-session-workspace-menu], [data-session-menu]");
     if (workspaceMenu) {
-      const open = workspaceMenu.getAttribute("aria-expanded") !== "true";
-      closeWorkspaceMenus();
-      if (open) {
-        workspaceMenu.setAttribute("aria-expanded", "true");
-        const menu = document.getElementById(workspaceMenu.getAttribute("aria-controls"));
-        if (menu) {
-          menu.hidden = false;
-          const item = menu.querySelector("button");
-          if (item) item.focus();
-        }
+      if (workspaceMenu.getAttribute("aria-expanded") === "true") closeSessionMenu(true);
+      else {
+        const rect = workspaceMenu.getBoundingClientRect();
+        openSessionMenu(workspaceMenu, rect.left, rect.bottom);
       }
-      return;
-    }
-    const close = event.target.closest("[data-session-close]");
-    if (close) {
-      event.stopPropagation();
-      send({ op: "close_tab", tab: Number(close.dataset.sessionClose) });
-      return;
-    }
-    const closeWorkspace = event.target.closest("[data-session-workspace-close]");
-    if (closeWorkspace) {
-      event.stopPropagation();
-      closeWorkspaceMenus();
-      send({ op: "close_workspace", workspace: closeWorkspace.dataset.sessionWorkspaceClose });
       return;
     }
     const workspaceToggle = event.target.closest("[data-session-workspace-toggle]");
@@ -1919,11 +2652,25 @@ import {panelHost} from './panels.mjs';
     if (tab) {
       const id = Number(tab.dataset.sessionTab);
       if (id !== state.active || state.inUseElsewhere) send({ op: "switch_tab", tab: id });
+      else {
+        const workspace = tab.closest("[data-session-workspace-group]").dataset.sessionWorkspaceGroup;
+        if ((visibleCounts.get(workspace) ?? SESSION_PAGE) > SESSION_PAGE) setVisibleCount(workspace, SESSION_PAGE);
+      }
       if (narrowScreen()) setSessionsOpen(false, false);
     }
   });
 
   el.app.addEventListener("click", (event) => {
+    if (event.target.closest("[data-session-history-close]")) {
+      document.getElementById("session-history")?.close();
+      return;
+    }
+    const reopen = event.target.closest("[data-session-reopen]");
+    if (reopen) {
+      document.getElementById("session-history")?.close();
+      send({op:"reopen_session", session_id:reopen.dataset.sessionReopen});
+      return;
+    }
     const closeNewSession = event.target.closest("[data-new-session-close]");
     if (closeNewSession) {
       send({ op: "close_workspace_browser" });
@@ -2049,6 +2796,7 @@ import {panelHost} from './panels.mjs';
   }
 
   async function addAttachmentFiles(fileList) {
+    if (activeView()?.parent_session_id) {showAlert('Attachments are unavailable in child views');return;}
     for (const file of [...fileList]) {
       const mime = file.type || "application/octet-stream";
       if (file.size > MAX_ATTACHMENT_BYTES) {
@@ -2293,7 +3041,11 @@ import {panelHost} from './panels.mjs';
   // Keyed alerts (e.g. retries of one failure) update a single entry in
   // place instead of stacking.
 
-  function showAlert(text, level = "error", key = null) {
+  // Levels decide how long a notice stays: problems and failed background
+  // tasks wait for a dismissal, warnings and routine completions expire.
+  const ALERT_LIFETIME = {warning: 10000, finished: 15000, canceled: 15000};
+
+  function showAlert(text, level = "error", key = null, action = null) {
     const value = String(text || "").trim();
     if (!value) return;
     if (key) {
@@ -2323,6 +3075,17 @@ import {panelHost} from './panels.mjs';
     const label = document.createElement("span");
     label.className = "alert-text";
     label.textContent = value;
+    if (action) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "alert-action";
+      button.textContent = action.label;
+      button.addEventListener("click", () => {
+        removeAlert(entry);
+        action.onClick?.();
+      });
+      entry.append(button);
+    }
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.className = "alert-dismiss";
@@ -2333,9 +3096,8 @@ import {panelHost} from './panels.mjs';
     el.alerts.appendChild(entry);
     refreshAlerts();
 
-    if (level === "warning") {
-      setTimeout(() => removeAlert(entry), 10000);
-    }
+    const lifetime = ALERT_LIFETIME[level];
+    if (lifetime) setTimeout(() => removeAlert(entry), lifetime);
   }
 
   function removeAlert(entry) {
@@ -2357,7 +3119,6 @@ import {panelHost} from './panels.mjs';
       head.className = "alerts-head";
       const title = document.createElement("span");
       title.className = "alerts-title";
-      title.textContent = "Problems";
       const dismissAll = document.createElement("button");
       dismissAll.type = "button";
       dismissAll.className = "alerts-dismiss-all";
@@ -2369,6 +3130,15 @@ import {panelHost} from './panels.mjs';
       el.alerts.prepend(head);
     } else if (entries.length <= 1 && head) {
       head.remove();
+      head = null;
+    }
+    if (head) {
+      const problems = [...entries].some((entry) =>
+        entry.classList.contains("error") ||
+        entry.classList.contains("warning") ||
+        entry.classList.contains("failed"),
+      );
+      head.querySelector(".alerts-title").textContent = problems ? "Problems" : "Notifications";
     }
   }
 
@@ -2437,6 +3207,7 @@ import {panelHost} from './panels.mjs';
   setSessionsOpen(loadSessionsOpen(), false);
   setSidebarOpen(loadSidebarOpen(), false);
   installSidebarResizer();
+  installSessionsResizer();
   requestAnimationFrame(() => {
     requestAnimationFrame(() => el.app.classList.remove("preload"));
   });

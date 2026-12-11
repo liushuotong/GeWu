@@ -117,12 +117,23 @@ async fn nested_restart_reattaches_without_spending_another_parent_attempt_or_re
     let runtime = GraphRuntime::new(graph.clone())
         .with_store(store.clone())
         .with_options(RuntimeOptions {
-            lease_ms: 30,
+            // This scenario drives lease expiry through the store below, so
+            // the runtime lease only has to outlive one attempt's
+            // bookkeeping. A durable store fsyncs every commit, and a 30ms
+            // lease expired mid-attempt on a loaded CI runner: the child
+            // failed before the parked handler ran and the test waited for
+            // that handler forever.
+            lease_ms: 2_000,
             ..Default::default()
         });
     runtime.create("nested", Data(json!({}))).await.unwrap();
-    let task = tokio::spawn(async move { runtime.resume("nested").await });
-    entered.notified().await;
+    let mut task = tokio::spawn(async move { runtime.resume("nested").await });
+    tokio::select! {
+        started = tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified()) => {
+            started.expect("the slow attempt did not start");
+        }
+        outcome = &mut task => panic!("resume ended before the slow attempt started: {outcome:?}"),
+    }
     let parent = store.get("nested").await.unwrap();
     let activation = parent.activations.values().next().unwrap();
     let child_id = activation.child.as_ref().unwrap().child_instance_id.clone();
@@ -144,7 +155,10 @@ async fn nested_restart_reattaches_without_spending_another_parent_attempt_or_re
     let reopened = Arc::new(SqliteStore::new(pool(&path).await).await.unwrap());
     let runtime = GraphRuntime::new(graph).with_store(reopened.clone());
     release.notify_one();
-    let output = runtime.resume("nested").await.unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), runtime.resume("nested"))
+        .await
+        .expect("resume did not settle")
+        .unwrap();
     assert_eq!(output.0, json!({"fast":true,"slow":true}));
     assert_eq!(fast.load(Ordering::SeqCst), 1);
     assert_eq!(slow.load(Ordering::SeqCst), 2);
@@ -263,7 +277,9 @@ async fn repository_reservation_survives_parent_wait_and_is_inherited_without_re
         .await
         .unwrap();
     let task = tokio::spawn(async move { first.resume("first_scope").await });
-    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+        .await
+        .expect("the nested attempt did not start");
     let parent = store.get("first_scope").await.unwrap();
     let child_id = &parent
         .activations
@@ -302,7 +318,11 @@ async fn repository_reservation_survives_parent_wait_and_is_inherited_without_re
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     release.notify_one();
-    task.await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("the first scope did not settle")
+        .unwrap()
+        .unwrap();
     second.resume("second_scope").await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

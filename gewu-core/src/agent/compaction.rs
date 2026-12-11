@@ -7,8 +7,9 @@
 //! tail. Older messages are excluded from model context, never deleted.
 
 use crate::compaction::{
-    self, KEEP_TOKENS, SUMMARY_OUTPUT_TOKENS, build_summary_prompt, compaction_body, is_overflow,
-    select_recent_tail, serialize_messages,
+    self, KEEP_MEDIA_TOKENS, KEEP_TOKENS, SUMMARY_OUTPUT_TOKENS, build_summary_prompt,
+    compaction_body, is_overflow, message_has_media, select_recent_tail, select_tail_media,
+    serialize_messages,
 };
 use crate::types::{ContentPart, Message, ProviderEvent};
 use anyhow::{Result, anyhow};
@@ -20,6 +21,7 @@ use super::Agent;
 struct CompactionPlan {
     summary_request: Vec<Message>,
     recent: String,
+    media: Vec<ContentPart>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -33,10 +35,17 @@ fn plan_compaction(
     context_limit: usize,
 ) -> Result<CompactionPlan, CompactionSkipReason> {
     let (prior_checkpoint, body) = compaction_body(messages);
-    let split = select_recent_tail(body, KEEP_TOKENS);
+    let mut split = select_recent_tail(body, KEEP_TOKENS);
+    // The newest message is the turn the model is about to answer. A tail
+    // budget can drop it (an attachment barely counts now, but the text
+    // around it may not fit); keep it anyway when it carries media, so an
+    // image attached in this very turn is never summarized away unseen.
+    if split == body.len() && body.last().is_some_and(message_has_media) {
+        split = body.len() - 1;
+    }
     let head = &body[..split];
     let recent = &body[split..];
-    let prior_recent = prior_checkpoint.map(|(_, recent)| recent);
+    let prior_recent = prior_checkpoint.map(|(_, recent, _)| recent);
     if head.is_empty() && prior_recent.as_ref().is_none_or(|r| r.is_empty()) {
         return Err(CompactionSkipReason::NoHistoryToSummarize);
     }
@@ -46,8 +55,21 @@ fn plan_compaction(
     {
         context.push((*recent).to_owned());
     }
+    // The prior checkpoint's own attachments are not carried forward (the
+    // summary now stands in for them); the note keeps them visible to the
+    // summarizer.
+    if let Some((_, _, media)) = prior_checkpoint
+        && !media.is_empty()
+    {
+        let notes = media
+            .iter()
+            .map(compaction::content_part_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        context.push(notes);
+    }
     context.push(serialize_messages(head));
-    let prompt = build_summary_prompt(prior_checkpoint.map(|(summary, _)| summary), &context);
+    let prompt = build_summary_prompt(prior_checkpoint.map(|(summary, _, _)| summary), &context);
     if compaction::estimate_tokens(&prompt) + SUMMARY_OUTPUT_TOKENS > context_limit {
         return Err(CompactionSkipReason::PromptWouldNotFit);
     }
@@ -56,6 +78,7 @@ fn plan_compaction(
             content: vec![ContentPart::Text { text: prompt }],
         }],
         recent: serialize_messages(recent),
+        media: select_tail_media(recent, KEEP_MEDIA_TOKENS),
     })
 }
 
@@ -77,7 +100,7 @@ impl std::error::Error for CompactionError {}
 impl Agent {
     #[cfg(test)]
     pub(super) async fn compact_if_needed(&mut self) -> Result<bool> {
-        let total_tokens = compaction::active_context(self.memory.messages()).estimate_tokens();
+        let total_tokens = self.context_usage_for_compaction(0);
         self.compact_with_estimate(total_tokens).await
     }
 
@@ -130,8 +153,11 @@ impl Agent {
         }
 
         self.memory
-            .add_checkpoint(summary_text.trim().to_string(), plan.recent)
+            .add_checkpoint(summary_text.trim().to_string(), plan.recent, plan.media)
             .await?;
+        // The measured prefix was just replaced by the checkpoint: the meter
+        // must re-anchor on the compacted history, not the old boundary.
+        self.forget_prompt_measurement().await;
         Ok(true)
     }
 }
@@ -139,6 +165,13 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image_part() -> ContentPart {
+        ContentPart::Image {
+            data: png_base64(1024, 768),
+            mime_type: "image/png".into(),
+        }
+    }
 
     #[test]
     fn planner_distinguishes_skip_reasons() {
@@ -155,6 +188,86 @@ mod tests {
             plan_compaction(&history, 1),
             Err(CompactionSkipReason::PromptWouldNotFit)
         ));
+    }
+
+    fn png_base64(width: u32, height: u32) -> String {
+        use base64::Engine as _;
+        let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn photo(caption: &str) -> Message {
+        Message::User {
+            content: vec![
+                ContentPart::Text {
+                    text: caption.into(),
+                },
+                ContentPart::Image {
+                    data: png_base64(1024, 768),
+                    mime_type: "image/png".into(),
+                },
+            ],
+        }
+    }
+
+    fn prompt_text(plan: &CompactionPlan) -> &str {
+        match &plan.summary_request[0] {
+            Message::User { content } => match &content[0] {
+                ContentPart::Text { text } => text,
+                _ => "",
+            },
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn planner_keeps_the_newest_attachment_with_its_turn() {
+        // The newest turn is too large for the kept tail on its own, so the
+        // tail budget would drop it into the summarized head — and with it
+        // the attachment the model has not seen yet.
+        let history = vec![
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "archived".repeat(10_000),
+                }],
+            },
+            photo("what is this?"),
+        ];
+        let plan = plan_compaction(&history, 100_000).expect("plan");
+        assert_eq!(plan.media, vec![image_part()]);
+        assert!(plan.recent.contains("what is this?"));
+        assert!(plan.recent.contains("[Attached image/png image]"));
+        assert!(!prompt_text(&plan).contains("[Attached image/png image]"));
+    }
+
+    #[test]
+    fn planner_does_not_carry_an_old_checkpoint_attachment_forward() {
+        let history = vec![
+            Message::Compaction {
+                summary: "prior".into(),
+                recent: String::new(),
+                media: vec![image_part()],
+            },
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "x".repeat(40_000),
+                }],
+            },
+            Message::User {
+                content: vec![ContentPart::Text {
+                    text: "recent".into(),
+                }],
+            },
+        ];
+        let plan = plan_compaction(&history, 100_000).expect("plan");
+        assert!(plan.media.is_empty());
+        assert!(
+            prompt_text(&plan).contains("[Attached image/png image]"),
+            "the summarizer still learns the attachment existed"
+        );
     }
 
     #[test]

@@ -44,6 +44,7 @@ mod execution;
 mod media;
 mod policy;
 mod steering;
+mod tool_batch;
 mod tools;
 
 pub use compaction::CompactionError;
@@ -55,12 +56,13 @@ pub use tools::execute_tool_with_panic_recovery;
 use crate::middleware::TruncationService;
 use crate::traits::{LlmProvider, Memory, RequestLog, Tool, ToolRegistry};
 use crate::types::{
-    AgentEvent, ContentPart, Message, PathEnforcement, ProgressSink, ProviderEvent, SessionState,
-    TokenUsage, ToolCall, ToolContext, ToolResult,
+    AgentEvent, ContentPart, Message, PathEnforcement, ProviderEvent, SessionState, TokenUsage,
+    ToolContext, ToolResult,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::error::Error;
 use std::path::PathBuf;
@@ -70,14 +72,37 @@ use tracing::{info, trace, warn};
 use uuid::Uuid;
 
 use self::execution::{
-    DoomLoopDetector, LlmResponseAggregator, ToolCallPlan, TurnDisposition,
-    attach_inference_context, classify_turn, execute_tool_call, normalize_tool_result,
-    plan_tool_call, prepare_provider_messages,
+    DoomLoopDetector, LlmResponseAggregator, TurnDisposition, attach_inference_context,
+    classify_turn, prepare_provider_messages,
 };
+use self::tool_batch::{ToolBatch, ToolExecution};
 
-/// Maximum number of tool calls from a single LLM turn that execute at the
-/// same time. Extra calls queue behind the semaphore until a slot frees up.
-const MAX_PARALLEL_TOOL_CALLS: usize = 8;
+/// Session-state key the context meter's anchor is persisted under.
+const PROMPT_MEASUREMENT_KEY: &str = "gewu.session.prompt_measurement";
+
+/// Provider-reported size of one request's prompt, used as the anchor for
+/// the context meter.
+///
+/// The meter reports this prompt size plus a local estimate of everything
+/// appended to memory after it. `message_count` is the length of
+/// [`Memory::messages`] at the moment the request was sent, so the estimate
+/// covers exactly the messages the provider has not measured yet. The
+/// anchor is persisted per session: a restarted process can keep reporting
+/// a measured figure as long as the history prefix it was taken over is
+/// still intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptMeasurement {
+    /// Provider-reported accounting for that single request.
+    pub usage: TokenUsage,
+    /// `Memory::messages().len()` when the request was sent.
+    pub message_count: usize,
+    /// Estimated tokens of the application inference context attached to
+    /// that request. The provider's prompt count already includes it, so
+    /// compaction subtracts it before adding the snapshot of the request
+    /// about to be sent.
+    #[serde(default)]
+    pub inference_tokens: usize,
+}
 
 /// The main runtime that orchestrates conversation flow, tool execution, and context management.
 ///
@@ -110,6 +135,11 @@ pub struct Agent {
     /// Provider-reported token usage accumulated across the whole session
     /// (every completed LLM request, including compaction requests).
     provider_usage: TokenUsage,
+    /// Provider-reported size of the most recent request: the context
+    /// meter's anchor. `None` until a provider reports usage, or after
+    /// history is rewritten (compaction, revert), which invalidates the
+    /// measured prefix.
+    last_request: Option<PromptMeasurement>,
     reminder: Reminder,
     /// Tools that stay advertised but must not execute in this mode.
     tool_policy: ToolPolicy,
@@ -120,6 +150,7 @@ pub struct Agent {
     /// Optional per-request context projection (application-owned).
     inference_context: Option<Arc<dyn crate::traits::InferenceContextSource>>,
     tool_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+    active_batch: Option<ToolBatch>,
 }
 
 /// Builder for constructing `Agent` instances.
@@ -213,6 +244,9 @@ impl Agent {
         self.tools = Arc::new(tools);
         self.reminder = reminder;
         self.tool_policy = tool_policy;
+        // The measured prompt carried the old system prompt and tool
+        // schemas; re-anchor on the next request under the new profile.
+        self.last_request = None;
     }
 
     /// Swap the LLM provider while retaining memory and all other runtime
@@ -368,7 +402,7 @@ impl Agent {
 
             // Messages steered while the agent was idle join the transcript
             // ahead of this run's own prompt, preserving send order.
-            for event in self.ingest_steered(&inbox).await {
+            for event in self.ingest_steered(&inbox).await? {
                 yield event;
             }
 
@@ -408,7 +442,7 @@ impl Agent {
                 // the only safe spot: all tool results of the previous
                 // round are in history, so a user message never lands
                 // between an assistant turn and its tool results.
-                for event in self.ingest_steered(&inbox).await {
+                for event in self.ingest_steered(&inbox).await? {
                     yield event;
                 }
 
@@ -430,9 +464,11 @@ impl Agent {
                         }
                     }
                 }
-                let context_tokens = crate::compaction::active_context(self.memory.messages())
-                    .estimate_tokens()
-                    .saturating_add(snapshot.text.len().div_ceil(4));
+                // Prefer the provider-reported prompt size of the previous
+                // request over the local estimate: it already accounts for
+                // media, the system prompt and tool schemas.
+                let context_tokens = self
+                    .context_usage_for_compaction(snapshot.text.len().div_ceil(4));
                 let compacting = crate::compaction::is_overflow(context_tokens, self.context_limit);
                 if compacting {
                     yield AgentEvent::Status { message: "Compacting context…".into() };
@@ -450,6 +486,11 @@ impl Agent {
                 }
 
                 let mut aggregator = LlmResponseAggregator::new();
+                // Boundary for the context meter: the provider measures
+                // exactly this prefix. Anything appended later (this
+                // turn's output, tool results) is reported as an estimate.
+                let memory_len_at_request = self.memory.messages().len();
+                let request_inference_tokens = snapshot.text.len().div_ceil(4);
                 let mut messages =
                     prepare_provider_messages(self.memory.messages(), &self.system_prompt);
                 // One snapshot per request. It is transient: it never enters
@@ -538,6 +579,28 @@ impl Agent {
                         ProviderEvent::Finish { reason } => finish_reason = reason.clone(),
                         ProviderEvent::Usage { usage } => {
                             self.provider_usage.add(usage);
+                            // Anchor the context meter to this prompt and
+                            // persist it. The writes borrow only the state
+                            // handle: the provider stream still holds a
+                            // borrow of `self.llm` for the whole turn.
+                            let measurement = PromptMeasurement {
+                                usage: *usage,
+                                message_count: memory_len_at_request,
+                                inference_tokens: request_inference_tokens,
+                            };
+                            self.last_request = Some(measurement);
+                            let session_state = self.session_state.clone();
+                            let session_id = self.session_id.clone();
+                            if let Err(error) = session_state
+                                .write(
+                                    &session_id,
+                                    PROMPT_MEASUREMENT_KEY,
+                                    &Some(measurement),
+                                )
+                                .await
+                            {
+                                warn!("Failed to persist the context measurement: {error}");
+                            }
                         }
                         _ => {}
                     }
@@ -592,174 +655,28 @@ impl Agent {
                 }
 
                 info!("Agent requested {} tool calls", tool_calls.len());
-
-                // Results keyed by the original call index. Slots are filled
-                // by spawned tasks (and, for rejected calls, by synthesized
-                // error results) so that EVERY tool call of the turn ends up
-                // with a tool message in history — providers reject
-                // assistant turns whose tool_calls were never answered.
-                let mut results: Vec<Option<anyhow::Result<ToolResult>>> =
-                    (0..tool_calls.len()).map(|_| None).collect();
-
-                // Validate and announce every call first, then execute them
-                // all concurrently. Doom-loop bookkeeping stays sequential so
-                // the detector state matches the old per-call behavior.
-                let mut pending: Vec<(usize, ToolCall)> = Vec::new();
-                let mut invocation_ids: Vec<Option<String>> = vec![None; tool_calls.len()];
-                // Calls of this turn already announced with `ToolStart`. If
-                // the doom-loop check aborts the turn, each of them must
-                // still receive a `ToolFinish`, or the UI shows a tool card
-                // that never completes.
-                for (index, call) in tool_calls.iter().enumerate() {
-                    let tool_name = call.function.name.clone();
-                    let args = call.function.arguments.clone();
-
-                    let plan = plan_tool_call(call, &mut doom_loop);
-                    if let ToolCallPlan::Stop(ref error) = plan {
-                        yield AgentEvent::Error { error: error.clone() };
-                        // Close out every announced call of this turn so the
-                        // UI has no eternally "running" tool cards.
-                        let not_executed = "Error: not executed because a doom loop was detected \
-                                            and the run was stopped."
-                            .to_string();
-                        for (index, announced_call) in pending.drain(..) {
-                            yield AgentEvent::ToolFinish {
-                                tool: announced_call.function.name.clone(),
-                                invocation_id: invocation_ids[index].clone(),
-                                title: announced_call.function.name.clone(),
-                                output: not_executed.clone(),
-                                metadata: Default::default(),
-                            };
-                        }
-                        // Close out every tool call of this turn so the
-                        // persisted history has no dangling tool_calls.
-                        for (call, invocation_id) in tool_calls.iter().zip(invocation_ids) {
-                            self.memory.add_message(Message::Tool {
-                                tool_call_id: call.id.clone(),
-                                invocation_id,
-                                tool_name: Some(call.function.name.clone()),
-                                content: not_executed.clone(),
-                                media: Vec::new(),
-                            })
-                            .await;
-                        }
-                        return;
-                    }
-                    if let ToolCallPlan::Reject(result) = plan {
-                        yield AgentEvent::Error { error: "Tool name is empty, skipping execution".to_string() };
-                        results[index] = Some(Ok(result));
-                        continue;
-                    }
-
-                    let id = Uuid::new_v4().to_string();
-                    invocation_ids[index] = Some(id.clone());
-                    yield AgentEvent::ToolStart { tool: tool_name.clone(), input: args.clone(), invocation_id: Some(id) };
-                    pending.push((index, call.clone()));
-                }
-
-                // Execute every pending call in parallel, bounded by a
-                // semaphore so a turn with many calls cannot exhaust system
-                // resources.
-                let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_TOOL_CALLS));
-                let mut join_set = tokio::task::JoinSet::new();
-                // Long-running tools report live status on this channel;
-                // the collection loop below interleaves the events into the
-                // ask stream while the calls execute.
-                let (progress_tx, mut progress_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-                let mut executing = 0usize;
-                for (index, call) in pending {
-                    let message_id = invocation_ids[index].clone().expect("announced invocation id");
-                    // Advertised tools can be refused per mode; check before
-                    // dispatching so the tool never runs.
-                    let denied = self.tool_policy.check(&call.function.name).err();
-                    let tool = self
-                        .tools
-                        .iter()
-                        .find(|t| t.name() == call.function.name)
-                        .cloned();
-                    let session_id = self.session_id.clone();
-                    let session_state = self.session_state.clone();
-                    let enforcement = self.enforcement;
-                    let tool_abort = self.tool_abort.clone();
-                    let truncation = self.truncation.clone();
-                    let semaphore = semaphore.clone();
-                    let inbox = inbox.clone();
-                    let working_directory = self.working_directory.clone();
-                    let inference_metadata = inference_metadata.clone();
-                    let progress_tx = progress_tx.clone();
-                    executing += 1;
-                    join_set.spawn(async move {
-                        let _permit = semaphore.acquire_owned().await.ok();
-                        let tool_name = call.function.name.clone();
-                        let mut ctx = ToolContext::new(&session_id, &message_id)
-                            .with_enforcement(enforcement)
-                            .with_session_state(session_state);
-                        if let Some(abort) = tool_abort { ctx.abort = abort; }
-                        ctx.metadata.extend(inference_metadata.clone());
-                        ctx.inbox = Some(inbox);
-                        ctx.progress = Some(ProgressSink::new(&tool_name, progress_tx).with_invocation_id(&message_id));
-                        if let Some(working_directory) = working_directory {
-                            ctx = ctx.with_working_directory(working_directory);
-                        }
-                        let result = if let Some(reason) = denied {
-                            Err(anyhow::anyhow!(reason))
-                        } else if let Some(t) = tool {
-                            execute_tool_call(t, call, ctx, &truncation).await
-                        } else {
-                            Ok(ToolResult::new(
-                                tool_name.clone(),
-                                format!("Tool not found: {}", tool_name),
-                            ))
-                        };
-                        (index, result)
+                let batch = self.active_batch.insert(ToolBatch::new(tool_calls));
+                {
+                    let events = batch.run(&mut *self.memory, &mut doom_loop, ToolExecution {
+                        tools: &self.tools,
+                        policy: &self.tool_policy,
+                        session_id: &self.session_id,
+                        session_state: &self.session_state,
+                        enforcement: self.enforcement,
+                        abort: self.tool_abort.as_ref(),
+                        truncation: &self.truncation,
+                        inbox: &inbox,
+                        working_directory: self.working_directory.as_deref(),
+                        metadata: &inference_metadata,
                     });
-                }
-                drop(progress_tx);
-
-                // Collect results keyed by the original call index,
-                // interleaving live progress events from the running tools.
-                // Progress queued after the last tool completes is dropped:
-                // it is transient UI state, superseded by the ToolFinish.
-                while executing > 0 {
-                    tokio::select! {
-                        joined = join_set.join_next() => {
-                            if let Some(Ok((index, result))) = joined {
-                                results[index] = Some(result);
-                                executing -= 1;
-                            }
-                        }
-                        progress = progress_rx.recv() => {
-                            if let Some(event) = progress {
-                                yield event;
-                            }
-                        }
+                    futures::pin_mut!(events);
+                    while let Some(event) = events.next().await {
+                        yield event;
                     }
                 }
-
-                // A tool's final event (e.g. a resolved question) is queued
-                // just before its task returns, and the select above may have
-                // consumed the join result first. Drain what is left so the
-                // terminal event is not lost with the channel.
-                while let Ok(event) = progress_rx.try_recv() {
-                    yield event;
-                }
-
-                // Apply the results in the original call order so the
-                // conversation history stays deterministic regardless of
-                // completion order.
-                for ((call, result), invocation_id) in tool_calls.iter().zip(results).zip(invocation_ids) {
-                    let mut normalized = normalize_tool_result(call, result);
-                    if let AgentEvent::ToolFinish { invocation_id: id, .. } = &mut normalized.finish {
-                        *id = invocation_id.clone();
-                    }
-                    if let Message::Tool { invocation_id: id, .. } = &mut normalized.message {
-                        *id = invocation_id;
-                    }
-                    if let Some(error) = normalized.error { yield error; }
-                    yield normalized.finish;
-                    self.memory.add_message(normalized.message).await;
-                }
+                let stopped = batch.stopped();
+                self.active_batch = None;
+                if stopped { return; }
 
                 // Report usage AFTER the tool results are in history: the
                 // next LLM request will carry them, and emitting before would
@@ -769,15 +686,121 @@ impl Agent {
         }
     }
 
-    /// Builds the context-usage event from the current conversation estimate
-    /// plus the provider-reported token accounting for the whole session.
+    /// Repairs original call slots after the ask future is dropped.
+    pub async fn repair_interrupted_tools(&mut self) -> bool {
+        let Some(batch) = self
+            .active_batch
+            .take()
+            .or_else(|| ToolBatch::restore(self.memory.messages()))
+        else {
+            return false;
+        };
+        batch.repair(&mut *self.memory).await;
+        true
+    }
+
+    /// The conversation's context-window usage, and whether it is anchored
+    /// to a provider-reported prompt size.
+    ///
+    /// With an anchor the figure is the measured prompt plus a local
+    /// estimate of the messages appended since that request. Without one it
+    /// is the same local estimate compaction acts on. The anchor lags by at
+    /// most one request: the provider can only report a prompt it has seen.
+    pub fn context_usage(&self) -> (usize, bool) {
+        let messages = self.memory.messages();
+        match &self.last_request {
+            Some(measurement) if measurement.message_count <= messages.len() => {
+                let delta =
+                    crate::compaction::active_context(&messages[measurement.message_count..])
+                        .estimate_tokens();
+                let measured = usize::try_from(measurement.usage.prompt_tokens())
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(delta);
+                (measured, true)
+            }
+            _ => (
+                crate::compaction::active_context(messages).estimate_tokens(),
+                false,
+            ),
+        }
+    }
+
+    /// The figure compaction acts on: the provider-measured prompt of the
+    /// last request (minus the inference context then attached) plus the
+    /// estimate of everything appended since and the inference context of
+    /// the request about to be sent. Without a measurement it is the local
+    /// estimate plus that inference context.
+    ///
+    /// Unlike [`Agent::context_usage`], this includes the system prompt and
+    /// tool schemas the provider bills for, so compaction can fire earlier
+    /// than the meter suggests.
+    pub(crate) fn context_usage_for_compaction(&self, inference_tokens: usize) -> usize {
+        let messages = self.memory.messages();
+        match &self.last_request {
+            Some(measurement) if measurement.message_count <= messages.len() => {
+                let delta =
+                    crate::compaction::active_context(&messages[measurement.message_count..])
+                        .estimate_tokens();
+                usize::try_from(measurement.usage.prompt_tokens())
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(measurement.inference_tokens)
+                    .saturating_add(delta)
+                    .saturating_add(inference_tokens)
+            }
+            _ => crate::compaction::active_context(messages)
+                .estimate_tokens()
+                .saturating_add(inference_tokens),
+        }
+    }
+
+    /// Builds the context-usage event from [`Agent::context_usage`] plus the
+    /// provider-reported token accounting for the whole session.
     fn usage_event(&self) -> AgentEvent {
-        let used_tokens: usize =
-            crate::compaction::active_context(self.memory.messages()).estimate_tokens();
+        let (used_tokens, measured) = self.context_usage();
         AgentEvent::Usage {
             used_tokens: used_tokens as u64,
             context_limit: self.context_limit as u64,
             provider: Some(self.provider_usage),
+            measured,
+        }
+    }
+
+    /// Restores the context meter's anchor persisted by a previous process.
+    ///
+    /// The anchor names a prefix of the restored history. A stored boundary
+    /// past the end of that history means the conversation was compacted or
+    /// reverted after the measurement; the anchor is then discarded and the
+    /// meter falls back to the local estimate.
+    pub async fn restore_prompt_measurement(&mut self) {
+        match self
+            .session_state
+            .read::<Option<PromptMeasurement>>(&self.session_id, PROMPT_MEASUREMENT_KEY)
+            .await
+        {
+            Ok(Some(Some(measurement)))
+                if measurement.message_count <= self.memory.messages().len() =>
+            {
+                self.last_request = Some(measurement);
+            }
+            Ok(_) => {}
+            Err(error) => warn!("Failed to restore the context measurement: {error}"),
+        }
+    }
+
+    /// Drops the context meter's anchor: the history it measured was
+    /// rewritten (compaction, revert), so the measured prefix is gone.
+    pub async fn forget_prompt_measurement(&mut self) {
+        self.last_request = None;
+        if let Err(error) = self
+            .session_state
+            .write(
+                &self.session_id,
+                PROMPT_MEASUREMENT_KEY,
+                &Option::<PromptMeasurement>::None,
+            )
+            .await
+        {
+            warn!("Failed to clear the context measurement: {error}");
         }
     }
 
@@ -795,14 +818,17 @@ impl Agent {
 
     /// Drains queued steering messages into conversation history as user
     /// messages, applying the same reminder treatment as an ordinary prompt.
-    async fn ingest_steered(&mut self, inbox: &Steering) -> Vec<AgentEvent> {
+    async fn ingest_steered(&mut self, inbox: &Steering) -> Result<Vec<AgentEvent>> {
         let messages = inbox.drain_messages();
         let mut events = Vec::new();
         // Steered user messages advance the cadence once per drain; a due
         // reminder attaches to the last of them before it is stored.
-        let last_user = messages
-            .iter()
-            .rposition(|message| matches!(message, InboxMessage::User(_)));
+        let last_user = messages.iter().rposition(|message| {
+            matches!(
+                message,
+                InboxMessage::User(_) | InboxMessage::Tracked { user: true, .. }
+            )
+        });
         if last_user.is_some() {
             self.reminder.on_user_turn();
         }
@@ -827,11 +853,32 @@ impl Agent {
                             }],
                         })
                         .await;
-                    events.push(AgentEvent::Status { message });
+                    events.push(AgentEvent::Steered { text: message });
+                }
+                InboxMessage::Tracked { id, text, user } => {
+                    let mut message = Message::User {
+                        content: vec![ContentPart::Text { text: text.clone() }],
+                    };
+                    if user && Some(index) == last_user {
+                        self.reminder.apply_to(&mut message);
+                    }
+                    self.memory
+                        .try_add_message(message)
+                        .await
+                        .map_err(|error| {
+                            inbox.pause();
+                            anyhow::anyhow!(
+                                "input_delivery_failed: {}",
+                                crate::redaction::redact_text(&error.to_string())
+                            )
+                        })?;
+                    inbox.acknowledge_delivery(id.clone());
+                    events.push(AgentEvent::DeliveryConsumed { id });
+                    events.push(AgentEvent::Steered { text });
                 }
             }
         }
-        events
+        Ok(events)
     }
 
     /// The tools this agent can call.
@@ -959,10 +1006,12 @@ impl AgentTemplate {
             log: self.log,
             session_state: self.session_state,
             provider_usage: TokenUsage::default(),
+            last_request: None,
             reminder,
             working_directory: self.working_directory,
             inference_context: None,
             tool_abort: None,
+            active_batch: None,
         }
     }
 }
@@ -1143,12 +1192,14 @@ impl AgentBuilder {
             log: self.log,
             enforcement: self.enforcement,
             provider_usage: TokenUsage::default(),
+            last_request: None,
             reminder: self.reminder,
             tool_policy: self.tool_policy,
             session_state: self.session_state.unwrap_or_else(SessionState::in_memory),
             working_directory: self.working_directory,
             inference_context: self.inference_context,
             tool_abort: None,
+            active_batch: None,
         };
         Ok(agent)
     }
@@ -1257,6 +1308,17 @@ mod tests {
             provider.stream_status = Some(error.to_string());
             provider
         }
+    }
+
+    /// Base64 PNG carrying only an IHDR chunk: enough for header-based
+    /// dimension parsing, small enough to embed in assertions.
+    fn png_base64(width: u32, height: u32) -> String {
+        use base64::Engine as _;
+        let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
     /// The retry notice a mock provider reports: first attempt, fixed 4s
@@ -1921,6 +1983,7 @@ mod tests {
         agent
             .memory
             .add_message(Message::Tool {
+                execution_link: None,
                 invocation_id: None,
                 tool_call_id: "c1".into(),
                 tool_name: Some("read_file".into()),
@@ -1998,6 +2061,295 @@ mod tests {
         assert_eq!(usage["cached_tokens"], 700);
         assert_eq!(usage["reasoning_tokens"], 5);
         assert_eq!(usage["output_tokens"], 20);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_usage_anchors_on_the_provider_prompt_and_estimates_the_delta() -> Result<()> {
+        let mut agent = Agent::builder()
+            .llm(Arc::new(MockProvider::new(vec![vec![
+                ProviderEvent::ContentDelta {
+                    delta: "hello world, this is the reply text".to_string(),
+                },
+                ProviderEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        cached_tokens: 700,
+                        output_tokens: 20,
+                        ..TokenUsage::default()
+                    },
+                },
+                ProviderEvent::Finish { reason: None },
+            ]])))
+            .build()?;
+
+        // No provider report yet: the meter is a local estimate.
+        assert_eq!(agent.context_usage(), (0, false));
+
+        let events = agent.ask("hello").collect::<Vec<_>>().await;
+        assert!(events.iter().all(|e| e.is_ok()));
+
+        // Measured: the reported prompt plus an estimate of everything the
+        // request did not see (here, the assistant reply appended after it).
+        let messages = agent.memory.messages();
+        assert_eq!(messages.len(), 2, "user prompt + assistant reply");
+        let delta = crate::compaction::active_context(&messages[1..]).estimate_tokens();
+        assert_eq!(agent.context_usage(), (800 + delta, true));
+
+        // The usage event carries the same figure and the measured flag.
+        let last = events
+            .into_iter()
+            .filter_map(|event| match event.ok()? {
+                AgentEvent::Usage {
+                    used_tokens,
+                    measured,
+                    ..
+                } => Some((used_tokens, measured)),
+                _ => None,
+            })
+            .next_back()
+            .expect("a usage event");
+        assert_eq!(last, ((800 + delta) as u64, true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prompt_measurement_survives_a_restart() -> Result<()> {
+        let state = SessionState::in_memory();
+        let mut first = Agent::builder()
+            .llm(Arc::new(MockProvider::new(vec![vec![
+                ProviderEvent::ContentDelta {
+                    delta: "reply".to_string(),
+                },
+                ProviderEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        cached_tokens: 700,
+                        ..TokenUsage::default()
+                    },
+                },
+                ProviderEvent::Finish { reason: None },
+            ]])))
+            .session_id("meter-persist")
+            .with_session_state(state.clone())
+            .build()?;
+        let events = first.ask("hello").collect::<Vec<_>>().await;
+        assert!(events.iter().all(|e| e.is_ok()));
+        assert_eq!(first.memory.messages().len(), 2);
+
+        // A fresh process: same session, same store, history reloaded with
+        // the measured prefix. The anchor is restored, so the meter keeps
+        // reporting a measured figure instead of falling back to an estimate.
+        let mut resumed = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .session_id("meter-persist")
+            .with_session_state(state.clone())
+            .memory(Box::new(vec![Message::User {
+                content: vec![ContentPart::Text {
+                    text: "hello".into(),
+                }],
+            }]))
+            .build()?;
+        resumed.restore_prompt_measurement().await;
+        assert_eq!(resumed.context_usage(), (800, true));
+
+        // Clearing the anchor is durable too: the next process must not
+        // resurrect a measurement whose history was rewritten.
+        resumed.forget_prompt_measurement().await;
+        let mut after = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .session_id("meter-persist")
+            .with_session_state(state)
+            .memory(Box::new(vec![Message::User {
+                content: vec![ContentPart::Text {
+                    text: "hello".into(),
+                }],
+            }]))
+            .build()?;
+        after.restore_prompt_measurement().await;
+        assert!(!after.context_usage().1);
+
+        // An anchor naming a prefix the restored history no longer has is
+        // discarded (history was compacted or reverted after the request).
+        let stale = SessionState::in_memory();
+        stale
+            .write::<Option<PromptMeasurement>>(
+                "meter-stale",
+                PROMPT_MEASUREMENT_KEY,
+                &Some(PromptMeasurement {
+                    usage: TokenUsage {
+                        input_tokens: 500,
+                        ..TokenUsage::default()
+                    },
+                    message_count: 5,
+                    inference_tokens: 0,
+                }),
+            )
+            .await?;
+        let mut truncated = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .session_id("meter-stale")
+            .with_session_state(stale)
+            .build()?;
+        truncated.restore_prompt_measurement().await;
+        assert_eq!(truncated.context_usage(), (0, false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compaction_invalidates_the_measured_anchor() -> Result<()> {
+        let provider = MockProvider::new(vec![vec![
+            ProviderEvent::ContentDelta {
+                delta: "summary".to_string(),
+            },
+            ProviderEvent::Finish { reason: None },
+        ]]);
+        let mut agent = Agent::builder()
+            .llm(Arc::new(provider))
+            .context_limit(20_100)
+            .build()?;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Text {
+                    text: "x".repeat(40_400),
+                }],
+            })
+            .await;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Text {
+                    text: "recent tail".into(),
+                }],
+            })
+            .await;
+        agent.last_request = Some(PromptMeasurement {
+            usage: TokenUsage {
+                input_tokens: 20_000,
+                ..TokenUsage::default()
+            },
+            message_count: 2,
+            inference_tokens: 0,
+        });
+
+        assert!(agent.compact_if_needed().await?);
+        assert!(
+            !agent.context_usage().1,
+            "the compacted history cannot reuse the pre-compaction anchor"
+        );
+        Ok(())
+    }
+
+    /// A compaction fired by an attachment must not swallow the attachment:
+    /// the model has to receive the image the request was about.
+    #[tokio::test]
+    async fn an_attached_image_survives_compaction() -> Result<()> {
+        let summary = vec![
+            ProviderEvent::ContentDelta {
+                delta: "summary".into(),
+            },
+            ProviderEvent::Finish { reason: None },
+        ];
+        let answer = vec![
+            ProviderEvent::ContentDelta {
+                delta: "answer".into(),
+            },
+            ProviderEvent::Finish { reason: None },
+        ];
+        let provider = Arc::new(MockProvider::new(vec![summary, answer]));
+        let mut agent = Agent::builder()
+            .llm(provider.clone())
+            .context_limit(20_100)
+            .build()?;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Text {
+                    text: "x".repeat(40_400),
+                }],
+            })
+            .await;
+        let image = png_base64(1024, 768);
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![
+                    ContentPart::Text {
+                        text: "what is in this picture?".into(),
+                    },
+                    ContentPart::Image {
+                        data: image.clone(),
+                        mime_type: "image/png".into(),
+                    },
+                ],
+            })
+            .await;
+
+        for event in agent.ask("and now?").collect::<Vec<_>>().await {
+            event?;
+        }
+
+        assert!(
+            agent.memory.messages().iter().any(|message| matches!(
+                message,
+                Message::Compaction { media, .. } if !media.is_empty()
+            )),
+            "the checkpoint must carry the attachment"
+        );
+        let requests = provider.captured_requests.lock().unwrap();
+        let summary_request = serde_json::to_string(&requests[0])?;
+        assert!(
+            !summary_request.contains(&image),
+            "the summarizer keeps the payload out of its own request"
+        );
+        let request = serde_json::to_string(requests.last().unwrap())?;
+        assert!(request.contains("<conversation-checkpoint>"));
+        assert!(
+            request.contains(&image),
+            "the attachment must survive into the compacted request"
+        );
+        Ok(())
+    }
+
+    /// The measured prompt size decides the trigger: a 2 MB base64 image
+    /// makes the local estimate claim overflow long before the provider sees
+    /// a large request.
+    #[tokio::test]
+    async fn a_measured_prompt_size_prevents_a_false_compaction() -> Result<()> {
+        let mut agent = Agent::builder()
+            .llm(Arc::new(MockProvider::single_content("unused")))
+            .context_limit(256_000)
+            .build()?;
+        agent
+            .memory
+            .add_message(Message::User {
+                content: vec![ContentPart::Image {
+                    data: "A".repeat(2 * 1024 * 1024),
+                    mime_type: "image/jpeg".into(),
+                }],
+            })
+            .await;
+        let estimated = agent.context_usage_for_compaction(0);
+        assert!(
+            estimated < 5_000,
+            "media is not charged by base64 length, got {estimated}"
+        );
+        assert!(
+            crate::compaction::estimate_tokens(&"A".repeat(2 * 1024 * 1024)) > 256_000,
+            "the old length-based figure is what used to overflow the window"
+        );
+
+        agent.last_request = Some(PromptMeasurement {
+            usage: TokenUsage {
+                input_tokens: 3_000,
+                ..TokenUsage::default()
+            },
+            message_count: 1,
+            inference_tokens: 200,
+        });
+        assert_eq!(agent.context_usage_for_compaction(300), 3_100);
+        assert!(!agent.compact_if_needed().await?);
         Ok(())
     }
 

@@ -57,6 +57,13 @@ struct ActiveRun {
     task: tokio::task::JoinHandle<Result<WorkflowState, gewu_graph::GraphError>>,
 }
 
+struct OutputSelection<'a> {
+    node: &'a str,
+    port: &'a str,
+    activation_id: Option<&'a str>,
+    attempt_number: Option<u32>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WorkflowCompletion {
     pub session_id: String,
@@ -100,11 +107,17 @@ impl WorkflowService {
             (1..=16).contains(&worker_capacity),
             "Workflow worker capacity must be 1..=16"
         );
+        let started = std::time::Instant::now();
         let store = Arc::new(SqliteStore::new(pool.clone()).await?);
+        tracing::debug!("workflow store ready in {:?}", started.elapsed());
+        let init = std::time::Instant::now();
         storage::init(&pool).await?;
+        tracing::debug!("workflow storage init in {:?}", init.elapsed());
+        let identity = std::time::Instant::now();
         let build = gewu_tools::workflow::executable_identity()
             .await
             .map_err(anyhow::Error::msg)?;
+        tracing::debug!("workflow executable identity in {:?}", identity.elapsed());
         Ok(Arc::new(Self {
             notification_sender: std::sync::OnceLock::new(),
             pool,
@@ -970,10 +983,12 @@ impl WorkflowService {
                     self.read_output(
                         owner,
                         &run_id,
-                        &node,
-                        &port,
-                        activation_id.as_deref(),
-                        attempt,
+                        OutputSelection {
+                            node: &node,
+                            port: &port,
+                            activation_id: activation_id.as_deref(),
+                            attempt_number: attempt,
+                        },
                         cursor.unwrap_or(0),
                         limit.unwrap_or(65536),
                     )
@@ -1028,13 +1043,16 @@ impl WorkflowService {
         &self,
         owner: &str,
         id: &str,
-        node: &str,
-        port: &str,
-        activation_id: Option<&str>,
-        attempt_number: Option<u32>,
+        selection: OutputSelection<'_>,
         cursor: u64,
         limit: u32,
     ) -> Result<Value> {
+        let OutputSelection {
+            node,
+            port,
+            activation_id,
+            attempt_number,
+        } = selection;
         ensure!(
             (1..=262144).contains(&limit),
             "Output chunk limit must be 1..262144 bytes"

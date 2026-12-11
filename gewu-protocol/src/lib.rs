@@ -63,9 +63,12 @@ pub use release::{
 };
 
 pub use gewu_core::question::{Question, QuestionOption};
+pub use gewu_core::types::ExecutionLink;
 pub use gewu_core::types::{
     AgentEvent, ContentPart, FunctionCall, Message, TokenUsage, ToolCall, summarize_tool_input,
 };
+pub use gewu_core::types::{BashJobStatus, BashJobSummary};
+pub use gewu_core::types::{TaskReceipt, TaskReport, TaskReportPage, TaskRequest, TaskStatus};
 
 /// Operations a client can request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +86,12 @@ pub enum Op {
     CancelWorkflow {
         run_id: String,
     },
+    Task(TaskAction),
+    BashDetach {
+        invocation_id: String,
+    },
+    Observe(Observation),
+    ListBashJobs,
     Workflow(workflow::WorkflowAction),
     Plugin(plugin::HostAction),
     RevertChat {
@@ -167,6 +176,11 @@ pub enum Op {
     AddWorkspace {
         path: String,
     },
+    /// Record a server-host directory for the workspace picker without
+    /// creating or switching a session.
+    RememberWorkspace {
+        path: String,
+    },
     /// List persisted conversation sessions, newest first.
     ListSessions,
     /// Load one persisted session's messages. The session id is carried in
@@ -175,6 +189,16 @@ pub enum Op {
     /// Delete one persisted session's messages. The session id is carried in
     /// [`ClientRequest::session_id`].
     DeleteSession,
+    /// Release a session's running work (its turn, owned child tasks and
+    /// managed commands) without deleting its stored history. The session id
+    /// is carried in [`ClientRequest::session_id`].
+    CloseSession,
+    RenameSession {
+        name: String,
+    },
+    RenameWorkspace {
+        name: String,
+    },
     /// Report the model and provider the server was started with.
     Info,
     /// Report the current session's context usage (estimated tokens vs the
@@ -187,6 +211,107 @@ pub enum Op {
     Auth {
         token: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TaskAction {
+    /// Observe an owned child without activating or interrupting it.
+    Subscribe {
+        task_id: String,
+    },
+    Submit {
+        input_id: String,
+        request: TaskRequest,
+    },
+    Status {
+        task_id: String,
+        input_id: Option<String>,
+    },
+    ReadReport {
+        task_id: String,
+        report_id: String,
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default = "task_page_size")]
+        limit: usize,
+    },
+    Wait {
+        receipt: TaskReceipt,
+        timeout_ms: u64,
+    },
+    Cancel {
+        task_id: String,
+    },
+}
+
+fn task_page_size() -> usize {
+    16384
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "result", rename_all = "snake_case")]
+pub enum TaskReply {
+    Receipt(TaskReceipt),
+    Status(TaskStatus),
+    Report(TaskReport),
+    Page(TaskReportPage),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Observation {
+    Subagents {
+        cursor: Option<i64>,
+    },
+    Subagent {
+        child_session_id: String,
+        cursor: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upper_bound: Option<i64>,
+    },
+    Bash {
+        job_id: String,
+        #[serde(default)]
+        stderr: bool,
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default)]
+        stop: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashDetachResult {
+    pub invocation_id: String,
+    pub job_id: Option<String>,
+    pub outcome: String,
+    pub status: BashJobStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub session_id: String,
+    pub profile: String,
+    pub model: Option<String>,
+    /// Short human label from the spawning request; empty for legacy rows.
+    #[serde(default)]
+    pub title: String,
+}
+
+/// Owner-scoped child view metadata; absent from ordinary session snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSnapshot {
+    pub owner_session_id: String,
+    pub profile: String,
+    pub available: bool,
+    pub status: Option<TaskStatus>,
+    pub period_id: String,
+    /// Inclusive committed row boundary, excluding the current period's frames.
+    pub history_upper: i64,
+    /// Row IDs parallel to the public `messages` array.
+    pub message_ids: Vec<i64>,
+    pub next_cursor: Option<i64>,
 }
 
 /// One file attached to an [`Op::Ask`].
@@ -252,6 +377,9 @@ impl Serialize for ClientRequest {
                     | Op::SwitchWorkspace { .. }
                     | Op::BrowseWorkspace { .. }
                     | Op::AddWorkspace { .. }
+                    | Op::RememberWorkspace { .. }
+                    | Op::RenameSession { .. }
+                    | Op::RenameWorkspace { .. }
             )) as usize
             + self.agent.is_some() as usize
             + self.workspace.is_some() as usize
@@ -259,6 +387,9 @@ impl Serialize for ClientRequest {
             + matches!(
                 self.op,
                 Op::Ask { .. }
+                    | Op::Task(_)
+                    | Op::BashDetach { .. }
+                    | Op::Observe(_)
                     | Op::Workflow(_)
                     | Op::Plugin(_)
                     | Op::Auth { .. }
@@ -279,6 +410,19 @@ impl Serialize for ClientRequest {
         let mut map = serializer.serialize_map(Some(2 + extra))?;
         map.serialize_entry("id", &self.id)?;
         match &self.op {
+            Op::Task(action) => {
+                map.serialize_entry("op", "task")?;
+                map.serialize_entry("task", action)?;
+            }
+            Op::BashDetach { invocation_id } => {
+                map.serialize_entry("op", "bash_detach")?;
+                map.serialize_entry("invocation_id", invocation_id)?;
+            }
+            Op::Observe(query) => {
+                map.serialize_entry("op", "observe")?;
+                map.serialize_entry("query", query)?;
+            }
+            Op::ListBashJobs => map.serialize_entry("op", "list_bash_jobs")?,
             Op::Workflow(action) => {
                 map.serialize_entry("op", "workflow")?;
                 map.serialize_entry("workflow", action)?;
@@ -308,12 +452,27 @@ impl Serialize for ClientRequest {
                 map.serialize_entry("op", "switch_workspace")?;
                 map.serialize_entry("workspace", workspace)?;
             }
+            Op::RenameSession { name } | Op::RenameWorkspace { name } => {
+                map.serialize_entry(
+                    "op",
+                    if matches!(self.op, Op::RenameSession { .. }) {
+                        "rename_session"
+                    } else {
+                        "rename_workspace"
+                    },
+                )?;
+                map.serialize_entry("name", name)?;
+            }
             Op::BrowseWorkspace { path } => {
                 map.serialize_entry("op", "browse_workspace")?;
                 map.serialize_entry("path", path)?;
             }
             Op::AddWorkspace { path } => {
                 map.serialize_entry("op", "add_workspace")?;
+                map.serialize_entry("path", path)?;
+            }
+            Op::RememberWorkspace { path } => {
+                map.serialize_entry("op", "remember_workspace")?;
                 map.serialize_entry("path", path)?;
             }
             Op::Ask { prompt } => {
@@ -376,6 +535,7 @@ impl Serialize for ClientRequest {
             Op::GetSession => map.serialize_entry("op", "get_session")?,
             Op::DeleteSession => map.serialize_entry("op", "delete_session")?,
             Op::Settings => map.serialize_entry("op", "settings")?,
+            Op::CloseSession => map.serialize_entry("op", "close_session")?,
             Op::Info => map.serialize_entry("op", "info")?,
             Op::Usage => map.serialize_entry("op", "usage")?,
             Op::Inspect { section } => {
@@ -412,6 +572,24 @@ impl Serialize for ClientRequest {
 }
 
 impl ClientRequest {
+    pub fn task(id: impl Into<Value>, owner: &str, action: TaskAction) -> Self {
+        Self::simple(id, Op::Task(action)).with_session(owner)
+    }
+    pub fn detach_bash(id: impl Into<Value>, owner: &str, invocation_id: &str) -> Self {
+        Self::simple(
+            id,
+            Op::BashDetach {
+                invocation_id: invocation_id.into(),
+            },
+        )
+        .with_session(owner)
+    }
+    pub fn observe(id: impl Into<Value>, owner: &str, query: Observation) -> Self {
+        Self::simple(id, Op::Observe(query)).with_session(owner)
+    }
+    pub fn list_bash_jobs(id: impl Into<Value>, owner: &str) -> Self {
+        Self::simple(id, Op::ListBashJobs).with_session(owner)
+    }
     pub fn workflow(id: impl Into<Value>, action: workflow::WorkflowAction) -> Self {
         Self::simple(id, Op::Workflow(action))
     }
@@ -454,6 +632,9 @@ impl ClientRequest {
     }
     pub fn add_workspace(id: impl Into<Value>, path: impl Into<String>) -> Self {
         Self::simple(id, Op::AddWorkspace { path: path.into() })
+    }
+    pub fn remember_workspace(id: impl Into<Value>, path: impl Into<String>) -> Self {
+        Self::simple(id, Op::RememberWorkspace { path: path.into() })
     }
     /// Build an `ask` request.
     pub fn ask(id: impl Into<Value>, prompt: impl Into<String>) -> Self {
@@ -633,6 +814,12 @@ impl ClientRequest {
     /// session id is carried in `session_id`, as with `get_session`.
     pub fn delete_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
         Self::simple(id, Op::DeleteSession).with_session(session_id)
+    }
+
+    /// Build a `close_session` request (release running work, keep history).
+    /// The session id is carried in `session_id`, as with `get_session`.
+    pub fn close_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
+        Self::simple(id, Op::CloseSession).with_session(session_id)
     }
 
     /// Build a `ping` request.
@@ -850,6 +1037,28 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
             };
             Op::SwitchReasoningEffort { effort }
         }
+        "rename_session" | "rename_workspace" => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RequestError::Invalid("rename requires a name string".into()))?
+                .to_string();
+            if op_str == "rename_session" {
+                if obj.get("session_id").and_then(Value::as_str).is_none() {
+                    return Err(RequestError::Invalid(
+                        "rename_session requires session_id".into(),
+                    ));
+                }
+                Op::RenameSession { name }
+            } else {
+                if obj.get("workspace").and_then(Value::as_str).is_none() {
+                    return Err(RequestError::Invalid(
+                        "rename_workspace requires workspace".into(),
+                    ));
+                }
+                Op::RenameWorkspace { name }
+            }
+        }
         "switch_workspace" => Op::SwitchWorkspace {
             workspace: obj
                 .get("workspace")
@@ -869,6 +1078,13 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RequestError::Invalid("add_workspace requires path".into()))?
+                .to_string(),
+        },
+        "remember_workspace" => Op::RememberWorkspace {
+            path: obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RequestError::Invalid("remember_workspace requires path".into()))?
                 .to_string(),
         },
         "ask" => {
@@ -924,6 +1140,25 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 })?
                 .to_string(),
         },
+        "bash_detach" => Op::BashDetach {
+            invocation_id: obj
+                .get("invocation_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    RequestError::Invalid("bash_detach requires a nonempty invocation_id".into())
+                })?
+                .into(),
+        },
+        "observe" => Op::Observe(
+            serde_json::from_value(obj.get("query").cloned().unwrap_or_default())
+                .map_err(|error| RequestError::Invalid(format!("invalid observation: {error}")))?,
+        ),
+        "list_bash_jobs" => Op::ListBashJobs,
+        "task" => Op::Task(
+            serde_json::from_value(obj.get("task").cloned().unwrap_or_default())
+                .map_err(|error| RequestError::Invalid(format!("invalid task action: {error}")))?,
+        ),
         "workflow" => Op::Workflow(
             serde_json::from_value(value.get("workflow").cloned().unwrap_or_default()).map_err(
                 |error| RequestError::Invalid(format!("invalid workflow action: {error}")),
@@ -1012,6 +1247,14 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 ));
             }
             Op::DeleteSession
+        }
+        "close_session" => {
+            if obj.get("session_id").and_then(Value::as_str).is_none() {
+                return Err(RequestError::Invalid(
+                    "op 'close_session' requires a 'session_id' string".to_string(),
+                ));
+            }
+            Op::CloseSession
         }
         "subscribe_session" => Op::SubscribeSession,
         "inspect" => Op::Inspect {
@@ -1111,6 +1354,20 @@ pub struct SessionSummary {
     pub message_count: i64,
     /// Human-readable time of the most recent message.
     pub updated_at: String,
+    /// Numeric activity time; absent on older servers.
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+    /// Optional generated label, separate from message history.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Bounded opening-text label for clients that load transcripts lazily.
+    #[serde(default)]
+    pub first_prompt: Option<String>,
+    /// Whether stored subagent sessions were spawned by this conversation.
+    #[serde(default)]
+    pub has_children: bool,
 }
 
 fn default_agent_name() -> String {
@@ -1132,6 +1389,8 @@ pub struct FileEntry {
 pub struct WorkspaceSummary {
     pub id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One direct child directory on the GeWu server host.
@@ -1271,6 +1530,45 @@ pub enum ServerMessage {
         id: Value,
         entries: Vec<InspectionEntry>,
     },
+    Task {
+        id: Value,
+        result: TaskReply,
+    },
+    BashCompleted {
+        job: BashJobSummary,
+    },
+    BashDetached {
+        id: Value,
+        #[serde(flatten)]
+        result: BashDetachResult,
+    },
+    Observation {
+        id: Value,
+        result: Value,
+    },
+    BashJobs {
+        id: Option<Value>,
+        session_id: String,
+        jobs: Vec<BashJobSummary>,
+    },
+    SessionRenamed {
+        id: Value,
+        session_id: String,
+        title: String,
+    },
+    WorkspaceRenamed {
+        id: Value,
+        workspace: WorkspaceSummary,
+    },
+    /// Host-owned metadata, independent of the conversation's execution events.
+    SessionTitle {
+        session_id: String,
+        title: String,
+    },
+    SessionActivity {
+        session_id: String,
+        updated_at_ms: i64,
+    },
     Workflow {
         id: Value,
         result: Value,
@@ -1294,6 +1592,10 @@ pub enum ServerMessage {
     /// Consistent reconnect boundary: history before the turn and every
     /// streamed frame through `seq`. Subsequent frames are newer than it.
     SessionSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child: Option<ChildSnapshot>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bash_jobs: Vec<BashJobSummary>,
         session_id: String,
         messages: Vec<Message>,
         frames: Vec<ServerMessage>,
@@ -1308,6 +1610,11 @@ pub enum ServerMessage {
         /// provider's own default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+    },
+    /// Authoritative task state, independent of provider text and terminal frames.
+    TaskState {
+        owner_session_id: String,
+        status: TaskStatus,
     },
     AgentSwitched {
         id: Value,
@@ -1357,6 +1664,11 @@ pub enum ServerMessage {
     WorkspaceAdded {
         id: Value,
         session_id: String,
+        workspace: WorkspaceSummary,
+    },
+    /// A directory was recorded for the workspace picker.
+    WorkspaceRemembered {
+        id: Value,
         workspace: WorkspaceSummary,
     },
     /// Sent when an `ask` begins; carries the server-assigned request id
@@ -1471,8 +1783,11 @@ pub enum ServerMessage {
     Usage {
         /// Echo of the client request id.
         id: Value,
-        /// Estimated tokens in the conversation (the same estimate compaction
-        /// uses). `0` when the connection has no session to measure.
+        /// Tokens the conversation occupies: the provider-reported prompt
+        /// size of the last request plus an estimate of everything added
+        /// since, or a purely local estimate when nothing was measured yet
+        /// (see `measured`). `0` when the connection has no session to
+        /// measure.
         used_tokens: u64,
         /// The agent's context window in tokens. `0` when unknown.
         context_limit: u64,
@@ -1488,6 +1803,11 @@ pub enum ServerMessage {
         /// when decoding frames from older servers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_usage: Option<TokenUsage>,
+        /// Whether `used_tokens` is anchored to a provider-reported prompt
+        /// size. `false` means a local character-based estimate, which is
+        /// also what frames from older servers decode to.
+        #[serde(default)]
+        measured: bool,
     },
     /// Reply to an `auth` request. When `ok` is `false` the server closes
     /// the connection right after this frame.
@@ -1589,13 +1909,24 @@ impl ServerMessage {
     /// The message's `"type"` tag, e.g. `"event"`, `"result"`, `"error"`.
     pub fn kind(&self) -> &'static str {
         match self {
+            ServerMessage::Task { .. } => "task",
+            ServerMessage::SessionRenamed { .. } => "session_renamed",
+            ServerMessage::WorkspaceRenamed { .. } => "workspace_renamed",
+            ServerMessage::SessionTitle { .. } => "session_title",
+            ServerMessage::SessionActivity { .. } => "session_activity",
             ServerMessage::SessionSnapshot { .. } => "session_snapshot",
+            ServerMessage::TaskState { .. } => "task_state",
+            ServerMessage::BashDetached { .. } => "bash_detached",
+            ServerMessage::Observation { .. } => "observation",
+            ServerMessage::BashJobs { .. } => "bash_jobs",
+            ServerMessage::BashCompleted { .. } => "bash_completed",
             ServerMessage::AgentSwitched { .. } => "agent_switched",
             ServerMessage::ModelSwitched { .. } => "model_switched",
             ServerMessage::ReasoningEffortSwitched { .. } => "reasoning_effort_switched",
             ServerMessage::WorkspaceSwitched { .. } => "workspace_switched",
             ServerMessage::Directories { .. } => "directories",
             ServerMessage::WorkspaceAdded { .. } => "workspace_added",
+            ServerMessage::WorkspaceRemembered { .. } => "workspace_remembered",
             ServerMessage::Ready { .. } => "ready",
             ServerMessage::Event { .. } => "event",
             ServerMessage::WorkflowProgress { .. } => "workflow_progress",
@@ -1635,12 +1966,20 @@ impl ServerMessage {
     /// are emitted by the background ask task; those return `None` here.
     pub fn correlation_id(&self) -> Option<&Value> {
         match self {
+            ServerMessage::Task { id, .. } => Some(id),
+            ServerMessage::BashDetached { id, .. } | ServerMessage::Observation { id, .. } => {
+                Some(id)
+            }
+            ServerMessage::BashJobs { id, .. } => id.as_ref(),
+            ServerMessage::SessionRenamed { id, .. }
+            | ServerMessage::WorkspaceRenamed { id, .. } => Some(id),
             ServerMessage::AgentSwitched { id, .. } => Some(id),
             ServerMessage::ModelSwitched { id, .. } => Some(id),
             ServerMessage::ReasoningEffortSwitched { id, .. } => Some(id),
             ServerMessage::WorkspaceSwitched { id, .. } => Some(id),
             ServerMessage::Directories { id, .. } => Some(id),
             ServerMessage::WorkspaceAdded { id, .. } => Some(id),
+            ServerMessage::WorkspaceRemembered { id, .. } => Some(id),
             ServerMessage::Ready { id, .. }
             | ServerMessage::WorkflowDraft { id, .. }
             | ServerMessage::Settings { id, .. }
@@ -1666,9 +2005,13 @@ impl ServerMessage {
             ServerMessage::Steered { id, .. } => Some(id),
             ServerMessage::QuestionReplied { id, .. } => Some(id),
             ServerMessage::Event { .. }
+            | ServerMessage::BashCompleted { .. }
             | ServerMessage::Result { .. }
+            | ServerMessage::SessionTitle { .. }
+            | ServerMessage::SessionActivity { .. }
             | ServerMessage::SessionSnapshot { .. }
             | ServerMessage::DraftChanged { .. }
+            | ServerMessage::TaskState { .. }
             | ServerMessage::WorkflowProgress { .. }
             | ServerMessage::WorkflowCompleted { .. } => None,
         }
@@ -1692,7 +2035,71 @@ impl ServerMessage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn task_requests_and_typed_reports_round_trip_without_occupying_the_ask_contract() {
+        let receipt = TaskReceipt {
+            task_id: "child".into(),
+            input_id: "input".into(),
+            status: "queued".into(),
+        };
+        let actions = [
+            TaskAction::Submit {
+                input_id: "input".into(),
+                request: TaskRequest {
+                    description: "review".into(),
+                    prompt: "inspect".into(),
+                    subagent_type: "explore".into(),
+                    task_id: None,
+                },
+            },
+            TaskAction::Status {
+                task_id: "child".into(),
+                input_id: Some("input".into()),
+            },
+            TaskAction::ReadReport {
+                task_id: "child".into(),
+                report_id: "period".into(),
+                cursor: 0,
+                limit: 16384,
+            },
+            TaskAction::Wait {
+                receipt: receipt.clone(),
+                timeout_ms: 1000,
+            },
+            TaskAction::Cancel {
+                task_id: "child".into(),
+            },
+        ];
+        for action in actions {
+            let request = ClientRequest::task(7, "owner", action);
+            assert_eq!(parse_request(&request.to_line()).unwrap(), request);
+        }
+        let reply = ServerMessage::Task {
+            id: serde_json::json!(7),
+            result: TaskReply::Receipt(receipt),
+        };
+        assert_eq!(reply.correlation_id(), Some(&serde_json::json!(7)));
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&reply.to_line()).unwrap(),
+            reply
+        );
+    }
     use super::*;
+
+    #[test]
+    fn session_metadata_frames_round_trip_without_ending_an_ask() {
+        for wire in [
+            serde_json::json!({"type":"session_title","session_id":"s","title":"Saved name"}),
+            serde_json::json!({"type":"session_activity","session_id":"s","updated_at_ms":123_000}),
+        ] {
+            let decoded = serde_json::from_value::<ServerMessage>(wire.clone());
+            assert!(decoded.is_ok(), "host metadata must decode: {decoded:?}");
+            let frame = decoded.unwrap();
+            assert_eq!(frame.correlation_id(), None);
+            assert_eq!(frame.is_ask_terminal(), None);
+            assert_eq!(serde_json::to_value(frame).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn chat_revert_requests_round_trip() {
@@ -1874,6 +2281,8 @@ mod tests {
             other => panic!("expected session_snapshot, got {}", other.kind()),
         }
         let with_model = ServerMessage::SessionSnapshot {
+            child: None,
+            bash_jobs: Vec::new(),
             session_id: "s1".into(),
             messages: vec![],
             frames: vec![],
@@ -2061,6 +2470,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_serializes_close_session() {
+        let req =
+            parse_request(r#"{"id": "a", "op": "close_session", "session_id": "s1"}"#).unwrap();
+        assert_eq!(req.op, Op::CloseSession);
+        assert_eq!(req.session_id.as_deref(), Some("s1"));
+
+        let line = ClientRequest::close_session("a", "s1").to_line();
+        assert_eq!(line, r#"{"id":"a","op":"close_session","session_id":"s1"}"#);
+    }
+
+    #[test]
+    fn close_session_requires_a_session_id() {
+        let err = parse_request(r#"{"id": 1, "op": "close_session"}"#).unwrap_err();
+        assert!(err.to_string().contains("session_id"), "{err}");
+    }
+
+    #[test]
     fn deleted_reply_round_trip() {
         let deleted = ServerMessage::Deleted {
             id: Value::Number(1.into()),
@@ -2118,6 +2544,7 @@ mod tests {
                 output_tokens: 500,
                 reasoning_tokens: 120,
             }),
+            measured: true,
         };
         assert_eq!(usage.kind(), "usage");
         assert!(usage.correlation_id().is_some());
@@ -2126,8 +2553,8 @@ mod tests {
         let decoded: ServerMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, usage);
 
-        // `busy`/`provider_usage` default when decoding frames from older
-        // servers.
+        // `busy`/`provider_usage`/`measured` default when decoding frames
+        // from older servers.
         let legacy: ServerMessage =
             serde_json::from_str(r#"{"type":"usage","id":1,"used_tokens":5,"context_limit":6}"#)
                 .unwrap();
@@ -2135,10 +2562,12 @@ mod tests {
             ServerMessage::Usage {
                 busy,
                 provider_usage,
+                measured,
                 ..
             } => {
                 assert!(!busy);
                 assert!(provider_usage.is_none());
+                assert!(!measured, "an unmeasured frame decodes as estimate");
             }
             other => panic!("expected usage, got {}", other.kind()),
         }
@@ -2175,12 +2604,25 @@ mod tests {
 
     #[test]
     fn history_replies_round_trip() {
+        let legacy: SessionSummary = serde_json::from_value(serde_json::json!({
+            "session_id":"old", "message_count":1, "updated_at":"yesterday"
+        }))
+        .unwrap();
+        assert_eq!(legacy.agent, "build");
+        assert_eq!(legacy.updated_at_ms, None);
+        assert_eq!(legacy.title, None);
+        assert!(!legacy.has_children);
         let summary = SessionSummary {
             agent: "build".into(),
             session_id: "s1".into(),
             workspace_path: None,
             message_count: 3,
             updated_at: "now".into(),
+            updated_at_ms: Some(123_000),
+            title: Some("Saved name".into()),
+            workspace: Some("cwd".into()),
+            first_prompt: Some("Opening prompt".into()),
+            has_children: true,
         };
         let sessions = ServerMessage::Sessions {
             id: Value::Number(1.into()),
@@ -2495,6 +2937,18 @@ mod tests {
                 .to_line(),
             r#"{"id":"b","op":"add_workspace","path":"/tmp/project","session_id":"s1"}"#
         );
+        let remember =
+            parse_request(r#"{"id":"c","op":"remember_workspace","path":"/tmp/other"}"#).unwrap();
+        assert_eq!(
+            remember.op,
+            Op::RememberWorkspace {
+                path: "/tmp/other".into()
+            }
+        );
+        assert_eq!(
+            ClientRequest::remember_workspace("c", "/tmp/other").to_line(),
+            r#"{"id":"c","op":"remember_workspace","path":"/tmp/other"}"#
+        );
     }
 
     #[test]
@@ -2535,6 +2989,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "frontend".into(),
                 path: "/work/frontend".into(),
+                name: None,
             },
         };
         assert_eq!(switched.kind(), "workspace_switched");
@@ -2546,6 +3001,7 @@ mod tests {
             workspace: WorkspaceSummary {
                 id: "runtime:/work/other".into(),
                 path: "/work/other".into(),
+                name: None,
             },
         };
         assert_eq!(added.kind(), "workspace_added");
@@ -2553,6 +3009,20 @@ mod tests {
         let decoded: ServerMessage =
             serde_json::from_str(&serde_json::to_string(&added).unwrap()).unwrap();
         assert_eq!(decoded, added);
+
+        let remembered = ServerMessage::WorkspaceRemembered {
+            id: Value::from(7),
+            workspace: WorkspaceSummary {
+                id: "runtime:/work/other".into(),
+                path: "/work/other".into(),
+                name: None,
+            },
+        };
+        assert_eq!(remembered.kind(), "workspace_remembered");
+        assert_eq!(remembered.correlation_id(), Some(&Value::from(7)));
+        let decoded: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&remembered).unwrap()).unwrap();
+        assert_eq!(decoded, remembered);
 
         let dirs = ServerMessage::Directories {
             id: Value::from(6),

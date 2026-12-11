@@ -34,6 +34,10 @@ const RESERVED_ADDITIONAL_TOOL_NAMES: &[&str] = &[
     "workflow_start",
     "workflow_status",
     "workflow_cancel",
+    "bash_output",
+    "bash_kill",
+    "task_status",
+    "task_cancel",
 ];
 
 pub struct AgentConfig {
@@ -68,6 +72,8 @@ pub struct ProfileInputs<'a> {
     /// Broker backing the `question` tool. `None` disables asking (CLI,
     /// subagents, workflow agents).
     pub question_broker: Option<Arc<QuestionBroker>>,
+    pub bash_jobs: Option<Arc<gewu_tools::bash_jobs::BashJobs>>,
+    pub task_host: Option<Arc<dyn gewu_tools::task::TaskHost>>,
     pub session_id: &'a str,
 }
 
@@ -158,6 +164,7 @@ impl ToolRegistry for ToolRegistryImpl {
 /// arrives per call (from the task tool's [`ToolContext`]) so subagent
 /// lineage is recorded without the factory holding any session state.
 struct SqliteAgentFactory {
+    bash_jobs: Option<Arc<gewu_tools::bash_jobs::BashJobs>>,
     model_catalog: Option<ModelCatalog>,
     provider: Arc<dyn LlmProvider>,
     pool: SqlitePool,
@@ -185,6 +192,8 @@ const MAX_SUBAGENT_DEPTH: usize = 1;
 const COMPOSED_AGENT_FORBIDDEN_TOOLS: &[&str] = &[
     "workflow",
     "task",
+    "task_status",
+    "task_cancel",
     "workflow_start",
     "workflow_status",
     "workflow_cancel",
@@ -289,6 +298,11 @@ impl SqliteAgentFactory {
             )
             .into());
         }
+        if let Some(child) = &resume
+            && !gewu_storage::is_subagent_of(&self.pool, parent_session, child).await?
+        {
+            return Err("Subagent not found in this session".into());
+        }
         let session_id = resume.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let (provider, context_limit) = if let Some(catalog) = &self.model_catalog {
             let selector = match gewu_storage::session_model(&self.pool, &session_id).await? {
@@ -358,10 +372,13 @@ impl SqliteAgentFactory {
             Some(limit) => template.with_context_limit(limit),
             None => template,
         };
-        let agent =
+        let mut agent =
             template
                 .with_llm(provider)
                 .spawn(session_id.as_str(), Box::new(memory), reminder);
+        // The context meter's provider-measured anchor is durable: a resumed
+        // session reports the same measured figure it had before the restart.
+        agent.restore_prompt_measurement().await;
         Ok((agent, session_id))
     }
 
@@ -397,6 +414,8 @@ impl SqliteAgentFactory {
             workflow_progress: self.workflow_progress.clone(),
             session_workflows: None,
             question_broker: None,
+            bash_jobs: self.bash_jobs.clone(),
+            task_host: None,
             session_id: "",
         })?;
         let session_state =
@@ -435,6 +454,7 @@ fn agent_factory(
     workflow_progress: Option<tokio::sync::broadcast::Sender<RunProgress>>,
 ) -> Arc<SqliteAgentFactory> {
     Arc::new(SqliteAgentFactory {
+        bash_jobs: None,
         model_catalog,
         provider,
         pool,
@@ -447,6 +467,38 @@ fn agent_factory(
         workflow_progress,
         templates: Mutex::new(HashMap::new()),
     })
+}
+
+pub(crate) async fn create_hosted_task(
+    inputs: ProfileInputs<'_>,
+    resume: String,
+    parent: &str,
+) -> Result<(Agent, String)> {
+    let mut factory = agent_factory(
+        inputs.model_catalog,
+        inputs.provider,
+        inputs.pool,
+        inputs.skills,
+        inputs.working_directory,
+        inputs.enforcement,
+        inputs.image_limits,
+        inputs.context_limit,
+        inputs.agents,
+        inputs.workflow_progress,
+    );
+    Arc::get_mut(&mut factory).expect("new factory").bash_jobs = inputs.bash_jobs;
+    factory
+        .spawn_agent(inputs.name, Some(resume), parent, |template| {
+            let tools = template
+                .tools()
+                .iter()
+                .filter(|tool| !COMPOSED_AGENT_FORBIDDEN_TOOLS.contains(&tool.name()))
+                .cloned()
+                .collect();
+            Ok(template.with_tools(tools))
+        })
+        .await
+        .map_err(|error| anyhow!(error.to_string()))
 }
 
 /// Builds the task tool wired to the CLI registry.
@@ -528,7 +580,10 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                 None => create(),
             };
             vec![
-                Box::new(task_tool(factory, agents.clone(), policy.task_allowlist)),
+                Box::new(
+                    task_tool(factory, agents.clone(), policy.task_allowlist)
+                        .with_host(inputs.task_host.clone()),
+                ),
                 Box::new(WorkflowStartTool::new(workflows.clone())),
                 Box::new(WorkflowStatusTool::new(workflows.clone())),
                 Box::new(WorkflowCancelTool::new(workflows)),
@@ -551,6 +606,11 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                 Box::new(BashTool {
                     working_directory: working_directory.clone(),
                     safe_mode: false,
+                    jobs: if policy.background_bash {
+                        inputs.bash_jobs.clone()
+                    } else {
+                        None
+                    },
                 }),
                 Box::new(GrepTool {
                     working_directory: working_directory.clone(),
@@ -572,6 +632,7 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
                 Box::new(BashTool {
                     working_directory: working_directory.clone(),
                     safe_mode: true,
+                    jobs: None,
                 }),
                 Box::new(GrepTool {
                     working_directory: working_directory.clone(),
@@ -594,6 +655,26 @@ fn build_tool_registry_and_list(inputs: &ProfileInputs) -> Result<RegistryBundle
 
     if !skills.is_empty() {
         tools.push(Box::new(SkillTool::new(skills.clone())));
+    }
+    if let Some(host) = &inputs.task_host {
+        tools.push(Box::new(gewu_tools::task::TaskControlTool(
+            host.clone(),
+            false,
+        )));
+        tools.push(Box::new(gewu_tools::task::TaskControlTool(
+            host.clone(),
+            true,
+        )));
+    }
+    if inputs.bash_jobs.is_some() && matches!(*name, "build" | "plan" | "general") {
+        tools.push(Box::new(gewu_tools::bash_jobs::BashJobTool(
+            inputs.bash_jobs.clone(),
+            false,
+        )));
+        tools.push(Box::new(gewu_tools::bash_jobs::BashJobTool(
+            inputs.bash_jobs.clone(),
+            true,
+        )));
     }
     // Only top-level build/plan/general sessions can ask: subagent templates
     // and config-defined agents are built with `question_broker: None`, since
@@ -662,6 +743,8 @@ fn build_custom_agent_tools(
         workflow_progress: inputs.workflow_progress.clone(),
         session_workflows: None,
         question_broker: None,
+        bash_jobs: inputs.bash_jobs.clone(),
+        task_host: None,
         session_id: inputs.session_id,
     })?;
     let tools: Vec<Arc<dyn Tool>> = match &entry.tools {
@@ -711,6 +794,8 @@ pub async fn create_agent(
         workflow_progress,
         session_workflows,
         question_broker,
+        bash_jobs,
+        task_host,
         session_id,
         working_directory,
     } = inputs;
@@ -733,6 +818,8 @@ pub async fn create_agent(
         workflow_progress,
         session_workflows,
         question_broker,
+        bash_jobs,
+        task_host,
         session_id,
     })?;
     let mut builder = Agent::builder()
@@ -774,7 +861,11 @@ pub async fn create_agent(
     if let Some(log) = log {
         builder = builder.with_log(log);
     }
-    Ok((builder.build()?, registry))
+    let mut agent = builder.build()?;
+    // The context meter's provider-measured anchor is durable: a resumed
+    // session reports the same measured figure it had before the restart.
+    agent.restore_prompt_measurement().await;
+    Ok((agent, registry))
 }
 
 /// Build profile configuration without opening or reloading conversation memory.
@@ -804,6 +895,8 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         workflow_progress,
         session_workflows,
         question_broker,
+        bash_jobs,
+        task_host,
         session_id,
     } = inputs;
     let (registry, tools_arc) = build_tool_registry_and_list(&ProfileInputs {
@@ -821,6 +914,8 @@ pub fn agent_profile(inputs: ProfileInputs) -> Result<ProfileBundle> {
         workflow_progress,
         session_workflows,
         question_broker,
+        bash_jobs,
+        task_host,
         session_id,
     })?;
 
@@ -872,6 +967,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn bash_job_tools_require_a_manager_without_changing_mode_catalogs() {
+        let pool = SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        for managed in [false, true] {
+            for profile in ["build", "plan", "general", "explore"] {
+                let mut inputs = test_inputs(
+                    profile,
+                    Arc::new(DummyLlm),
+                    pool.clone(),
+                    directory.path().into(),
+                    vec![],
+                    vec![],
+                    "s",
+                );
+                if managed {
+                    inputs.bash_jobs = Some(Default::default());
+                }
+                let (_, tools) = build_tool_registry_and_list(&inputs).unwrap();
+                for name in ["bash_output", "bash_kill"] {
+                    assert_eq!(
+                        tools.iter().any(|tool| tool.name() == name),
+                        managed && profile != "explore",
+                        "{profile}, managed={managed}: {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn subagent_inherits_current_model_and_resume_keeps_its_selection() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .connect("sqlite::memory:")
@@ -900,6 +1025,7 @@ mod tests {
             })
             .collect();
         let factory = SqliteAgentFactory {
+            bash_jobs: None,
             model_catalog: Some(ModelCatalog {
                 entries: Arc::new(entries),
                 default: "old".into(),
@@ -920,6 +1046,24 @@ mod tests {
             .unwrap();
         let (child, id) = factory.create("explore", None, "parent").await.unwrap();
         assert_eq!(child.context_limit, 50_000);
+        assert_eq!(
+            gewu_storage::session_model(&pool, &id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
+        assert!(
+            factory
+                .create("explore", Some(id.clone()), "another-parent")
+                .await
+                .is_err()
+        );
+        assert!(
+            !gewu_storage::is_subagent_of(&pool, "another-parent", &id)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             gewu_storage::session_model(&pool, &id)
                 .await
@@ -1022,6 +1166,8 @@ mod tests {
             workflow_progress: None,
             session_workflows: None,
             question_broker: None,
+            bash_jobs: None,
+            task_host: None,
             session_id,
         }
     }
@@ -1557,6 +1703,7 @@ mod tests {
         let provider: Arc<dyn LlmProvider> = Arc::new(DummyLlm);
 
         let factory = SqliteAgentFactory {
+            bash_jobs: None,
             model_catalog: None,
             provider: provider.clone(),
             pool: pool.clone(),
@@ -1812,6 +1959,7 @@ mod tests {
             .unwrap();
         let provider: Arc<dyn LlmProvider> = Arc::new(DummyLlm);
         let factory = SqliteAgentFactory {
+            bash_jobs: None,
             model_catalog: None,
             provider: provider.clone(),
             pool: pool.clone(),
@@ -1857,6 +2005,7 @@ mod tests {
             .unwrap();
         let provider: Arc<dyn LlmProvider> = Arc::new(DummyLlm);
         let factory = SqliteAgentFactory {
+            bash_jobs: None,
             model_catalog: None,
             provider,
             pool: pool.clone(),

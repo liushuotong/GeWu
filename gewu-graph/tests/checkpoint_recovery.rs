@@ -597,7 +597,9 @@ async fn losing_a_cleanup_claim_does_not_abort_owned_resource_cleanup() {
         .await
         .unwrap();
     let task = tokio::spawn(async move { runtime.resume("cleanup_loss").await });
-    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+        .await
+        .expect("the cleanup handler did not start");
     let record = store.get("cleanup_loss").await.unwrap();
     let expiry = record.activations[&key.activation_id].attempts[0]
         .cleanup
@@ -622,6 +624,9 @@ async fn losing_a_cleanup_claim_does_not_abort_owned_resource_cleanup() {
     // Wait for a rejected heartbeat while cleanup remains blocked, then permit cleanup.
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     release.notify_one();
-    assert!(task.await.unwrap().is_err());
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("the lost cleanup claim did not settle");
+    assert!(outcome.unwrap().is_err());
     assert_eq!(done.load(Ordering::SeqCst), 1);
 }

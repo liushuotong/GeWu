@@ -9,12 +9,19 @@ import {join} from 'node:path';
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const binary = process.env.GEWU_BIN ?? join(repo,'target/debug/gewu');
 
-async function port() {
+/// Opt-in phase timings (`GEWU_TEST_TIMING=1`) so the per-test fixture cost
+/// can be measured instead of guessed.
+const timing = (label, from) => {
+  if (process.env.GEWU_TEST_TIMING) console.log(`[gewu-fixture] ${label}: ${Date.now() - from}ms`);
+};
+
+export async function port() {
   const server=createTcp(); server.listen(0,'127.0.0.1'); await once(server,'listening');
   const {port}=server.address(); server.close(); await once(server,'close'); return port;
 }
 
-export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false} = {}) {
+export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off'} = {}) {
+  const startedAt = Date.now();
   const temp=await mkdtemp(join(process.env.GEWU_TEST_TMP ?? process.env.TMPDIR ?? '/tmp','gewu-addon-'));
   const root=join(temp,'workspace');
   const other=join(temp,'other');
@@ -90,7 +97,10 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     // the browser, is the surface that names plugin tools.
     const command = Array.isArray(askedMessage?.content) ? askedMessage.content.find(p => p.type === 'text')?.text ?? asked : asked;
     const askedCall = /^call\s+(\S+)\s+(\{[^\n]*\})$/m.exec(command.trim());
-    if (askedCall && !afterTool) {
+    if (asked.startsWith('Background bash ')) {
+      send({role:'assistant',content:'Background result received.'});
+      send({},'stop');
+    } else if (askedCall && !afterTool) {
       const name = turn.tools?.find(t => t.function.name === askedCall[1]
         || t.function.name.endsWith(`.${askedCall[1]}`)
         || (t.function.name.startsWith('plg_') && t.function.name.includes(`_${askedCall[1]}_`)))?.function.name;
@@ -121,7 +131,8 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   const origin=`http://127.0.0.1:${provider.address().port}`;
   const config=join(temp,'config.json');
   await writeFile(config,JSON.stringify({
-    model:'local/fixture',endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'}}}},
+    model:'local/fixture',title_model:titleModel,
+    endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'}}}},
     workspaces:{other},plugins:marketplace ? {} : {[manifest.id]:{package:installed ? '' : pkg,enabled:!disabled,settings:useDemo && !installed ? {service:origin, ...(contextProvider ? {contextFixture:true} : {})} : settings}},
   }));
   const [socket,tcp,http,gui]=await Promise.all([port(),port(),port(),port()]);
@@ -147,34 +158,44 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   const stop=async()=>{
     for (const child of [guiChild,server]) {
       if (!child?.pid || child.exitCode!==null || child.signalCode!==null) continue;
+      const stoppingAt = Date.now();
       const exit=once(child,'exit'); child.kill('SIGINT');
       const kill=setTimeout(()=>child.kill('SIGKILL'),6500);
       await exit; clearTimeout(kill);
+      timing(`stop ${child === guiChild ? 'gui' : 'server'}`, stoppingAt);
     }
   };
   const close=async()=>{
+    const closingAt = Date.now();
     await stop();
     provider.closeAllConnections();
     await new Promise(resolve=>provider.close(resolve));
     await rm(temp,{recursive:true,force:true});
+    timing('close', closingAt);
+    timing('lifetime', startedAt);
   };
   const ready=async()=>{
+  let serverReady = false;
   for (let i=0;i<150;i++) {
     try {
       await fetch(`http://127.0.0.1:${http}/ready`,{signal:AbortSignal.timeout(150)});
-        guiChild ??= start(['gui','--port',`${gui}`,'--server',`ws://127.0.0.1:${socket}`,'--server-http',`http://127.0.0.1:${http}`,...(explicitAppOrigins?['--public-origin',url,'--plugin-app-origin-template',`http://{view}.apps.gewu.localhost:${gui}`]:[])]);
+        if (!serverReady) { serverReady = true; timing('server-http', startedAt); }
+        if (!guiChild) {
+          guiChild = start(['gui','--port',`${gui}`,'--server',`ws://127.0.0.1:${socket}`,'--server-http',`http://127.0.0.1:${http}`,...(explicitAppOrigins?['--public-origin',url,'--plugin-app-origin-template',`http://{view}.apps.gewu.localhost:${gui}`]:[])]);
+          timing('gui-spawned', startedAt);
+        }
        const status=await new Promise((resolve,reject)=>{
           const req=httpRequest({hostname:'127.0.0.1',port:gui,path:'/api/config',headers:{Host:new URL(url).host},timeout:150},res=>{res.resume();resolve(res.statusCode);});
          req.on('error',reject);req.on('timeout',()=>req.destroy(Error('GUI probe timed out')));req.end();
        });
-       if (status===200) return;
+       if (status===200) { timing('gui-http', startedAt); return; }
     } catch {}
     if (server.exitCode!==null || (guiChild && guiChild.exitCode!==null)) break;
     await new Promise(resolve=>setTimeout(resolve,50));
   }
   throw Error(`GeWu fixture could not start:\n${output}`);
   };
-  try { await ready(); } catch (error) { await close(); throw error; }
+  try { await ready(); timing('ready', startedAt); } catch (error) { await close(); throw error; }
   const restart=async({crash=false}={})=>{
     if(crash && server.exitCode===null && server.signalCode===null) {const exited=once(server,'exit');server.kill('SIGKILL');await exited;}
     await stop();
@@ -193,7 +214,24 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     await page.locator('#session-workspace-picker').waitFor({state:'hidden'});
     if(wasClosed) await page.locator('[data-sessions-collapse]').click();
   };
-  return {url,openWorkspace,close,restart,root,other,home:temp,start,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+  const restoreWorkspace=async(page, target=url)=>{
+    const endpoint=(await (await page.request.get(`${target}/api/config`)).json()).server;
+    await page.addInitScript(({origin, endpoint})=>{
+      if(location.origin!==origin) return;
+      const key=`gewu-open-views.v2:${endpoint}`;
+      if(sessionStorage.getItem(key)===null) {
+        sessionStorage.setItem(key,JSON.stringify({tabs:[{session_id:null,workspace:'cwd'}],active:0}));
+      }
+    },{origin:target,endpoint});
+    await page.goto(target);
+  };
+  return {url,openWorkspace,restoreWorkspace,close,restart,root,other,home:temp,start,tcp,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+}
+
+export function reply(response, text) {
+  response.writeHead(200, {'content-type':'text/event-stream'});
+  response.write(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{role:'assistant',content:text},finish_reason:null}]})}\n\n`);
+  response.end(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:{},finish_reason:'stop'}]})}\n\ndata: [DONE]\n\n`);
 }
 
 /// The files sidebar starts closed and remembers being opened, so a reload
@@ -202,4 +240,15 @@ export async function openPreview(page) {
   const reveal = page.getByRole('button', {name: 'Show files'});
   if (await reveal.isVisible()) await reveal.click();
   await page.getByRole('tab', {name: 'PREVIEW'}).click();
+}
+
+export async function confirmDelete(page) {
+  const dialog = page.locator('#delete-dialog');
+  await dialog.getByRole('button', {name:'Delete', exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+}
+
+export async function closeSession(page, row = '.session-row.active') {
+  await page.locator(`${row} [data-session-menu]`).click();
+  await page.locator('#session-menu').getByRole('menuitem', {name:'Close', exact:true}).click();
 }
