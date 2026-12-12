@@ -39,24 +39,6 @@
 .gewu-chat :where(.chat-body.chat-html .math-block math) { margin: 0 auto; font-size: 1.08em; }
 .gewu-chat :where(.chat-body.chat-html .math-inline math) { vertical-align: -0.25em; }
 .gewu-chat :where(.chat-body.chat-html .math-source) { padding: 1px 5px; border: 1px solid var(--line, #27323a); border-radius: 3px; background: var(--bg-inset, #05070a); font-family: var(--mono, ui-monospace, monospace); font-size: 0.88em; }
-.gewu-chat :where(.tool-group) { min-width: 0; padding: 6px 0 6px 12px; border-left: 1px solid var(--accent-glow, #4fd1c547); }
-.gewu-chat :where(.tool-group-title) { margin: 0 0 6px; color: var(--text-dim, #8b97a6); font: 500 10px/1.5 var(--mono, ui-monospace, monospace); letter-spacing: .12em; text-transform: uppercase; }
-.gewu-chat :where(.tool-list) { display: grid; gap: 4px; }
-.gewu-chat :where(.tool-card) { min-width: 0; border: 1px solid var(--line, #27323a); border-radius: var(--radius, 4px); background: var(--bg-panel, #0c1015); font: 11px/1.5 var(--mono, ui-monospace, monospace); }
-.gewu-chat :where(.tool-card summary) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 3px 8px; padding: 7px 10px; list-style: none; cursor: pointer; }
-.gewu-chat :where(.tool-card summary)::-webkit-details-marker { display: none; }
-.gewu-chat :where(.tool-card summary)::before { content: ''; width: 6px; height: 6px; border-right: 1px solid var(--text-dim, #8b97a6); border-bottom: 1px solid var(--text-dim, #8b97a6); transform: rotate(-45deg); }
-.gewu-chat :where(.tool-card[open] summary)::before { transform: rotate(45deg); }
-.gewu-chat :where(.tool-card summary:hover) { background: var(--bg-hover, #ffffff0b); }
-.gewu-chat :where(.tool-name, .tool-progress) { overflow-wrap: anywhere; }
-.gewu-chat :where(.tool-state) { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; white-space: nowrap; color: var(--text-dim, #8b97a6); }
-.gewu-chat :where(.tool-state)::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.gewu-chat :where(.tool-card[data-state='running'] .tool-state) { color: var(--accent, #4fd1c5); }
-.gewu-chat :where(.tool-card[data-state='running'] .tool-state)::before { background: transparent; border: 1px solid currentColor; border-top-color: transparent; animation: gewu-chat-tool-spin .8s linear infinite; }
-.gewu-chat :where(.tool-card[data-state='interrupted'] .tool-state) { color: var(--warn, #f5b841); }
-.gewu-chat :where(.tool-progress) { grid-column: 2 / -1; color: var(--text-dim, #8b97a6); }
-.gewu-chat :where(.tool-progress:empty) { display: none; }
-.gewu-chat :where(.tool-output) { max-height: 16rem; overflow: auto; margin: 0; padding: 9px 10px; border-top: 1px solid var(--line, #27323a); background: var(--bg-inset, #05070a); white-space: pre-wrap; overflow-wrap: anywhere; }
 .gewu-chat :where([data-chat-form]) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 8px; padding: 8px; border: 1px solid var(--line-strong, #35414a); border-radius: 6px; background: var(--bg-inset, #05070a); }
 .gewu-chat :where([data-chat-form]):focus-within { border-color: var(--chat-focus-border, var(--accent-glow, #4fd1c547)); }
 .gewu-chat :where(.prompt-glyph) { padding: 2px 4px; color: var(--accent, #4fd1c5); font: 500 22px/1.4 var(--mono, ui-monospace, monospace); user-select: none; }
@@ -66,8 +48,1051 @@
 .gewu-chat :where([data-chat-send]:hover:not(:disabled)) { background: var(--accent-glow, #4fd1c547); border-color: var(--accent, #4fd1c5); }
 .gewu-chat :where([data-chat-send]:disabled) { cursor: not-allowed; }
 
-@keyframes gewu-chat-tool-spin { to { transform: rotate(360deg); } }
+
+
+
+
+/* Shared transcript blocks: the HTML produced by `gewu_chat_ui::render`.
+ * Scoped to `.gewu-transcript` so embedding pages keep their own layout.
+ * Extracted from gewu-gui/assets/app.css. */
+
+
+
+.gewu-transcript .block.enter,
+.gewu-transcript .tool-card.enter {
+  animation: enter 0.2s var(--ease);
+}
+
+@keyframes enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+
+.gewu-transcript .block.user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.gewu-transcript .block.user .body.plain {
+  position: relative;
+  width: fit-content;
+  max-width: min(82%, 64ch);
+  padding: 8px 36px 8px 30px;
+  background: linear-gradient(180deg, rgba(79, 209, 197, 0.07), rgba(79, 209, 197, 0.035));
+  border: 1px solid rgba(79, 209, 197, 0.2);
+  border-radius: 8px 8px 2px 8px;
+  color: var(--text);
+}
+
+.gewu-transcript .block.user .body.plain {
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.gewu-transcript .block.user:hover .body.plain,
+.gewu-transcript .block.user:focus-within .body.plain,
+.gewu-transcript .block.user:has(.message-menu-trigger[aria-expanded="true"]) .body.plain {
+  background: var(--bg-hover);
+  border-color: var(--accent-dim);
+}
+
+.gewu-transcript .message-menu-trigger::after {
+  content: "⋯";
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  font: 16px/1 var(--mono);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.gewu-transcript .block.user:hover .message-menu-trigger::after,
+.gewu-transcript .block.user:focus-within .message-menu-trigger::after,
+.gewu-transcript .message-menu-trigger[aria-expanded="true"]::after {
+  opacity: 1;
+}
+
+.gewu-transcript .block.user .body.plain::before {
+  content: "›";
+  position: absolute;
+  left: 12px;
+  top: 8px;
+  font-family: var(--mono);
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.gewu-transcript .queue-status {
+  margin-left: 10px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.gewu-transcript .block.error .body {
+  position: relative;
+  color: var(--error);
+  background: var(--error-soft);
+  border: 1px solid rgba(255, 93, 108, 0.3);
+  border-left: 2px solid var(--error);
+  border-radius: var(--radius);
+  padding: 9px 12px 9px 14px;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.gewu-transcript .block.info .body {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 12px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line-strong);
+}
+
+.gewu-transcript .block.activity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 4px 0;
+  color: var(--text-dim);
+  font: 12px/1.5 var(--mono);
+}
+
+.gewu-transcript .activity-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  color: var(--accent);
+}
+
+.gewu-transcript .activity.failed .activity-mark { color: var(--warn); }
+
+.gewu-transcript .activity.canceled .activity-mark { color: var(--text-faint); }
+
+.gewu-transcript .block.activity .tool-more { font-size: 11px; color: var(--text-faint); }
+
+.gewu-transcript .block.activity .tool-more:hover { color: var(--accent); }
+
+.gewu-transcript .block.compaction {
+  color: var(--text-dim);
+  background:
+    linear-gradient(90deg, var(--warn-soft), transparent 55%),
+    linear-gradient(180deg, var(--bg-raised), var(--bg-panel));
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--warn);
+  border-radius: var(--radius);
+  padding: 6px 8px 6px 12px;
+}
+
+.gewu-transcript .block.compaction summary {
+  cursor: pointer;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--warn);
+  padding: 3px 6px;
+  border-radius: 3px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.gewu-transcript .block.compaction summary::-webkit-details-marker {
+  display: none;
+}
+
+.gewu-transcript .block.compaction summary::before {
+  content: "+";
+  margin-right: 8px;
+  color: var(--warn);
+}
+
+.gewu-transcript .block.compaction details[open] summary::before {
+  content: "−";
+}
+
+.gewu-transcript .block.compaction summary:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.gewu-transcript .block.compaction .body {
+  margin-top: 10px;
+  padding: 8px 12px;
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+}
+
+.gewu-transcript .block.thought .body {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 12px;
+  padding-left: 14px;
+  font-style: italic;
+}
+
+.gewu-transcript .block.thought .thought-toggle {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+.gewu-transcript .block.thought .thought-toggle:hover {
+  color: var(--text-dim);
+  text-decoration: underline;
+}
+
+.gewu-transcript .block.thought .thought-body {
+  margin: 4px 0 0;
+  padding-left: 14px;
+  border-left: 1px solid var(--line-strong);
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-style: italic;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.gewu-transcript .block .body.plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.gewu-transcript .markdown {
+  color: var(--text);
+}
+
+.gewu-transcript .markdown .math-block {
+  display: block;
+  margin: 0.85em 0;
+  overflow-x: auto;
+  text-align: center;
+}
+
+.gewu-transcript .markdown .math-block math {
+  margin: 0 auto;
+  font-size: 1.08em;
+}
+
+.gewu-transcript .markdown .math-inline math {
+  vertical-align: -0.25em;
+}
+
+.gewu-transcript .markdown .math-source {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.gewu-transcript .markdown .align-left {
+  text-align: left;
+}
+
+.gewu-transcript .markdown .align-center {
+  text-align: center;
+}
+
+.gewu-transcript .markdown .align-right {
+  text-align: right;
+}
+
+.gewu-transcript .markdown > :first-child {
+  margin-top: 0;
+}
+
+.gewu-transcript .markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.gewu-transcript .markdown p,
+.gewu-transcript .markdown ul,
+.gewu-transcript .markdown ol,
+.gewu-transcript .markdown pre,
+.gewu-transcript .markdown blockquote,
+.gewu-transcript .markdown table {
+  margin: 0 0 0.85em;
+}
+
+.gewu-transcript .markdown h1,
+.gewu-transcript .markdown h2,
+.gewu-transcript .markdown h3,
+.gewu-transcript .markdown h4 {
+  margin: 1.3em 0 0.5em;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.gewu-transcript .markdown h1 {
+  font-size: 1.4em;
+  color: var(--accent);
+  text-shadow: 0 0 16px var(--accent-soft);
+  padding-bottom: 0.3em;
+  background: linear-gradient(90deg, var(--accent), var(--violet), transparent) bottom / 100% 1px no-repeat;
+}
+
+.gewu-transcript .markdown h2 {
+  font-size: 1.2em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid rgba(179, 146, 240, 0.25);
+  color: var(--violet);
+}
+
+.gewu-transcript .markdown h3 {
+  font-size: 1.05em;
+  color: var(--warn);
+}
+
+.gewu-transcript .markdown h4 {
+  font-family: var(--mono);
+  font-size: 0.8em;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--green);
+}
+
+.gewu-transcript .markdown strong {
+  font-weight: 600;
+  color: #fff;
+  text-shadow: 0 0 12px var(--accent-soft);
+}
+
+.gewu-transcript .markdown em {
+  color: var(--violet);
+}
+
+.gewu-transcript .markdown del {
+  color: var(--pink);
+  opacity: 0.8;
+}
+
+.gewu-transcript .markdown mark {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-radius: 3px;
+  padding: 0.05em 0.25em;
+}
+
+.gewu-transcript .markdown ul,
+.gewu-transcript .markdown ol {
+  padding-left: 1.4em;
+}
+
+.gewu-transcript .markdown li {
+  margin: 0.2em 0;
+}
+
+.gewu-transcript .markdown li::marker {
+  color: var(--accent);
+  font-family: var(--mono);
+}
+
+.gewu-transcript .markdown li :is(ul, ol) > li::marker {
+  color: var(--violet);
+}
+
+.gewu-transcript .markdown ol > li::marker {
+  color: var(--warn);
+  font-variant-numeric: tabular-nums;
+}
+
+.gewu-transcript .markdown input[type="checkbox"] {
+  accent-color: var(--green);
+}
+
+.gewu-transcript .markdown li:has(> input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked) {
+  color: var(--green);
+}
+
+.gewu-transcript .markdown a {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid var(--accent-dim);
+}
+
+.gewu-transcript .markdown a:hover {
+  border-bottom-color: var(--accent);
+  text-shadow: 0 0 10px var(--accent-glow);
+}
+
+.gewu-transcript .markdown hr {
+  border: 0;
+  height: 1px;
+  margin: 1.5em 0;
+  background: linear-gradient(90deg, var(--accent-dim), var(--violet), transparent);
+}
+
+.gewu-transcript .markdown code {
+  font-family: var(--mono);
+  font-size: 0.86em;
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid rgba(126, 231, 135, 0.16);
+  border-radius: 3px;
+  padding: 0.05em 0.35em;
+}
+
+.gewu-transcript .markdown pre {
+  position: relative;
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 30px 14px 12px;
+  overflow-x: auto;
+}
+
+.gewu-transcript .markdown pre::before {
+  content: "code";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 22px;
+  padding: 0 12px;
+  line-height: 22px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--warn);
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--line);
+}
+
+.gewu-transcript .markdown pre:has(code[class*="language-"])::before {
+  content: "source";
+}
+
+.gewu-transcript .markdown pre:has(code.language-rust)::before { content: "rust"; }
+
+.gewu-transcript .markdown pre:has(code:is(.language-python, .language-py))::before { content: "python"; }
+
+.gewu-transcript .markdown pre:has(code:is(.language-javascript, .language-js, .language-jsx))::before { content: "javascript"; }
+
+.gewu-transcript .markdown pre:has(code:is(.language-typescript, .language-ts, .language-tsx))::before { content: "typescript"; }
+
+.gewu-transcript .markdown pre:has(code:is(.language-bash, .language-sh, .language-shell))::before { content: "shell"; }
+
+.gewu-transcript .markdown pre:has(code.language-json)::before { content: "json"; }
+
+.gewu-transcript .markdown pre:has(code.language-toml)::before { content: "toml"; }
+
+.gewu-transcript .markdown pre:has(code.language-sql)::before { content: "sql"; }
+
+.gewu-transcript .markdown pre code {
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 0.84em;
+  line-height: 1.6;
+}
+
+.gewu-transcript .markdown blockquote {
+  border-left: 2px solid var(--violet);
+  padding: 2px 0 2px 14px;
+  color: var(--text-dim);
+  background: linear-gradient(90deg, var(--violet-soft), transparent 60%);
+}
+
+.gewu-transcript .markdown table {
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+  font-size: 0.92em;
+  font-variant-numeric: tabular-nums;
+}
+
+.gewu-transcript .markdown th,
+.gewu-transcript .markdown td {
+  border: 1px solid var(--line);
+  padding: 5px 12px;
+  text-align: left;
+}
+
+.gewu-transcript .markdown th {
+  font-family: var(--mono);
+  font-size: 0.82em;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--warn);
+  background: var(--bg-raised);
+}
+
+.gewu-transcript .markdown tbody tr:nth-child(even) td {
+  background: rgba(79, 209, 197, 0.025);
+}
+
+.gewu-transcript .markdown tbody tr:hover td {
+  background: var(--bg-hover);
+}
+
+.gewu-transcript .markdown img {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.gewu-transcript .body.streaming {
+  overflow-wrap: anywhere;
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.gewu-transcript .tool-card {
+  position: relative;
+  padding: 6px 8px 6px 12px;
+  background: linear-gradient(180deg, var(--bg-raised), var(--bg-panel));
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent-dim);
+  border-radius: var(--radius);
+}
+
+.gewu-transcript .tool-card::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 8px;
+  height: 8px;
+  border-top: 1px solid var(--accent-dim);
+  border-right: 1px solid var(--accent-dim);
+  border-top-right-radius: var(--radius);
+  pointer-events: none;
+}
+
+.gewu-transcript .tool-card.question-card {
+  background:
+    linear-gradient(90deg, var(--violet-soft), transparent 60%),
+    linear-gradient(180deg, var(--bg-raised), var(--bg-panel));
+  border-left-color: var(--violet);
+}
+
+.gewu-transcript .tool-card.question-card::after {
+  border-top-color: var(--violet);
+  border-right-color: var(--violet);
+}
+
+.gewu-transcript .tool-group {
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.gewu-transcript .tool-summary,
+.gewu-transcript .tool-row,
+.gewu-transcript .tool-more {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  text-align: left;
+  padding: 3px 6px;
+  border-radius: 3px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.gewu-transcript .tool,
+.gewu-transcript .tool-group,
+.gewu-transcript .tool-output {
+  cursor: pointer;
+}
+
+.gewu-transcript .tool-summary {
+  color: var(--text);
+}
+
+.gewu-transcript .tool-summary:hover,
+.gewu-transcript .tool-row:hover,
+.gewu-transcript .tool-more:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.gewu-transcript .tool-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.gewu-transcript .tool-name {
+  flex: 0 0 auto;
+  min-width: 4.5em;
+  color: var(--accent);
+  font-weight: 500;
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.gewu-transcript .tool-title {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gewu-transcript .tool-disclosure { color: var(--text-faint); }
+
+.gewu-transcript .tool.depth-1 {
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 1px dashed var(--line-strong);
+}
+
+.gewu-transcript .tool-input {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  margin: 4px 0 0 6px;
+  padding: 8px 12px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.gewu-transcript .tool-output {
+  position: relative;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: #a7b3c2;
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  margin: 4px 0 6px 6px;
+  padding: 8px 12px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.gewu-transcript .tool-more {
+  color: var(--accent);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  margin: 0 0 4px 6px;
+}
+
+.gewu-transcript .tool-media {
+  display: block;
+  margin: 4px 0 6px 6px;
+}
+
+.gewu-transcript .tool-image {
+  display: block;
+  max-width: min(100%, 960px);
+  max-height: 70vh;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--bg-inset);
+  cursor: default;
+}
+
+.gewu-transcript .tool-media-note {
+  margin: 4px 0 6px 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.gewu-transcript .tool-badge {
+  flex: 0 0 auto;
+  align-self: center;
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.gewu-transcript .tool-spinner {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--accent-dim);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.gewu-transcript .tool-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.gewu-transcript .tool.question {
+  cursor: default;
+  padding: 8px 10px 10px;
+}
+
+.gewu-transcript .question-card .tool-name,
+.gewu-transcript .question-card .question-tab.active {
+  color: var(--violet);
+}
+
+.gewu-transcript .question-card .question-tabs {
+  border-bottom-color: rgba(179, 146, 240, 0.25);
+}
+
+.gewu-transcript .question-card .question-tab.active {
+  border-color: rgba(179, 146, 240, 0.55);
+}
+
+.gewu-transcript .question-card .question-option input {
+  accent-color: var(--violet);
+}
+
+.gewu-transcript .question-card .question-custom:focus {
+  border-color: rgba(179, 146, 240, 0.55);
+}
+
+.gewu-transcript .question-card .question-submit {
+  background: var(--violet);
+  border-color: var(--violet);
+}
+
+.gewu-transcript .question-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 0 2px 6px;
+}
+
+.gewu-transcript .question-title {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gewu-transcript .question-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 6px;
+  margin-bottom: 8px;
+}
+
+.gewu-transcript .question-tab {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.gewu-transcript .question-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.gewu-transcript .question-tab.active {
+  color: var(--accent);
+  border-color: var(--accent-dim);
+  background: var(--bg-inset);
+}
+
+.gewu-transcript .question-panel[hidden] {
+  display: none;
+}
+
+.gewu-transcript .question-text {
+  margin: 2px 0 8px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.gewu-transcript .question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.gewu-transcript .question-option:hover {
+  background: var(--bg-hover);
+  border-color: var(--line);
+}
+
+.gewu-transcript .question-option input {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
+.gewu-transcript .question-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.gewu-transcript .question-label {
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.gewu-transcript .question-desc {
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.gewu-transcript .question-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 2px;
+  padding: 2px 7px;
+}
+
+.gewu-transcript .question-custom-label {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.gewu-transcript .question-custom {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 5px 8px;
+}
+
+.gewu-transcript .question-custom:focus {
+  outline: none;
+  border-color: var(--accent-dim);
+}
+
+.gewu-transcript .question-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.gewu-transcript .question-submit,
+.gewu-transcript .question-dismiss {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  padding: 5px 14px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.gewu-transcript .question-submit {
+  color: var(--bg-panel);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+}
+
+.gewu-transcript .question-submit:hover {
+  filter: brightness(1.1);
+}
+
+.gewu-transcript .question-dismiss {
+  color: var(--text-dim);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+}
+
+.gewu-transcript .question-dismiss:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.gewu-transcript .question-submit:disabled,
+.gewu-transcript .question-dismiss:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.gewu-transcript .question-answers {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 2px 6px 2px;
+}
+
+.gewu-transcript .question-answer {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.gewu-transcript .question-answer-q {
+  flex: 1 1 auto;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
+.gewu-transcript .question-answer-a {
+  flex: 0 0 auto;
+  max-width: 55%;
+  color: var(--text);
+  line-height: 1.4;
+  text-align: right;
+}
+
+.gewu-transcript .question-dismissed {
+  padding: 2px 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-style: italic;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.gewu-transcript .tool-group.running .tool-summary {
+  animation: group-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes group-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.gewu-transcript .block.user .user-media-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: min(82%, 64ch);
+}
+
+.gewu-transcript .block.user .user-media-group .body.plain {
+  max-width: 100%;
+}
+
+.gewu-transcript .block.user .user-media-group .tool-media {
+  margin: 0 0 6px;
+}
+
+.gewu-transcript .attachment-chip {
+  margin: 0 0 6px;
+  display: inline-block;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.gewu-transcript .block.user { position: relative; }
+
+.gewu-transcript .message-menu-trigger { position: absolute; top: 0; right: 0; width: 28px; height: 28px; background: transparent; border: 0; cursor: pointer; z-index: 2; }
+
+.gewu-transcript .message-menu-trigger:focus-visible { outline: 2px solid var(--accent); border-radius: 4px; }
+
+.gewu-transcript .message-menu { position: absolute; right: 0; top: 100%; z-index: 10; min-width: 150px; padding: 6px; background: var(--bg-panel); border: 1px solid var(--line); border-radius: 5px; box-shadow: 0 6px 18px rgba(0,0,0,.35); }
+
+.gewu-transcript .message-menu[hidden] { display: none; }
+
+.gewu-transcript .message-menu .chat-revert { width: 100%; text-align: left; }
+
+.gewu-transcript .chat-revert { background: transparent; color: var(--text-dim); border: 1px solid var(--line); border-radius: 3px; font: 11px var(--mono); padding: 3px 6px; cursor: pointer; }
+
+.gewu-transcript .chat-revert:hover { color: var(--accent); border-color: var(--accent); }
+
+.gewu-transcript .plugin-context-chip { margin-top: 6px; }
+
+.gewu-transcript .plugin-context-chip > summary { cursor: pointer; color: var(--text-faint); font: 10px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+
+.gewu-transcript .plugin-context-chip pre { margin: 4px 0 0; color: var(--text-faint); font-size: 11px; white-space: pre-wrap; }
+
+.gewu-transcript .plugin-context-note { margin: 4px 0 0; color: var(--text-faint); font-size: 10px; }
+
+.gewu-transcript .body.streaming > :last-child::after {
+  content: "";
+  display: inline-block;
+  width: 0.55em;
+  height: 1.1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent-glow);
+  animation: blink 1s steps(2, start) infinite;
+}
 
 @media (prefers-reduced-motion: reduce) {
-  .gewu-chat :where(.tool-card[data-state='running'] .tool-state)::before { animation: none; }
+  .gewu-transcript .block.enter,
+  .gewu-transcript .tool-card.enter,
+  .gewu-transcript .body.streaming > :last-child::after,
+  .gewu-transcript .tool-spinner,
+  .gewu-transcript .tool-group.running .tool-summary {
+    animation: none;
+  }
 }
