@@ -97,9 +97,11 @@ view everywhere also stops its running turn. Only the set is shared; each
 window keeps its own focused tab, draft, and scroll position. A view with no
 conversation yet (a `new` tab) is a draft in the window that opened it, and
 joins the shared set with its first message. The set is remembered across
-reloads and GUI restarts in `~/.gewu/gui-views.json` (per upstream server), so
-a fresh window reopens the same views. A first run with no remembered set
-adopts the views the connecting window had open.
+reloads and GUI restarts in `~/.gewu/gui-views.json`. It is keyed by the
+session store's own identity, which the server mints once per database, so it
+follows the conversations across GUI and server restarts and port changes. A
+first run with no remembered set adopts the views the connecting window had
+open.
 **Open workspace** at the top of the left sidebar opens the workspace picker;
 choosing a directory starts a fresh session there and remembers the folder, so
 the picker offers it again after a restart. A remembered folder whose

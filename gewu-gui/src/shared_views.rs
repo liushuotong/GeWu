@@ -6,9 +6,10 @@
 //! own focused tab, drafts, and scroll position; only the set is shared.
 //!
 //! The set survives a GUI restart under `~/.gewu/gui-views.json`, keyed by the
-//! upstream endpoint so two GUIs talking to different servers do not overwrite
-//! each other. Blank views (`session_id: None`) are per-window drafts and never
-//! enter the shared set.
+//! upstream server's session store so two GUIs talking to different databases
+//! do not overwrite each other, and a new server port does not lose the set.
+//! Blank views (`session_id: None`) are per-window drafts and never enter the
+//! shared set.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,9 +30,9 @@ const VERSION: u32 = 1;
 struct StoredViews {
     #[serde(default)]
     version: u32,
-    /// Endpoint label -> the open views remembered for it. An entry that is
+    /// Store label -> the open views remembered for it. An entry that is
     /// present but empty is a known set with no views open, which is different
-    /// from an endpoint that was never seen.
+    /// from a store that was never seen.
     #[serde(default)]
     endpoints: BTreeMap<String, Vec<OpenView>>,
 }
@@ -46,33 +47,33 @@ struct Inner {
 /// The open-view set every browser connected to this GUI shares.
 #[derive(Debug)]
 pub struct SharedViews {
-    endpoint: String,
+    key: String,
     path: Option<PathBuf>,
     inner: Mutex<Inner>,
     tx: broadcast::Sender<u64>,
 }
 
 impl SharedViews {
-    /// Load the persisted set for `endpoint`, or start empty when no file is
+    /// Load the persisted set for `key`, or start empty when no file is
     /// readable yet. The first connection then seeds it from its remembered
     /// views.
-    pub fn load(endpoint: impl Into<String>) -> Self {
-        Self::at(default_path(), endpoint)
+    pub fn load(key: impl Into<String>) -> Self {
+        Self::at(default_path(), key)
     }
 
     /// A set that is never written to disk. Tests and embedders use this.
     #[cfg(test)]
-    pub fn ephemeral(endpoint: impl Into<String>) -> Self {
-        Self::at(None, endpoint)
+    pub fn ephemeral(key: impl Into<String>) -> Self {
+        Self::at(None, key)
     }
 
     /// Load from `path` instead of the home directory.
-    pub(crate) fn at(path: Option<PathBuf>, endpoint: impl Into<String>) -> Self {
-        let endpoint = endpoint.into();
+    pub(crate) fn at(path: Option<PathBuf>, key: impl Into<String>) -> Self {
+        let key = key.into();
         let stored = path
             .as_deref()
             .and_then(read_stored)
-            .and_then(|stored| stored.endpoints.get(&endpoint).cloned());
+            .and_then(|stored| stored.endpoints.get(&key).cloned());
         let inner = match stored {
             Some(views) => Inner {
                 views: normalize(views),
@@ -82,11 +83,17 @@ impl SharedViews {
             None => Inner::default(),
         };
         Self {
-            endpoint,
+            key,
             path,
             inner: Mutex::new(inner),
             tx: broadcast::channel(16).0,
         }
+    }
+
+    /// The key this set is remembered under; browsers use the same string for
+    /// their local copy of the set.
+    pub fn key(&self) -> &str {
+        &self.key
     }
 
     /// Wake other connections when the set changes.
@@ -148,7 +155,7 @@ impl SharedViews {
         let views = self.lock().views.clone();
         let mut stored = read_stored(path).unwrap_or_default();
         stored.version = VERSION;
-        stored.endpoints.insert(self.endpoint.clone(), views);
+        stored.endpoints.insert(self.key.clone(), views);
         if let Err(error) = write_stored(path, &stored) {
             warn!(
                 "could not remember open views in {}: {error}",
@@ -280,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn a_persisted_set_is_restored_and_kept_per_endpoint() {
+    fn a_persisted_set_is_restored_and_kept_per_key() {
         let path = temp_path();
         let first = SharedViews::at(Some(path.clone()), "127.0.0.1:8421");
         first.publish(vec![view("a", "cwd")]);
@@ -291,7 +298,7 @@ mod tests {
         assert_eq!(restored.snapshot().1, vec![view("a", "cwd")]);
         let restored_other = SharedViews::at(Some(path.clone()), "127.0.0.1:9999");
         assert_eq!(restored_other.snapshot().1, vec![view("z", "cwd")]);
-        // An endpoint never seen before is uninitialized, so it can be seeded.
+        // A key never seen before is uninitialized, so it can be seeded.
         let fresh = SharedViews::at(Some(path), "127.0.0.1:7000");
         assert_eq!(fresh.seed(vec![view("new", "cwd")]), Some(1));
     }

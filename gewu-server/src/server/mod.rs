@@ -133,6 +133,106 @@ impl Subscriber {
     }
 }
 
+/// The turn state a (re)connecting subscriber needs, cloned under the turn
+/// lock.
+///
+/// Snapshot construction reads storage and writes a socket, so it runs on a
+/// clone: a subscriber must never make the agent's next publish wait on I/O,
+/// and the turn lock is exactly what that publish waits on.
+struct LiveView {
+    request_id: String,
+    messages: Vec<Message>,
+    frames: Vec<ServerMessage>,
+    busy: bool,
+    seq: u64,
+    model: String,
+    reasoning_effort: Option<String>,
+    updated_at_ms: Option<i64>,
+    history_upper: Option<i64>,
+}
+
+/// Live frames kept per turn before the turn is cancelled: a turn that
+/// streams more than this has no reconnectable state left worth keeping in
+/// memory.
+const MAX_TURN_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// How often a running turn is probed for progress.
+const TURN_STALL_PROBE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The turn lock only guards memory work, so holding it this long means
+/// something is awaited under it and the agent is blocked behind it.
+const TURN_STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A turn that publishes nothing for this long is reported. Longer than a
+/// model request, which is legitimately silent while it runs.
+const TURN_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long the agent may wait for the turn lock, or a subscriber attach may
+/// take, before it is logged.
+const SLOW_TURN_LOCK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Watches a running turn and reports stalls.
+///
+/// It only ever `try_lock`s the turn, so a held lock is reported instead of
+/// hanging the watchdog, and it stays silent while the turn makes progress.
+fn watch_turn(session_id: &str, request_id: &str, turn: Arc<Mutex<LiveTurn>>) {
+    let session_id = session_id.to_owned();
+    let request_id = request_id.to_owned();
+    tokio::spawn(async move {
+        let mut last_progress = std::time::Instant::now();
+        let mut lock_free = std::time::Instant::now();
+        let mut reported = std::time::Instant::now();
+        let mut seq = 0;
+        loop {
+            tokio::time::sleep(TURN_STALL_PROBE).await;
+            let mut lock_held = true;
+            if let Ok(live) = turn.try_lock() {
+                if !live.busy {
+                    return;
+                }
+                lock_held = false;
+                lock_free = std::time::Instant::now();
+                if live.seq != seq {
+                    seq = live.seq;
+                    last_progress = std::time::Instant::now();
+                }
+            }
+            if reported.elapsed() < TURN_STALL_AFTER {
+                continue;
+            }
+            if lock_held && lock_free.elapsed() >= TURN_STALL_AFTER {
+                reported = std::time::Instant::now();
+                warn!(
+                    session_id,
+                    request_id,
+                    locked_ms = lock_free.elapsed().as_millis() as u64,
+                    last_seq = seq,
+                    "turn lock held; something is awaited under it and the agent is blocked"
+                );
+            } else if last_progress.elapsed() >= TURN_QUIET_AFTER {
+                reported = std::time::Instant::now();
+                warn!(
+                    session_id,
+                    request_id,
+                    quiet_ms = last_progress.elapsed().as_millis() as u64,
+                    last_seq = seq,
+                    "turn published nothing; the agent may be stuck instead of working"
+                );
+            }
+        }
+    });
+}
+
+/// Why a turn ended, for the turn-end log.
+fn turn_end_reason(failure: &Option<String>, live: &LiveTurn) -> &'static str {
+    match failure {
+        None => "completed",
+        Some(_) if live.interrupted => "interrupted",
+        Some(_) if live.budget_exceeded => "frame_budget",
+        Some(_) => "error",
+    }
+}
+
 /// Session-owned execution and reconnect state. Socket writers never own
 /// the worker and never backpressure it.
 struct LiveTurn {
@@ -156,6 +256,9 @@ struct LiveTurn {
     subscribers: Vec<Subscriber>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     interrupted: bool,
+    /// Set when the frame budget cancelled the turn, so the finalizer can
+    /// tell a client interrupt from a server-side one.
+    budget_exceeded: bool,
     terminal: Option<ServerMessage>,
     history_upper: Option<i64>,
 }
@@ -171,13 +274,34 @@ impl LiveTurn {
         });
     }
 
+    fn view(&self) -> LiveView {
+        LiveView {
+            request_id: self.request_id.clone(),
+            messages: self.messages.clone(),
+            frames: self.frames.clone(),
+            busy: self.busy,
+            seq: self.seq,
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            updated_at_ms: self.updated_at_ms,
+            history_upper: self.history_upper,
+        }
+    }
+
     fn publish(&mut self, message: ServerMessage) {
         self.seq += 1;
         let line = message.to_line();
         self.bytes += line.len();
-        if self.bytes > 16 * 1024 * 1024
+        if self.bytes > MAX_TURN_FRAME_BYTES
             && let Some(cancel) = self.cancel.take()
         {
+            self.budget_exceeded = true;
+            warn!(
+                request_id = self.request_id.as_str(),
+                bytes = self.bytes,
+                frames = self.frames.len(),
+                "turn exceeded the live frame budget; cancelling it so the session can resync"
+            );
             let _ = cancel.send(());
         }
         // Disconnect slow readers rather than silently losing updates.
@@ -260,80 +384,145 @@ async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: 
     });
 }
 
+/// Register a subscriber on a session's turn and write its initial snapshot.
+///
+/// The turn lock guards what the agent's next publish waits on, so it is only
+/// ever held for memory work here: the snapshot is built from a [`LiveView`]
+/// clone and written with non-blocking sends. A subscriber that stops reading
+/// is disconnected instead of stalling the running turn.
 async fn attach_subscriber(
     state: &ServerState,
     session_id: &str,
     mut subscriber: Subscriber,
 ) -> Result<(), RequestError> {
+    let started = std::time::Instant::now();
+    let is_child = subscriber.child.is_some();
     let title = gewu_storage::session_title(&state.bootstrap.pool, session_id)
         .await
         .map_err(|error| RequestError::Failed(error.to_string()))?;
     let turn = state.turns.lock().await.get(session_id).cloned();
-    if let Some(turn) = turn {
-        let mut live = turn.lock().await;
-        // Hold the turn lock through snapshot send and registration; a
-        // publisher cannot send an event into the snapshot/live gap.
-        let snapshot = subagents::snapshot(state, session_id, &live, &mut subscriber).await?;
-        subscriber
-            .out
-            .send(snapshot.to_line())
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        if subscriber.child.is_some() {
-            live.subscribers
-                .retain(|s| !s.out.same_channel(&subscriber.out));
-            live.subscribers.push(subscriber);
-            return Ok(());
+    // Replay material is gathered before the turn is locked so the critical
+    // section below stays free of storage and socket waits.
+    let replay = if is_child {
+        Replay::default()
+    } else {
+        subscribe_replay(state, session_id).await?
+    };
+    let (live, view) = match turn {
+        Some(turn) => {
+            let view = {
+                let mut live = turn.lock().await;
+                // A reconnecting subscriber replaces the earlier one on the
+                // same channel, so frames published while the snapshot is
+                // built are replayed below instead of being delivered twice.
+                live.subscribers
+                    .retain(|s| !s.out.same_channel(&subscriber.out));
+                live.view()
+            };
+            (turn, view)
         }
-        // Replay the latest workflow state so a reconnecting UI can draw
-        // live graphs again. Sent under the turn lock, so no live publish
-        // can slip between the snapshot and its workflow state.
-        let runs: Vec<WorkflowRunState> = state
-            .workflows
-            .lock()
-            .await
-            .get(session_id)
-            .map(|runs| runs.values().cloned().collect())
-            .unwrap_or_default();
-        for run in runs {
-            subscriber
-                .out
-                .send(
-                    ServerMessage::WorkflowProgress {
-                        session_id: session_id.to_owned(),
-                        run,
-                    }
-                    .to_line(),
-                )
-                .await
-                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        }
-        live.subscribers
-            .retain(|s| !s.out.same_channel(&subscriber.out));
-        replay_workflow_completions(state, session_id, &mut subscriber).await?;
-        if let Some(updated_at_ms) = live.updated_at_ms {
-            subscriber
-                .out
-                .send(
-                    ServerMessage::SessionActivity {
-                        session_id: session_id.into(),
-                        updated_at_ms,
-                    }
-                    .to_line(),
-                )
-                .await
-                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        }
-        if let Some(title) = title {
-            subscriber
-                .out
-                .send(title_message(session_id, title).to_line())
-                .await
-                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        }
-        live.subscribers.push(subscriber);
-        return Ok(());
+        None => fresh_turn(state, session_id, &subscriber).await?,
+    };
+    let mut snapshot = subagents::snapshot(state, session_id, &view, &mut subscriber).await?;
+    let built = started.elapsed();
+    let lock_wait = std::time::Instant::now();
+    let mut live = live.lock().await;
+    let wait = lock_wait.elapsed();
+    if let ServerMessage::SessionSnapshot { busy, seq, .. } = &mut snapshot {
+        // The snapshot was built from a view captured before this lock, so
+        // the turn may have ended meanwhile: report its current state rather
+        // than leaving the client waiting on a finished turn.
+        *busy = live.busy;
+        *seq = live.seq;
     }
+    let line = snapshot.to_line();
+    if built > SLOW_TURN_LOCK || wait > SLOW_TURN_LOCK {
+        info!(
+            session_id,
+            snapshot_bytes = line.len(),
+            snapshot_ms = built.as_millis() as u64,
+            lock_wait_ms = wait.as_millis() as u64,
+            "slow subscriber attach"
+        );
+    }
+    if !subscriber.send(&line) {
+        return Err(RequestError::Failed("subscriber disconnected".into()));
+    }
+    if !is_child {
+        for run in replay.runs {
+            let line = ServerMessage::WorkflowProgress {
+                session_id: session_id.to_owned(),
+                run,
+            }
+            .to_line();
+            if !subscriber.send(&line) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+        for (line, _) in &replay.completions {
+            if !subscriber.send(line) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+        if let Some(updated_at_ms) = view.updated_at_ms {
+            let line = ServerMessage::SessionActivity {
+                session_id: session_id.into(),
+                updated_at_ms,
+            }
+            .to_line();
+            if !subscriber.send(&line) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+        if let Some(title) = title
+            && !subscriber.send(&title_message(session_id, title).to_line())
+        {
+            return Err(RequestError::Failed("subscriber disconnected".into()));
+        }
+    }
+    // Frames published while the snapshot was built: still under the lock, so
+    // nothing can slip between them and later live publishes.
+    if live.seq >= view.seq {
+        let extras = live.frames.get(view.frames.len()..).unwrap_or_default();
+        for frame in extras {
+            if !subscriber.send_message(frame) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+    }
+    live.subscribers.push(subscriber);
+    drop(live);
+    mark_workflow_notifications_read(state, &replay.completions).await;
+    Ok(())
+}
+
+/// State a reconnecting subscriber needs replayed after its snapshot.
+#[derive(Default)]
+struct Replay {
+    runs: Vec<WorkflowRunState>,
+    /// Ready-to-send frames and the notification each one marks read.
+    completions: Vec<(String, String)>,
+}
+
+async fn subscribe_replay(state: &ServerState, session_id: &str) -> Result<Replay, RequestError> {
+    // The latest workflow state lets a reconnecting UI draw live graphs again.
+    let runs: Vec<WorkflowRunState> = state
+        .workflows
+        .lock()
+        .await
+        .get(session_id)
+        .map(|runs| runs.values().cloned().collect())
+        .unwrap_or_default();
+    let completions = unread_workflow_completions(state, session_id).await?;
+    Ok(Replay { runs, completions })
+}
+
+/// Borrow a session's live turn, creating an idle one when it has none.
+async fn fresh_turn(
+    state: &ServerState,
+    session_id: &str,
+    subscriber: &Subscriber,
+) -> Result<(Arc<Mutex<LiveTurn>>, LiveView), RequestError> {
     let Some(session) = state.sessions.lock().await.get(session_id).cloned() else {
         return Err(RequestError::Failed("unknown session".into()));
     };
@@ -362,58 +551,19 @@ async fn attach_subscriber(
         subscribers: Vec::new(),
         cancel: None,
         interrupted: false,
+        budget_exceeded: false,
         terminal: None,
         history_upper,
     }));
-    // Hold the fresh turn's lock across the snapshot/replay/registration
-    // below, so a publisher that finds the turn cannot emit a frame ahead
-    // of its snapshot.
-    let mut live_guard = live.lock().await;
+    // Registered before the snapshot is built: no worker is attached to this
+    // turn yet, so nothing can publish ahead of the snapshot.
+    let view = live.lock().await.view();
     state
         .turns
         .lock()
         .await
         .insert(session_id.to_owned(), live.clone());
-    let snapshot = subagents::snapshot(state, session_id, &live_guard, &mut subscriber).await?;
-    subscriber
-        .out
-        .send(snapshot.to_line())
-        .await
-        .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-    if subscriber.child.is_some() {
-        live_guard.subscribers.push(subscriber);
-        return Ok(());
-    }
-    let runs: Vec<WorkflowRunState> = state
-        .workflows
-        .lock()
-        .await
-        .get(session_id)
-        .map(|runs| runs.values().cloned().collect())
-        .unwrap_or_default();
-    for run in runs {
-        subscriber
-            .out
-            .send(
-                ServerMessage::WorkflowProgress {
-                    session_id: session_id.to_owned(),
-                    run,
-                }
-                .to_line(),
-            )
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-    }
-    replay_workflow_completions(state, session_id, &mut subscriber).await?;
-    if let Some(title) = title {
-        subscriber
-            .out
-            .send(title_message(session_id, title).to_line())
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-    }
-    live_guard.subscribers.push(subscriber);
-    Ok(())
+    Ok((live, view))
 }
 
 /// Workflow runs kept per session for replay to reconnecting subscribers.
@@ -525,39 +675,41 @@ async fn forward_workflow_completions(
     }
 }
 
-async fn replay_workflow_completions(
+/// Unread workflow completions for a session, rendered and ready to send.
+async fn unread_workflow_completions(
     state: &ServerState,
     session_id: &str,
-    subscriber: &mut Subscriber,
-) -> Result<(), RequestError> {
+) -> Result<Vec<(String, String)>, RequestError> {
     let unread = gewu_storage::workflows::unread_notifications(&state.bootstrap.pool, session_id)
         .await
         .map_err(|error| RequestError::Failed(error.to_string()))?;
-    for notification in unread {
-        let payload = notification.payload;
-        let notification_id = notification.notification_id.clone();
-        subscriber
-            .out
-            .send(
-                ServerMessage::WorkflowCompleted {
-                    session_id: session_id.to_owned(),
-                    notification_id: notification.notification_id,
-                    run_id: notification.run_id,
-                    outcome: payload["outcome"].as_str().unwrap_or("failed").into(),
-                    summary: payload["summary"].as_str().unwrap_or_default().into(),
-                    loops: payload["loops"].clone(),
-                }
-                .to_line(),
-            )
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        let _ = gewu_storage::workflows::mark_notification_read(
-            &state.bootstrap.pool,
-            &notification_id,
-        )
-        .await;
+    Ok(unread
+        .into_iter()
+        .map(|notification| {
+            let payload = notification.payload;
+            let id = notification.notification_id.clone();
+            let line = ServerMessage::WorkflowCompleted {
+                session_id: session_id.to_owned(),
+                notification_id: notification.notification_id,
+                run_id: notification.run_id,
+                outcome: payload["outcome"].as_str().unwrap_or("failed").into(),
+                summary: payload["summary"].as_str().unwrap_or_default().into(),
+                loops: payload["loops"].clone(),
+            }
+            .to_line();
+            (line, id)
+        })
+        .collect())
+}
+
+/// Marks replayed completions read. Runs after they were sent, so a
+/// disconnect cannot consume a notification the client never saw.
+async fn mark_workflow_notifications_read(state: &ServerState, completions: &[(String, String)]) {
+    for (_, notification_id) in completions {
+        let _ =
+            gewu_storage::workflows::mark_notification_read(&state.bootstrap.pool, notification_id)
+                .await;
     }
-    Ok(())
 }
 
 /// Per-connection session: one agent plus its identity.
@@ -1097,6 +1249,7 @@ impl ServerState {
             inbox: Arc::new(SessionInbox::default()),
             workspace,
         };
+        entry.inbox.steering.enable_durable();
         *current = Some(entry.clone());
         sessions.insert(entry.session_id.clone(), entry.clone());
         entry.inbox.watcher.get_or_init(|| {
@@ -2362,6 +2515,7 @@ async fn handle_request(
                 working_directory: active.path.clone(),
                 workspaces,
                 active_workspace: active.id,
+                store_id: state.bootstrap.store_id.clone(),
             }))
         }
 
@@ -2800,6 +2954,66 @@ async fn handle_request(
             }))
         }
 
+        Op::AdmitPrompt {
+            input_id,
+            text,
+            delivery,
+        } => {
+            if !request.attachments.is_empty()
+                || input_id.trim().is_empty()
+                || input_id.len() > 128
+                || text.trim().is_empty()
+                || text.len() > 64 * 1024
+            {
+                return Err(RequestError::Invalid(
+                    "invalid durable prompt ID, text, or attachments".into(),
+                ));
+            }
+            let target = request
+                .session_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    RequestError::Invalid("op 'admit_prompt' requires a session_id".into())
+                })?;
+            let current = state
+                .get_or_create_session_with_workspace(
+                    session,
+                    Some(target),
+                    request.agent,
+                    request.workspace,
+                    None,
+                )
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if current.inbox.child.is_some()
+                || current
+                    .inbox
+                    .closing
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RequestError::Failed(
+                    "session is unavailable for prompt admission".into(),
+                ));
+            }
+            let admit_order = gewu_storage::admit_prompt(
+                &state.bootstrap.pool,
+                &current.session_id,
+                &input_id,
+                &text,
+                delivery.as_str(),
+            )
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            current.inbox.steering.unpause();
+            current.inbox.steering.wake();
+            Ok(Handled::Reply(ServerMessage::PromptAdmitted {
+                id: request.id,
+                session_id: current.session_id,
+                input_id,
+                admit_order,
+                delivery,
+            }))
+        }
         Op::Steer { text } => {
             let target = request
                 .session_id
@@ -3092,6 +3306,7 @@ async fn start_session_turn(
         subscribers: vec![],
         cancel: Some(cancel),
         interrupted: false,
+        budget_exceeded: false,
         terminal: None,
         history_upper,
     }));
@@ -3100,7 +3315,6 @@ async fn start_session_turn(
         Some(previous) => Some(previous.lock_owned().await),
         None => None,
     };
-    let mut new_turn = live.lock().await;
     // Register execution before acknowledging it: a failed socket write does
     // not strand a claimed session without its worker.
     state
@@ -3108,8 +3322,12 @@ async fn start_session_turn(
         .lock()
         .await
         .insert(session.session_id.clone(), live.clone());
+    let view = {
+        let mut new_turn = live.lock().await;
+        new_turn.updated_at_ms = previous.as_ref().and_then(|p| p.updated_at_ms);
+        new_turn.view()
+    };
     if let Some(mut previous) = previous {
-        new_turn.updated_at_ms = previous.updated_at_ms;
         for mut observer in previous
             .subscribers
             .drain(..)
@@ -3119,11 +3337,12 @@ async fn start_session_turn(
                 .as_ref()
                 .is_none_or(|s| !observer.out.same_channel(&s.out))
             {
-                match subagents::snapshot(&state, &session.session_id, &new_turn, &mut observer)
-                    .await
-                {
+                // Built without the new turn's lock: its worker is not spawned
+                // yet, so no publisher can overtake the snapshot while it is
+                // written.
+                match subagents::snapshot(&state, &session.session_id, &view, &mut observer).await {
                     Ok(snapshot) if observer.send(&snapshot.to_line()) => {
-                        new_turn.subscribers.push(observer)
+                        live.lock().await.subscribers.push(observer)
                     }
                     _ => {
                         observer.failed.send_replace(true);
@@ -3132,15 +3351,20 @@ async fn start_session_turn(
             }
         }
     }
-    if let Some(subscriber) = subscriber
-        && subscriber.send(&ready.to_line())
     {
-        new_turn.subscribers.push(subscriber);
+        let mut new_turn = live.lock().await;
+        if let Some(subscriber) = subscriber
+            && subscriber.send(&ready.to_line())
+        {
+            new_turn.subscribers.push(subscriber);
+        }
+        if !input.prompt.is_empty() || !input.media.is_empty() {
+            new_turn.record_activity(&session.session_id);
+        }
     }
-    if !input.prompt.is_empty() || !input.media.is_empty() {
-        new_turn.record_activity(&session.session_id);
-    }
-    drop(new_turn);
+    session.inbox.steering.reset_durable_promotion();
+    watch_turn(&session.session_id, &request_id, live.clone());
+    let turn_started = std::time::Instant::now();
     let worker_pool = state.bootstrap.pool.clone();
     tokio::spawn(async move {
         // Teardown applies switches queued during the turn, so the worker
@@ -3176,7 +3400,15 @@ async fn start_session_turn(
                         );
                     }
                     async move {
+                        let waiting = std::time::Instant::now();
                         let mut live = live.lock().await;
+                        let waited = waiting.elapsed();
+                        if waited > SLOW_TURN_LOCK {
+                            warn!(
+                                waited_ms = waited.as_millis() as u64,
+                                "agent waited for the turn lock"
+                            );
+                        }
                         if message.is_ask_terminal().is_some() {
                             live.terminal = Some(message);
                         } else {
@@ -3204,7 +3436,9 @@ async fn start_session_turn(
             patch_dangling_tool_calls(&mut agent).await;
 
             if failure.is_some() {
-                dropped_prompt = drop_dangling_prompt(&mut agent).await;
+                if !session.inbox.steering.durable_promotion_started() {
+                    dropped_prompt = drop_dangling_prompt(&mut agent).await;
+                }
                 // The aborted tool tasks are dropped asynchronously; remove
                 // their pending questions now so the session leaves no stale
                 // requests behind once the interrupt returns.
@@ -3237,6 +3471,33 @@ async fn start_session_turn(
             if failure.is_some() && !live.interrupted {
                 session.inbox.steering.pause();
             }
+            let reason = turn_end_reason(&failure, &live);
+            let error = failure.as_deref().map(gewu_core::redaction::redact_text);
+            if failure.is_some() {
+                warn!(
+                    session_id = session.session_id.as_str(),
+                    request_id = live.request_id.as_str(),
+                    reason,
+                    error = error.as_deref().unwrap_or_default(),
+                    elapsed_ms = turn_started.elapsed().as_millis() as u64,
+                    seq = live.seq,
+                    bytes = live.bytes,
+                    subscribers = live.subscribers.len(),
+                    dropped_prompt,
+                    "turn ended"
+                );
+            } else {
+                info!(
+                    session_id = session.session_id.as_str(),
+                    request_id = live.request_id.as_str(),
+                    reason,
+                    elapsed_ms = turn_started.elapsed().as_millis() as u64,
+                    seq = live.seq,
+                    bytes = live.bytes,
+                    subscribers = live.subscribers.len(),
+                    "turn ended"
+                );
+            }
             let terminal = failure
                 .map(|error| ServerMessage::Error { id: None, error })
                 .or_else(|| live.terminal.take());
@@ -3246,6 +3507,7 @@ async fn start_session_turn(
             title_succeeded =
                 !live.interrupted && matches!(terminal, Some(ServerMessage::Result { .. }));
             live.messages = agent.memory.messages().to_vec();
+            drop(agent);
             if session.inbox.child.is_some() {
                 live.history_upper =
                     gewu_storage::session_high_water(&state.bootstrap.pool, &session.session_id)
@@ -3299,7 +3561,8 @@ async fn start_session_turn(
             }
             live.frames.clear();
             live.bytes = 0;
-            let pending = session.inbox.steering.should_resume();
+            let pending =
+                inbox_should_resume(&state, &session.session_id, &session.inbox.steering).await;
             live.subscribers
                 .retain(|s| (s.persistent || pending) && !s.out.is_closed());
             session.inbox.steering.wake();
@@ -3382,6 +3645,30 @@ async fn generate_session_title(
     }
 }
 
+async fn inbox_should_resume(
+    state: &ServerState,
+    session_id: &str,
+    inbox: &gewu_core::Steering,
+) -> bool {
+    if inbox.should_resume() {
+        return true;
+    }
+    if !inbox.durable_ready() {
+        return false;
+    }
+    for delivery in ["steer", "queue"] {
+        match gewu_storage::pending_prompts(&state.bootstrap.pool, session_id, delivery, 1).await {
+            Ok(rows) if !rows.is_empty() => return inbox.durable_ready(),
+            Ok(_) => {}
+            Err(error) => {
+                warn!("Could not read durable prompt inbox: {error}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
 async fn watch_inbox(
     state: Weak<ServerState>,
     session_id: String,
@@ -3399,7 +3686,7 @@ async fn watch_inbox(
             result = changes.changed() => { if result.is_err() { return; } },
         }
         let Some(state) = state.upgrade() else { return };
-        if !inbox.should_resume() {
+        if !inbox_should_resume(&state, &session_id, &inbox).await {
             continue;
         }
         let _lifecycle = state.lifecycle.lock().await;
@@ -3415,7 +3702,7 @@ async fn watch_inbox(
         if !state.claim_session(&session.session_id).await {
             continue;
         }
-        if !inbox.should_resume() {
+        if !inbox_should_resume(&state, &session_id, &inbox).await {
             state.release_session(&session.session_id).await;
             continue;
         }
@@ -3532,7 +3819,7 @@ async fn drive_connection(
 
                 // Installs and call waits must not hold the connection loop
                 // or the global lifecycle lock while waiting on plugin work.
-                if child_watch.is_some() && matches!(&request.op, Op::Ask { .. } | Op::SubscribeSession) {
+                if child_watch.is_some() && matches!(&request.op, Op::Ask { .. } | Op::AdmitPrompt { .. } | Op::SubscribeSession) {
                     out.send(ServerMessage::Error { id:Some(request.id), error:"one child observer connection cannot watch another session".into() }.to_line()).await?;
                     continue;
                 }
@@ -3653,6 +3940,7 @@ async fn drive_connection(
                         attach_subscriber(&state, &current.session_id, Subscriber {
                             out: out.clone(), failed: failed.clone(), persistent: true, child: None,
                         }).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        current.inbox.steering.wake();
                     }
                     Ok(Handled::TaskSubscribe { .. }) => unreachable!("child subscription is deferred"),
                     Err(RequestError::Invalid(msg)) | Err(RequestError::Failed(msg)) => {
@@ -5251,6 +5539,7 @@ mod tests {
                 pool: sqlx::sqlite::SqlitePoolOptions::new()
                     .connect_lazy("sqlite::memory:")
                     .unwrap(),
+                store_id: "test-store".to_string(),
                 mcp_tools: Vec::new(),
                 plugins: Default::default(),
                 skills: Vec::new(),
@@ -7286,6 +7575,7 @@ mod tests {
         assert_eq!(info["id"], 1);
         assert_eq!(info["model"], "test-model");
         assert_eq!(info["provider"], "test");
+        assert_eq!(info["store_id"], "test-store");
 
         drop(in_tx);
         handle.await.unwrap().unwrap();
@@ -7333,6 +7623,7 @@ mod tests {
                 workflow_max_concurrency: 4,
                 provider: TestLlm::plain(),
                 pool,
+                store_id: "test-store".to_string(),
                 mcp_tools: Vec::new(),
                 plugins: Default::default(),
                 skills: Vec::new(),

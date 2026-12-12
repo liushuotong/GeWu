@@ -119,7 +119,7 @@ echoed on every reply.
 {"type": "interrupted", "id": "2", "request_id": "c3f1..."}
 {"type": "error", "id": "1", "error": "an ask is already in progress"}
 {"type": "pong", "id": "10"}
-{"type": "info", "id": "8", "model": "gpt-4o", "provider": "openai", "working_directory": "/home/me/project"}
+{"type": "info", "id": "8", "model": "gpt-4o", "provider": "openai", "working_directory": "/home/me/project", "store_id": "5f0c..."}
 {"type": "usage", "id": "9", "used_tokens": 34_000, "context_limit": 128_000, "busy": false, "measured": true}
 {"type": "auth", "id": "0", "ok": true}
 {"type": "tools", "id": "3", "tools": ["read_file", "bash", "..."]}

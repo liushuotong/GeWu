@@ -65,6 +65,7 @@ import {mountChat} from '/chat-ui/chat.js';
     ready: false,
     authRequired: false,
     token: loadToken(),
+    viewsKey: "",
     active: 0,
     transcriptTab: null,
     stuck: true,
@@ -460,11 +461,13 @@ import {mountChat} from '/chat-ui/chat.js';
       const response = await fetch("/api/config", { cache: "no-store" });
       const config = await response.json();
       state.authRequired = Boolean(config.auth_required);
-      state.endpoint = config.server || "";
+      // The GUI keys its remembered set by the server's session store, so a
+      // new server port or a GUI restart reopens the same views.
+      state.viewsKey = config.views_key || location.origin;
       // This browser tab's live views win; a fresh tab or window reopens the
       // last set any window left behind instead of a default view.
-      state.openViews = readViews(sessionStorage, OPEN_VIEWS_KEY(state.endpoint))
-        || readViews(localStorage, LAST_VIEWS_KEY(state.endpoint));
+      state.openViews = readViews(sessionStorage, OPEN_VIEWS_KEY(state.viewsKey))
+        || readViews(localStorage, LAST_VIEWS_KEY(state.viewsKey));
     } catch (error) {
       showAlert(`Could not reach gewu-gui: ${error.message}`);
     }
@@ -762,8 +765,8 @@ import {mountChat} from '/chat-ui/chat.js';
       active: tabs.findIndex(tab => tab.id === active),
     };
     const serialized = JSON.stringify(state.openViews);
-    try { sessionStorage.setItem(OPEN_VIEWS_KEY(state.endpoint), serialized); } catch {}
-    try { localStorage.setItem(LAST_VIEWS_KEY(state.endpoint), serialized); } catch {}
+    try { sessionStorage.setItem(OPEN_VIEWS_KEY(state.viewsKey), serialized); } catch {}
+    try { localStorage.setItem(LAST_VIEWS_KEY(state.viewsKey), serialized); } catch {}
   }
 
   function syncPanels(message) {

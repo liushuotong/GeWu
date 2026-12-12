@@ -112,6 +112,8 @@ const DEFAULT_CONTEXT_LIMIT: usize = 256_000;
 pub struct Bootstrap {
     pub provider: Arc<dyn LlmProvider>,
     pub pool: SqlitePool,
+    /// Stable identity of the session store, minted once per database.
+    pub store_id: String,
     pub mcp_tools: Vec<Arc<dyn gewu_core::traits::Tool>>,
     pub plugins: Arc<crate::plugins::PluginHost>,
     pub skills: Vec<gewu_tools::SkillInfo>,
@@ -638,6 +640,9 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
         .connect(&db_url)
         .await
         .context("Failed to connect to SQLite database")?;
+    let store_id = gewu_storage::store_id(&pool)
+        .await
+        .context("Failed to establish the session-store identity")?;
 
     // Ask attachments live next to the database, in per-session
     // subdirectories. Prune sessions untouched for a week so the store does
@@ -664,6 +669,7 @@ pub async fn bootstrap_with_host_version(args: &CommonArgs, version: &str) -> Re
     Ok(Bootstrap {
         provider,
         pool: pool.clone(),
+        store_id,
         mcp_tools,
         plugins: Arc::new(plugins.with_store(pool)),
         skills,

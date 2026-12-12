@@ -162,6 +162,9 @@ async fn js_module(source: &'static str) -> impl IntoResponse {
 struct ConfigResponse {
     server: String,
     auth_required: bool,
+    /// Stable key the browser remembers its open views under; the GUI uses the
+    /// same key for `~/.gewu/gui-views.json`.
+    views_key: String,
 }
 
 async fn index(State(state): State<AppState>) -> impl IntoResponse {
@@ -212,6 +215,7 @@ async fn config(State(state): State<AppState>) -> Json<ConfigResponse> {
     Json(ConfigResponse {
         server: state.endpoint.display(),
         auth_required: state.token.is_some(),
+        views_key: state.views.key().to_string(),
     })
 }
 
@@ -515,7 +519,7 @@ mod tests {
             server_http: "http://127.0.0.1:8422".to_string(),
             http_client: reqwest::Client::new(),
             downloads: Arc::new(DownloadTickets::default()),
-            views: Arc::new(SharedViews::ephemeral("127.0.0.1:8421")),
+            views: Arc::new(SharedViews::ephemeral("store:test")),
         }
     }
 
@@ -1156,6 +1160,10 @@ mod tests {
         assert!(response.contains("\"auth_required\":true"), "{response}");
         assert!(
             response.contains("\"server\":\"tcp://127.0.0.1:8421\""),
+            "{response}"
+        );
+        assert!(
+            response.contains("\"views_key\":\"store:test\""),
             "{response}"
         );
     }

@@ -119,12 +119,12 @@ test('this tab\'s own views win over the window snapshot', async ({page}) => {
     await page.locator('[data-session-new-workspace="other"]').click();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
     // Another window's leftover snapshot must not replace this tab's views.
-    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
-    await page.evaluate(endpoint => {
-      localStorage.setItem(`gewu-last-views.v2:${endpoint}`, JSON.stringify({
+    const key = await page.evaluate(async () => (await (await fetch('/api/config')).json()).views_key);
+    await page.evaluate(key => {
+      localStorage.setItem(`gewu-last-views.v2:${key}`, JSON.stringify({
         tabs:[{session_id:null, workspace:'cwd'}], active:0,
       }));
-    }, endpoint);
+    }, key);
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
@@ -335,6 +335,33 @@ test('workspace and empty-session names persist without changing identity or add
   } finally { await fixture.close(); }
 });
 
+test('open views follow the session store across server and GUI restarts', async ({page}) => {
+  const fixture = await startFixture({disabled:true, respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await ask(page, 'First conversation');
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await ask(page, 'Second conversation');
+    await expect(page.locator('[data-session-tab]')).toHaveCount(2);
+
+    // The GUI and the server come back on fresh ports; only the database is
+    // the same. The open set belongs to that database, not to a port.
+    await fixture.restart({newUpstream:true});
+    // Prove the set comes from the GUI's memory, not from this browser.
+    await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    const tabs = page.locator('[data-session-tab]');
+    await expect(tabs).toHaveCount(2);
+    await tabs.nth(0).click();
+    await expect(page.locator('#transcript')).toContainText('First conversation');
+    await tabs.nth(1).click();
+    await expect(page.locator('#transcript')).toContainText('Second conversation');
+  } finally { await fixture.close(); }
+});
+
 test('default-model titles do not override manual rename or touch transcript and draft', async ({page}) => {
   let release;
   const fixture = await startFixture({disabled:true, titleModel:null, respond(turn,res) {
@@ -502,14 +529,14 @@ test('large remembered view sets survive reload without putting state in the soc
     seed(fixture.home, 'restore-active', 'Saved current conversation', 200);
     await page.goto(fixture.url);
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
-    await page.addInitScript(({endpoint,root}) => {
+    const key = await page.evaluate(async () => (await (await fetch('/api/config')).json()).views_key);
+    await page.addInitScript(({key,root}) => {
       if (sessionStorage.getItem('restore-regression-seeded')) return;
       sessionStorage.setItem('restore-regression-seeded','true');
-      sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`, JSON.stringify({
+      sessionStorage.setItem(`gewu-open-views.v2:${key}`, JSON.stringify({
         tabs:Array.from({length:131}, (_,i) => ({session_id:i ? null : 'restore-active',workspace:i ? `runtime:${root}` : 'cwd'})), active:0,
       }));
-    }, {endpoint,root});
+    }, {key,root});
     const connected = page.waitForEvent('websocket');
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
@@ -537,14 +564,14 @@ test('invalid restore data falls back to a usable view and replaces the poisoned
   try {
     await page.goto(fixture.url);
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
-    await page.addInitScript(endpoint => {
+    const key = await page.evaluate(async () => (await (await fetch('/api/config')).json()).views_key);
+    await page.addInitScript(key => {
       if (sessionStorage.getItem('restore-regression-seeded')) return;
       sessionStorage.setItem('restore-regression-seeded','true');
-      sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`, JSON.stringify({
+      sessionStorage.setItem(`gewu-open-views.v2:${key}`, JSON.stringify({
         tabs:[{session_id:null,workspace:'x'.repeat(4 * 1024 * 1024)}], active:0,
       }));
-    }, endpoint);
+    }, key);
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
     await expect(page.locator('#alerts')).toContainText('Could not restore open views');

@@ -478,6 +478,18 @@ pub trait Memory: Send + Sync {
         Ok(())
     }
 
+    async fn pending_prompts(
+        &self,
+        _delivery: &str,
+        _limit: i64,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
+    async fn promote_prompt(&mut self, _input_id: &str, _message: Message) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Persist a completed checkpoint before activating its context boundary.
     /// Backends that can fail writes must override this and propagate errors.
     async fn add_checkpoint(

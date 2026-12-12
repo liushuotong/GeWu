@@ -67,6 +67,8 @@ pub struct ServerInfo {
     pub working_directory: String,
     pub workspaces: Vec<WorkspaceSummary>,
     pub active_workspace: String,
+    /// Stable identity of the server's session store; empty on older servers.
+    pub store_id: String,
 }
 
 /// The session's context usage against the agent's context window.
@@ -787,6 +789,7 @@ impl Client {
                 working_directory,
                 workspaces,
                 active_workspace,
+                store_id,
                 ..
             } => Ok(ServerInfo {
                 model,
@@ -794,6 +797,7 @@ impl Client {
                 working_directory,
                 workspaces,
                 active_workspace,
+                store_id,
             }),
             other => Err(unexpected(other, "info")),
         }

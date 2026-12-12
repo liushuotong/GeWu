@@ -116,6 +116,11 @@ pub enum Op {
     Steer {
         text: String,
     },
+    AdmitPrompt {
+        input_id: String,
+        text: String,
+        delivery: PromptDelivery,
+    },
     /// List the tool names available to the agent.
     ListTools,
     /// Explicitly change the active profile without replacing the conversation.
@@ -211,6 +216,22 @@ pub enum Op {
     Auth {
         token: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    Steer,
+    Queue,
+}
+
+impl PromptDelivery {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Queue => "queue",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +407,7 @@ impl Serialize for ClientRequest {
             + self.agent.is_some() as usize
             + self.workspace.is_some() as usize
             + (!self.attachments.is_empty()) as usize
+            + 3 * matches!(self.op, Op::AdmitPrompt { .. }) as usize
             + matches!(
                 self.op,
                 Op::Ask { .. }
@@ -533,6 +555,16 @@ impl Serialize for ClientRequest {
             Op::Steer { text } => {
                 map.serialize_entry("op", "steer")?;
                 map.serialize_entry("text", text)?;
+            }
+            Op::AdmitPrompt {
+                input_id,
+                text,
+                delivery,
+            } => {
+                map.serialize_entry("op", "admit_prompt")?;
+                map.serialize_entry("input_id", input_id)?;
+                map.serialize_entry("text", text)?;
+                map.serialize_entry("delivery", delivery)?;
             }
             Op::SubscribeSession => map.serialize_entry("op", "subscribe_session")?,
             Op::ListTools => map.serialize_entry("op", "list_tools")?,
@@ -724,6 +756,24 @@ impl ClientRequest {
     /// Build a `steer` request: inject `text` into the running ask.
     pub fn steer(id: impl Into<Value>, text: impl Into<String>) -> Self {
         Self::simple(id, Op::Steer { text: text.into() })
+    }
+
+    pub fn admit_prompt(
+        id: impl Into<Value>,
+        session_id: impl Into<String>,
+        input_id: impl Into<String>,
+        text: impl Into<String>,
+        delivery: PromptDelivery,
+    ) -> Self {
+        Self::simple(
+            id,
+            Op::AdmitPrompt {
+                input_id: input_id.into(),
+                text: text.into(),
+                delivery,
+            },
+        )
+        .with_session(session_id)
     }
 
     pub fn subscribe_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
@@ -1175,6 +1225,28 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                     RequestError::Invalid("op 'steer' requires a 'text' string".to_string())
                 })?
                 .to_string(),
+        },
+        "admit_prompt" => Op::AdmitPrompt {
+            input_id: obj
+                .get("input_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    RequestError::Invalid("op 'admit_prompt' requires an 'input_id' string".into())
+                })?
+                .into(),
+            text: obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    RequestError::Invalid("op 'admit_prompt' requires a 'text' string".into())
+                })?
+                .into(),
+            delivery: serde_json::from_value(obj.get("delivery").cloned().unwrap_or_default())
+                .map_err(|_| {
+                    RequestError::Invalid(
+                        "op 'admit_prompt' requires 'delivery' to be 'steer' or 'queue'".into(),
+                    )
+                })?,
         },
         "bash_detach" => Op::BashDetach {
             invocation_id: obj
@@ -1700,6 +1772,13 @@ pub enum ServerMessage {
         /// The injected text.
         text: String,
     },
+    PromptAdmitted {
+        id: Value,
+        session_id: String,
+        input_id: String,
+        admit_order: i64,
+        delivery: PromptDelivery,
+    },
     /// Reply to a `question_reply`/`question_reject` request.
     QuestionReplied {
         /// Echo of the client request id.
@@ -1743,6 +1822,11 @@ pub enum ServerMessage {
         /// session has been attached.
         #[serde(default = "default_workspace_id")]
         active_workspace: String,
+        /// Stable identity of the server's session store, minted once per
+        /// database; empty when talking to an older server. Clients that
+        /// remember per-store state key it by this value.
+        #[serde(default)]
+        store_id: String,
     },
     /// Reply to a `usage` request: the session's context usage.
     Usage {
@@ -1910,6 +1994,7 @@ impl ServerMessage {
             ServerMessage::Result { .. } => "result",
             ServerMessage::Interrupted { .. } => "interrupted",
             ServerMessage::Steered { .. } => "steered",
+            ServerMessage::PromptAdmitted { .. } => "prompt_admitted",
             ServerMessage::QuestionReplied { .. } => "question_replied",
             ServerMessage::Error { .. } => "error",
             ServerMessage::Pong { .. } => "pong",
@@ -1970,6 +2055,7 @@ impl ServerMessage {
             | ServerMessage::Deleted { id, .. } => Some(id),
             ServerMessage::Interrupted { id, .. } | ServerMessage::Error { id, .. } => id.as_ref(),
             ServerMessage::Steered { id, .. } => Some(id),
+            ServerMessage::PromptAdmitted { id, .. } => Some(id),
             ServerMessage::QuestionReplied { id, .. } => Some(id),
             ServerMessage::Event { .. }
             | ServerMessage::BashCompleted { .. }
@@ -2133,6 +2219,63 @@ mod tests {
         assert_eq!(reply.correlation_id(), Some(&9.into()));
         // Steering never terminates the ask it injects into.
         assert_eq!(reply.is_ask_terminal(), None);
+    }
+
+    #[test]
+    fn admit_prompt_request_and_reply_round_trip() {
+        for (delivery, wire_delivery) in [
+            (PromptDelivery::Steer, "steer"),
+            (PromptDelivery::Queue, "queue"),
+        ] {
+            assert_eq!(delivery.as_str(), wire_delivery);
+            let request = ClientRequest::admit_prompt(9, "s", "input", "focus on tests", delivery);
+            let wire = serde_json::json!({
+                "id": 9, "op": "admit_prompt", "session_id": "s", "input_id": "input",
+                "text": "focus on tests", "delivery": wire_delivery,
+            });
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            assert_eq!(parse_request(&wire.to_string()).unwrap(), request);
+
+            let reply = ServerMessage::PromptAdmitted {
+                id: 9.into(),
+                session_id: "s".into(),
+                input_id: "input".into(),
+                admit_order: 4,
+                delivery,
+            };
+            let wire = serde_json::json!({
+                "id": 9, "type": "prompt_admitted", "session_id": "s", "input_id": "input",
+                "admit_order": 4, "delivery": wire_delivery,
+            });
+            assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ServerMessage>(wire).unwrap(),
+                reply
+            );
+            assert_eq!(reply.kind(), "prompt_admitted");
+            assert_eq!(reply.correlation_id(), Some(&9.into()));
+            assert_eq!(reply.is_ask_terminal(), None);
+        }
+    }
+
+    #[test]
+    fn admit_prompt_rejects_missing_or_invalid_payload_fields() {
+        let wire = serde_json::json!({
+            "id": 9, "op": "admit_prompt", "session_id": "s", "input_id": "input",
+            "text": "focus on tests", "delivery": "queue",
+        });
+        for field in ["input_id", "text", "delivery"] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(parse_request(&missing.to_string()).is_err());
+
+            let mut invalid = wire.clone();
+            invalid[field] = 42.into();
+            assert!(parse_request(&invalid.to_string()).is_err());
+        }
+        let mut unknown = wire;
+        unknown["delivery"] = "immediate".into();
+        assert!(parse_request(&unknown.to_string()).is_err());
     }
 
     #[test]
@@ -2499,6 +2642,7 @@ mod tests {
             working_directory: "/tmp/proj".into(),
             workspaces: vec![],
             active_workspace: "cwd".into(),
+            store_id: "store-1".into(),
         };
         assert_eq!(info.kind(), "info");
         assert!(info.correlation_id().is_some());
@@ -2972,6 +3116,18 @@ mod tests {
                 assert!(workspaces.is_empty());
                 assert_eq!(active_workspace, "cwd");
             }
+            other => panic!("expected info, got {}", other.kind()),
+        }
+    }
+
+    #[test]
+    fn info_without_a_store_id_is_backward_compatible() {
+        let legacy: ServerMessage = serde_json::from_str(
+            r#"{"type":"info","id":1,"model":"m","provider":"p","working_directory":"/tmp"}"#,
+        )
+        .unwrap();
+        match legacy {
+            ServerMessage::Info { store_id, .. } => assert!(store_id.is_empty()),
             other => panic!("expected info, got {}", other.kind()),
         }
     }

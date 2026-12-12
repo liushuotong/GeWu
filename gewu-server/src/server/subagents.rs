@@ -163,7 +163,7 @@ fn public_rows(rows: Vec<gewu_storage::StoredMessage>) -> (Vec<i64>, Vec<Message
 pub(super) async fn snapshot(
     state: &ServerState,
     session_id: &str,
-    live: &LiveTurn,
+    live: &LiveView,
     subscriber: &mut Subscriber,
 ) -> Result<ServerMessage, RequestError> {
     let (messages, frames, child, bash_jobs) = if let Some(observer) = &mut subscriber.child {

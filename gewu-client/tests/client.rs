@@ -318,6 +318,7 @@ async fn info_round_trip() {
     let info = client.info().await.expect("info");
     assert_eq!(info.model, "gpt-4o");
     assert_eq!(info.provider, "openai");
+    assert_eq!(info.store_id, "store-1");
 
     client.close().await;
     server.stop().await;

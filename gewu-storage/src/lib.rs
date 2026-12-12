@@ -52,6 +52,148 @@ use gewu_core::types::{ContentPart, Message};
 use sqlx::{Row, sqlite::SqlitePool};
 use tracing::{error, info};
 
+const MAX_PENDING_PROMPTS: i64 = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrompt {
+    pub input_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAdmissionError {
+    Conflict,
+    Full,
+}
+
+impl std::fmt::Display for PromptAdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Conflict => "prompt input ID already admitted with different text or delivery",
+            Self::Full => "session prompt inbox is full",
+        })
+    }
+}
+
+impl std::error::Error for PromptAdmissionError {}
+
+async fn ensure_prompt_inbox(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS prompt_inbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            input_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            delivery TEXT NOT NULL,
+            promoted INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (session_id, input_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_prompt_inbox_pending
+         ON prompt_inbox(session_id, id) WHERE promoted = 0",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn admit_prompt(
+    pool: &SqlitePool,
+    session_id: &str,
+    input_id: &str,
+    text: &str,
+    delivery: &str,
+) -> Result<i64> {
+    ensure_prompt_inbox(pool).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let existing: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, text, delivery FROM prompt_inbox WHERE session_id = ? AND input_id = ?",
+    )
+    .bind(session_id)
+    .bind(input_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let id = if let Some((id, stored_text, stored_delivery)) = existing {
+        anyhow::ensure!(
+            stored_text == text && stored_delivery == delivery,
+            PromptAdmissionError::Conflict
+        );
+        id
+    } else {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM prompt_inbox WHERE session_id = ? AND promoted = 0",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(count < MAX_PENDING_PROMPTS, PromptAdmissionError::Full);
+        sqlx::query(
+            "INSERT INTO prompt_inbox (session_id, input_id, text, delivery) VALUES (?, ?, ?, ?)",
+        )
+        .bind(session_id)
+        .bind(input_id)
+        .bind(text)
+        .bind(delivery)
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid()
+    };
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn pending_prompts(
+    pool: &SqlitePool,
+    session_id: &str,
+    delivery: &str,
+    limit: i64,
+) -> Result<Vec<PendingPrompt>> {
+    ensure_prompt_inbox(pool).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT input_id, text FROM prompt_inbox
+         WHERE session_id = ? AND delivery = ? AND promoted = 0 ORDER BY id LIMIT ?",
+    )
+    .bind(session_id)
+    .bind(delivery)
+    .bind(limit.clamp(0, MAX_PENDING_PROMPTS))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(input_id, text)| PendingPrompt { input_id, text })
+        .collect())
+}
+
+async fn ensure_store_meta(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A stable identity for this database's session store, minted once on first
+/// use and kept in the database itself.
+///
+/// Callers that remember per-store state (the GUI's open views) key it by this
+/// value, so the state follows the conversations across process restarts and
+/// port changes instead of following a process or an endpoint.
+pub async fn store_id(pool: &SqlitePool) -> Result<String> {
+    ensure_store_meta(pool).await?;
+    sqlx::query("INSERT OR IGNORE INTO store_meta (key, value) VALUES ('store_id', ?)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(pool)
+        .await?;
+    let id: String = sqlx::query_scalar("SELECT value FROM store_meta WHERE key = 'store_id'")
+        .fetch_one(pool)
+        .await?;
+    Ok(id)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1092,7 +1234,12 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
 /// Returns the number of removed message rows (0 for an unknown session). A
 /// fresh database without the memory table simply has nothing to delete.
 pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> {
+    ensure_prompt_inbox(pool).await?;
     if !memory_table_exists(pool).await? {
+        sqlx::query("DELETE FROM prompt_inbox WHERE session_id = ?")
+            .bind(session_id)
+            .execute(pool)
+            .await?;
         return Ok(0);
     }
     ensure_subagents(pool).await?;
@@ -1106,16 +1253,17 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> 
     ensure_reverts(pool).await?;
     ensure_session_state(pool).await?;
     let descendants = subagent_descendants(pool, session_id).await?;
+    let mut tx = pool.begin().await?;
     let mut removed = sqlx::query("DELETE FROM memory_messages WHERE session_id = ?")
         .bind(session_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .with_context(|| format!("Failed to delete session '{}'", session_id))?
         .rows_affected();
     for id in &descendants {
         removed += sqlx::query("DELETE FROM memory_messages WHERE session_id = ?")
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
     }
@@ -1125,7 +1273,7 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> 
         sqlx::query("DELETE FROM subagent_sessions WHERE session_id = ? OR parent_session_id = ?")
             .bind(id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
         // Per-session side tables (reminders, model/agent metadata, staged
         // reverts, tool state) are cleared too so deleting a conversation
@@ -1138,13 +1286,15 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> 
             "session_reasoning_efforts",
             "chat_reverts",
             "session_state",
+            "prompt_inbox",
         ] {
             sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?"))
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
         }
     }
+    tx.commit().await?;
     Ok(removed)
 }
 
@@ -1312,6 +1462,54 @@ impl Memory for SqliteMemory {
         self.messages.push(message);
         Ok(())
     }
+
+    async fn pending_prompts(&self, delivery: &str, limit: i64) -> Result<Vec<(String, String)>> {
+        Ok(
+            pending_prompts(&self.pool, &self.session_id, delivery, limit)
+                .await?
+                .into_iter()
+                .map(|prompt| (prompt.input_id, prompt.text))
+                .collect(),
+        )
+    }
+
+    async fn promote_prompt(&mut self, input_id: &str, message: Message) -> anyhow::Result<bool> {
+        ensure_prompt_inbox(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        let marked = sqlx::query(
+            "UPDATE prompt_inbox SET promoted = 1
+             WHERE session_id = ? AND input_id = ? AND promoted = 0",
+        )
+        .bind(&self.session_id)
+        .bind(input_id)
+        .execute(&mut *tx)
+        .await?;
+        if marked.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        anyhow::ensure!(
+            matches!(&message, Message::User { content }
+                if content.iter().any(|part| matches!(part, ContentPart::Text { .. }))
+                    && content.iter().all(|part| matches!(part, ContentPart::Text { .. } | ContentPart::Reminder { .. }))),
+            "prompt promotion requires a text-only user message"
+        );
+        let inserted =
+            sqlx::query("INSERT INTO memory_messages (session_id, content) VALUES (?, ?)")
+                .bind(&self.session_id)
+                .bind(serde_json::to_string(&message)?)
+                .execute(&mut *tx)
+                .await?;
+        anyhow::ensure!(
+            inserted.rows_affected() == 1,
+            "prompt message was not inserted"
+        );
+        tx.commit().await?;
+        self.messages.push(message);
+        Ok(true)
+    }
+
     fn messages(&self) -> &[Message] {
         &self.messages
     }
@@ -1410,6 +1608,110 @@ mod tests {
     use super::*;
     use gewu_core::types::ContentPart;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    fn prompt_message(text: &str) -> Message {
+        Message::User {
+            content: vec![ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_admission_is_ordered_idempotent_and_bounded_per_session() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let first = admit_prompt(&pool, "s1", "z", "one", "next").await?;
+        let second = admit_prompt(&pool, "s1", "a", "two", "next").await?;
+        assert!(second > first);
+        for n in 2..MAX_PENDING_PROMPTS {
+            admit_prompt(&pool, "s1", &n.to_string(), "other", "steer").await?;
+        }
+        assert_eq!(admit_prompt(&pool, "s1", "z", "one", "next").await?, first);
+        for (text, delivery) in [("changed", "next"), ("one", "steer")] {
+            let err = admit_prompt(&pool, "s1", "z", text, delivery)
+                .await
+                .unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&PromptAdmissionError::Conflict));
+        }
+        let err = admit_prompt(&pool, "s1", "new", "extra", "next")
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&PromptAdmissionError::Full));
+        admit_prompt(&pool, "s2", "z", "separate", "next").await?;
+        assert_eq!(
+            pending_prompts(&pool, "s1", "next", 100).await?,
+            vec![
+                PendingPrompt {
+                    input_id: "z".into(),
+                    text: "one".into()
+                },
+                PendingPrompt {
+                    input_id: "a".into(),
+                    text: "two".into()
+                },
+            ]
+        );
+        assert_eq!(
+            pending_prompts(&pool, "s1", "steer", 1).await?[0].input_id,
+            "2"
+        );
+        assert!(pending_prompts(&pool, "s1", "next", 0).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prompt_promotion_rolls_back_on_insert_failure_and_is_not_repeated() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let id = admit_prompt(&pool, "chat", "request", "hello", "next").await?;
+        let mut memory = SqliteMemory::new(pool.clone(), "chat".into()).await?;
+        let mut other = SqliteMemory::new(pool.clone(), "other".into()).await?;
+        let mut message = prompt_message("hello");
+        if let Message::User { content } = &mut message {
+            content.push(ContentPart::Reminder {
+                text: "reminder".into(),
+            });
+        }
+        assert!(!Memory::promote_prompt(&mut other, "request", message.clone()).await?);
+        assert!(load_session(&pool, "chat").await?.is_empty());
+        sqlx::query(
+            "CREATE TRIGGER fail_prompt BEFORE INSERT ON memory_messages
+             BEGIN SELECT RAISE(ABORT, 'test insert failure'); END",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(
+            Memory::promote_prompt(&mut memory, "request", message.clone())
+                .await
+                .is_err()
+        );
+        assert!(memory.messages().is_empty());
+        assert!(load_session(&pool, "chat").await?.is_empty());
+        assert_eq!(pending_prompts(&pool, "chat", "next", 1).await?.len(), 1);
+        sqlx::query("DROP TRIGGER fail_prompt")
+            .execute(&pool)
+            .await?;
+
+        assert!(Memory::promote_prompt(&mut memory, "request", message.clone()).await?);
+        assert_eq!(memory.messages(), std::slice::from_ref(&message));
+        assert!(pending_prompts(&pool, "chat", "next", 1).await?.is_empty());
+        assert_eq!(
+            admit_prompt(&pool, "chat", "request", "hello", "next").await?,
+            id
+        );
+        let mut reopened = SqliteMemory::new(pool.clone(), "chat".into()).await?;
+        assert!(!Memory::promote_prompt(&mut reopened, "request", message.clone()).await?);
+        assert_eq!(reopened.messages(), &[message]);
+        assert_eq!(load_session(&pool, "chat").await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_inbox_only_session_discards_pending_prompts() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let id = admit_prompt(&pool, "chat", "request", "hello", "next").await?;
+        assert_eq!(delete_session(&pool, "chat").await?, 0);
+        assert!(pending_prompts(&pool, "chat", "next", 1).await?.is_empty());
+        assert!(admit_prompt(&pool, "chat", "request", "new", "next").await? > id);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn plugin_session_restores_without_chat_and_deletes_cleanly() -> Result<()> {
@@ -2140,6 +2442,33 @@ mod tests {
             .collect();
         assert_eq!(remaining, vec!["unrelated"]);
         assert!(load_session(&pool, "grandchild").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn store_id_is_minted_once_per_database() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let first = store_id(&pool).await?;
+        assert!(!first.is_empty());
+        assert_eq!(first, store_id(&pool).await?);
+
+        let other = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        assert_ne!(first, store_id(&other).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn store_id_survives_reopening_a_database_file() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("gewu-store-{}.db", uuid::Uuid::new_v4()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let pool = SqlitePoolOptions::new().connect(&url).await?;
+        let first = store_id(&pool).await?;
+        pool.close().await;
+
+        let reopened = SqlitePoolOptions::new().connect(&url).await?;
+        assert_eq!(first, store_id(&reopened).await?);
+        reopened.close().await;
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 }

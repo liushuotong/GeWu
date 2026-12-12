@@ -189,6 +189,7 @@ pub(crate) fn info_line(id: &str, model: &str, provider: &str) -> String {
         "id": id,
         "model": model,
         "provider": provider,
+        "store_id": "store-1",
     })
     .to_string()
 }

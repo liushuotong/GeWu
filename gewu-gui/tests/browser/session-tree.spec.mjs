@@ -194,14 +194,14 @@ test('an invalid saved child view falls back to its restored parent',async({page
     db.exec('PRAGMA busy_timeout = 10000');
     const owner=db.prepare('SELECT session_id FROM memory_messages LIMIT 1').get().session_id;
     db.close();
-    const endpoint=await page.evaluate(async()=>(await(await fetch('/api/config')).json()).server);
-    await page.evaluate(({endpoint,owner})=>sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`,JSON.stringify({
+    const key=await page.evaluate(async()=>(await(await fetch('/api/config')).json()).views_key);
+    await page.evaluate(({key,owner})=>sessionStorage.setItem(`gewu-open-views.v2:${key}`,JSON.stringify({
       tabs:[
         {session_id:owner,workspace:'cwd',parent_session_id:null},
         {session_id:'not-a-saved-child',workspace:'cwd',parent_session_id:owner},
       ],
       active:1,
-    })),{endpoint,owner});
+    })),{key,owner});
     await page.reload();
     await expect(page.locator('#transcript')).toContainText('Fallback parent ready');
     await expect(page.getByRole('button',{name:'Return to parent',exact:true})).toHaveCount(0);

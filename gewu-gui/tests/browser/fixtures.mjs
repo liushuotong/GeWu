@@ -135,7 +135,11 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'},...extraModels}}},
     workspaces:{other},plugins:marketplace ? {} : {[manifest.id]:{package:installed ? '' : pkg,enabled:!disabled,settings:useDemo && !installed ? {service:origin, ...(contextProvider ? {contextFixture:true} : {})} : settings}},
   }));
-  const [socket,tcp,http,gui]=await Promise.all([port(),port(),port(),port()]);
+  // The GUI port stays put across restarts; the upstream ports can move so a
+  // test can prove state follows the database rather than the endpoint.
+  const gui=await port();
+  let socket,tcp,http;
+  [socket,tcp,http]=await Promise.all([port(),port(),port()]);
   let output='';
   // A private HOME keeps ~/.gewu/plugins out of the workspace's inventory.
   const env={...process.env,HOME:temp,GEWU_GUI_TOKEN:'',GEWU_SERVE_TOKEN:'',NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost'};
@@ -196,14 +200,15 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   throw Error(`GeWu fixture could not start:\n${output}`);
   };
   try { await ready(); timing('ready', startedAt); } catch (error) { await close(); throw error; }
-  const restart=async({crash=false}={})=>{
+  const restart=async({crash=false,newUpstream=false}={})=>{
     if(crash && server.exitCode===null && server.signalCode===null) {const exited=once(server,'exit');server.kill('SIGKILL');await exited;}
     await stop();
     guiChild=undefined;
+    if (newUpstream) [socket,tcp,http]=await Promise.all([port(),port(),port()]);
     server=serve();
     await ready();
   };
-  return {url,close,restart,root,other,home:temp,start,tcp,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+  return {url,close,restart,root,other,home:temp,start,get tcp(){return tcp;},packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
 export function reply(response, text) {
