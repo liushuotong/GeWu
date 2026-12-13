@@ -349,18 +349,18 @@ test('open views follow the session store across server and GUI restarts', async
     await ask(page, 'Second conversation');
     await expect(page.locator('[data-session-tab]')).toHaveCount(2);
 
-    // The GUI and the server come back on fresh ports; only the database is
-    // the same. The open set belongs to that database, not to a port.
+    // Keep the browser origin, but change the upstream ports. The open set
+    // belongs to the database, not to a server endpoint.
     await fixture.restart({newUpstream:true});
     // Prove the set comes from the GUI's memory, not from this browser.
     await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-    const tabs = page.locator('[data-session-tab]');
-    await expect(tabs).toHaveCount(2);
-    await tabs.nth(0).click();
+    await expect(page.locator('[data-session-tab]')).toHaveCount(2);
+    // The first chat has no workspace. Configured roots can precede it in the sidebar.
+    await page.locator('[data-session-workspace-group=""] [data-session-tab]').click();
     await expect(page.locator('#transcript')).toContainText('First conversation');
-    await tabs.nth(1).click();
+    await page.locator('[data-session-workspace-group="other"] [data-session-tab]').click();
     await expect(page.locator('#transcript')).toContainText('Second conversation');
   } finally { await fixture.close(); }
 });
