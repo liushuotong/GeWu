@@ -7,7 +7,10 @@ import {closeSession, startFixture, reply} from './fixtures.mjs';
 
 function saved(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
-  try { return db.prepare('SELECT session_id,content,created_at FROM memory_messages ORDER BY id').all(); }
+  try {
+    db.exec('PRAGMA busy_timeout = 10000');
+    return db.prepare('SELECT session_id,content,created_at FROM memory_messages ORDER BY id').all();
+  }
   finally { db.close(); }
 }
 
@@ -63,6 +66,34 @@ test('Close survives reload without deleting history and reopens the same worksp
   } finally { await fixture.close(); }
 });
 
+test('closing a workspace keeps it closed across reloads until a session reopens it', async ({page}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await ask(page, 'Workspace to close');
+    const before = saved(fixture.home);
+    const other = page.locator('[data-session-workspace-group="other"]');
+    await page.locator('[data-session-workspace-menu="other"]').click();
+    await page.getByRole('menuitem', {name:'Close', exact:true}).click();
+    await expect(other).toHaveCount(0);
+    // The close is stored on the server, so a reload does not restore it.
+    await page.reload();
+    await expect(page.locator('#transcript')).toContainText('connected');
+    await expect(page.locator('[data-session-workspace-group="other"]')).toHaveCount(0);
+    await expect(page.locator('[data-session-workspace-group="cwd"]')).toHaveCount(1);
+    expect(saved(fixture.home)).toEqual(before);
+    // Reopening its conversation offers the workspace again.
+    await page.getByRole('button', {name:'Session history', exact:true}).click();
+    await page.locator(`[data-session-reopen="${before[0].session_id}"]`).click();
+    await expect(page.locator('#transcript')).toContainText('Workspace to close');
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await page.reload();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(1);
+  } finally { await fixture.close(); }
+});
+
 test('a new browser tab reopens the last window\'s tabs and workspaces', async ({page}) => {
   const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
   try {
@@ -91,12 +122,12 @@ test('this tab\'s own views win over the window snapshot', async ({page}) => {
     await page.locator('[data-session-new-workspace="other"]').click();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
     // Another window's leftover snapshot must not replace this tab's views.
-    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
-    await page.evaluate(endpoint => {
-      localStorage.setItem(`gewu-last-views.v2:${endpoint}`, JSON.stringify({
+    const key = await page.evaluate(async () => (await (await fetch('/api/config')).json()).views_key);
+    await page.evaluate(key => {
+      localStorage.setItem(`gewu-last-views.v2:${key}`, JSON.stringify({
         tabs:[{session_id:null, workspace:'cwd'}], active:0,
       }));
-    }, endpoint);
+    }, key);
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
     await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
@@ -166,6 +197,47 @@ test('reload restores the active view and a new browser tab keeps it', async ({p
       await expect(other.locator('#transcript')).toContainText('First conversation');
       await expect(other.locator('[data-session-workspace-group="cwd"] .session-row.active')).toHaveCount(1);
       await expect(other.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(0);
+    } finally { await other.close(); }
+  } finally { await fixture.close(); }
+});
+
+test('open views are shared live between windows', async ({page, context}) => {
+  const fixture = await startFixture({disabled:true, titleModel:'off', respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await ask(page, 'Shared conversation');
+    const id = saved(fixture.home).at(-1).session_id;
+    const other = await context.newPage();
+    try {
+      // A window that remembers nothing adopts the shared view.
+      await other.goto(fixture.url);
+      await expect(other.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+      await expect(other.locator('#transcript')).toContainText('Shared conversation');
+
+      // Closing it here closes it in the first window too.
+      await closeSession(other, '.session-row.active');
+      await expect(other.locator('#transcript')).not.toContainText('Shared conversation');
+      await expect(page.locator('#transcript')).not.toContainText('Shared conversation');
+
+      // Reopening from History in either window reopens it in both.
+      await expect(other.getByRole('button', {name:'Session history', exact:true})).toBeEnabled();
+      await expect(page.getByRole('button', {name:'Session history', exact:true})).toBeEnabled();
+      await other.getByRole('button', {name:'Session history', exact:true}).click();
+      await other.locator(`[data-session-reopen="${id}"]`).click();
+      await expect(other.locator('#transcript')).toContainText('Shared conversation');
+      await expect(page.locator('#transcript')).toContainText('Shared conversation');
+
+      // A blank draft belongs to one window, is not shared, and survives that
+      // window's reload even though the shared set is in charge.
+      await page.locator('[data-session-new-workspace="other"]').click();
+      await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+      await expect(other.locator('[data-session-workspace-group="other"] .session-row')).toHaveCount(0);
+      await page.reload();
+      await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+      await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+      await expect(page.locator('#transcript')).not.toContainText('Shared conversation');
+      // The shared session view plus this window's two drafts.
+      await expect(page.locator('[data-session-tab]')).toHaveCount(3);
     } finally { await other.close(); }
   } finally { await fixture.close(); }
 });
@@ -266,6 +338,33 @@ test('workspace and empty-session names persist without changing identity or add
   } finally { await fixture.close(); }
 });
 
+test('open views follow the session store across server and GUI restarts', async ({page}) => {
+  const fixture = await startFixture({disabled:true, respond:(_turn,res) => reply(res,'Normal answer')});
+  try {
+    await page.goto(fixture.url);
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    await ask(page, 'First conversation');
+    await page.locator('[data-session-new-workspace="other"]').click();
+    await expect(page.locator('[data-session-workspace-group="other"] .session-row.active')).toHaveCount(1);
+    await ask(page, 'Second conversation');
+    await expect(page.locator('[data-session-tab]')).toHaveCount(2);
+
+    // The GUI and the server come back on fresh ports; only the database is
+    // the same. The open set belongs to that database, not to a port.
+    await fixture.restart({newUpstream:true});
+    // Prove the set comes from the GUI's memory, not from this browser.
+    await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
+    await page.reload();
+    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    const tabs = page.locator('[data-session-tab]');
+    await expect(tabs).toHaveCount(2);
+    await tabs.nth(0).click();
+    await expect(page.locator('#transcript')).toContainText('First conversation');
+    await tabs.nth(1).click();
+    await expect(page.locator('#transcript')).toContainText('Second conversation');
+  } finally { await fixture.close(); }
+});
+
 test('default-model titles do not override manual rename or touch transcript and draft', async ({page}) => {
   let release;
   const fixture = await startFixture({disabled:true, titleModel:null, respond(turn,res) {
@@ -342,6 +441,7 @@ test('an unavailable default title provider keeps the opening prompt and is not 
 function seed(home, id, text, time, corrupt = false) {
   const db = new DatabaseSync(join(home, 'test.db'));
   try {
+    db.exec('PRAGMA busy_timeout = 10000');
     db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
     db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)')
       .run(id, corrupt ? 'not json' : JSON.stringify({role:'user',content:[{type:'text',text}]}), time);
@@ -351,6 +451,7 @@ function seed(home, id, text, time, corrupt = false) {
 function seedMessages(home, id, messages) {
   const db = new DatabaseSync(join(home, 'test.db'));
   try {
+    db.exec('PRAGMA busy_timeout = 10000');
     db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
     const insert = db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)');
     messages.forEach((message, index) => insert.run(id, JSON.stringify(message), 100 + index));
@@ -371,16 +472,58 @@ test('reverting a prompt that carries an attachment keeps the earlier turns', as
       ]},
     ]);
     await page.goto(fixture.url);
-    await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
+    const prompt = page.getByRole('textbox', {name:'Message', exact:true});
+    await expect(prompt).toBeEnabled();
     await expect(page.locator('.block.user')).toHaveCount(2);
 
+    // Reverting must keep any draft the composer already holds, below the
+    // message it hands back for editing.
+    await prompt.fill('Keep my draft');
     await page.locator('.block.user .message-menu-trigger').nth(1).click();
     await page.getByRole('menuitem', {name:'Revert chat', exact:true}).click();
 
     await expect(page.locator('.block.user')).toHaveCount(1);
     await expect(page.locator('#transcript')).toContainText('Keep the opening prompt');
     await expect(page.locator('#transcript')).not.toContainText('Drop the attached figure');
+    await expect(prompt).toHaveValue('Drop the attached figure\n\nKeep my draft');
   } finally { await fixture.close(); }
+});
+
+test('stopping before any output returns the prompt and queued messages to the composer', async ({page}) => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let turns = 0;
+  const fixture = await startFixture({disabled:true, async respond(_turn, res) {
+    turns++;
+    if (turns === 1) {
+      await gate;
+      // The interrupted ask may already have been aborted; do not write to
+      // a destroyed response from the fixture proxy.
+      if (!res.destroyed && !res.writableEnded) reply(res, 'Answer after release');
+      return;
+    }
+    reply(res, 'Follow-up answer');
+  }});
+  try {
+    await page.goto(fixture.url);
+    const prompt = page.getByRole('textbox', {name:'Message', exact:true});
+    await expect(page.locator('#transcript')).toContainText('connected');
+
+    await prompt.fill('Canceled prompt');
+    await prompt.press('Enter');
+    await expect(page.locator('.block.user')).toContainText('Canceled prompt');
+
+    // A second submit while the turn runs is queued until ingestion.
+    await prompt.fill('Queued prompt');
+    await prompt.press('Enter');
+    await expect(page.locator('.queue-status')).toBeVisible();
+
+    await page.getByRole('button', {name:'Interrupt', exact:true}).click();
+
+    // Both prompts come back above the empty draft, in transcript order.
+    await expect(prompt).toHaveValue('Canceled prompt\n\nQueued prompt');
+    await expect(page.locator('.block.user')).toHaveCount(0);
+  } finally { release(); await fixture.close(); }
 });
 
 test('large remembered view sets survive reload without putting state in the socket URL', async ({page}) => {
@@ -391,14 +534,14 @@ test('large remembered view sets survive reload without putting state in the soc
     seed(fixture.home, 'restore-active', 'Saved current conversation', 200);
     await page.goto(fixture.url);
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
-    await page.addInitScript(({endpoint,root}) => {
+    const key = await page.evaluate(async () => (await (await fetch('/api/config')).json()).views_key);
+    await page.addInitScript(({key,root}) => {
       if (sessionStorage.getItem('restore-regression-seeded')) return;
       sessionStorage.setItem('restore-regression-seeded','true');
-      sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`, JSON.stringify({
+      sessionStorage.setItem(`gewu-open-views.v2:${key}`, JSON.stringify({
         tabs:Array.from({length:131}, (_,i) => ({session_id:i ? null : 'restore-active',workspace:i ? `runtime:${root}` : 'cwd'})), active:0,
       }));
-    }, {endpoint,root});
+    }, {key,root});
     const connected = page.waitForEvent('websocket');
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
@@ -426,14 +569,14 @@ test('invalid restore data falls back to a usable view and replaces the poisoned
   try {
     await page.goto(fixture.url);
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
-    const endpoint = await page.evaluate(async () => (await (await fetch('/api/config')).json()).server);
-    await page.addInitScript(endpoint => {
+    const key = await page.evaluate(async () => (await (await fetch('/api/config')).json()).views_key);
+    await page.addInitScript(key => {
       if (sessionStorage.getItem('restore-regression-seeded')) return;
       sessionStorage.setItem('restore-regression-seeded','true');
-      sessionStorage.setItem(`gewu-open-views.v2:${endpoint}`, JSON.stringify({
+      sessionStorage.setItem(`gewu-open-views.v2:${key}`, JSON.stringify({
         tabs:[{session_id:null,workspace:'x'.repeat(4 * 1024 * 1024)}], active:0,
       }));
-    }, endpoint);
+    }, key);
     await page.reload();
     await expect(page.getByRole('textbox', {name:'Message', exact:true})).toBeEnabled();
     await expect(page.locator('#alerts')).toContainText('Could not restore open views');
@@ -517,7 +660,10 @@ test('restored media prompts keep their text label across reload and History reo
     const message = JSON.parse(saved(fixture.home)[0].content);
     message.content.push({type:'file',data:'aGk=',mime_type:'application/pdf'});
     const db = new DatabaseSync(join(fixture.home,'test.db'));
-    try { db.prepare('UPDATE memory_messages SET content=? WHERE session_id=?').run(JSON.stringify(message),'media-first'); }
+    try {
+      db.exec('PRAGMA busy_timeout = 10000');
+      db.prepare('UPDATE memory_messages SET content=? WHERE session_id=?').run(JSON.stringify(message),'media-first');
+    }
     finally { db.close(); }
     await page.goto(fixture.url);
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');

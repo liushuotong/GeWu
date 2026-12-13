@@ -129,6 +129,11 @@ pub enum Op {
     Steer {
         text: String,
     },
+    AdmitPrompt {
+        input_id: String,
+        text: String,
+        delivery: PromptDelivery,
+    },
     /// List the tool names available to the agent.
     ListTools,
     /// Explicitly change the active profile without replacing the conversation.
@@ -188,6 +193,12 @@ pub enum Op {
     RememberWorkspace {
         path: String,
     },
+    /// Close a workspace: keep it out of the offered list until it is
+    /// re-opened. The workspace id is carried in [`ClientRequest::workspace`].
+    ForgetWorkspace,
+    /// Offer a closed workspace again. The workspace id is carried in
+    /// [`ClientRequest::workspace`].
+    RestoreWorkspace,
     /// List persisted conversation sessions, newest first.
     ListSessions,
     /// Load one persisted session's messages. The session id is carried in
@@ -218,6 +229,22 @@ pub enum Op {
     Auth {
         token: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    Steer,
+    Queue,
+}
+
+impl PromptDelivery {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Queue => "queue",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,12 +412,15 @@ impl Serialize for ClientRequest {
                     | Op::BrowseWorkspace { .. }
                     | Op::AddWorkspace { .. }
                     | Op::RememberWorkspace { .. }
+                    | Op::ForgetWorkspace
+                    | Op::RestoreWorkspace
                     | Op::RenameSession { .. }
                     | Op::RenameWorkspace { .. }
             )) as usize
             + self.agent.is_some() as usize
             + self.workspace.is_some() as usize
             + (!self.attachments.is_empty()) as usize
+            + 3 * matches!(self.op, Op::AdmitPrompt { .. }) as usize
             + matches!(
                 self.op,
                 Op::Ask { .. }
@@ -482,6 +512,8 @@ impl Serialize for ClientRequest {
                 map.serialize_entry("op", "remember_workspace")?;
                 map.serialize_entry("path", path)?;
             }
+            Op::ForgetWorkspace => map.serialize_entry("op", "forget_workspace")?,
+            Op::RestoreWorkspace => map.serialize_entry("op", "restore_workspace")?,
             Op::Ask { prompt, tools } => {
                 map.serialize_entry("op", "ask")?;
                 map.serialize_entry("prompt", prompt)?;
@@ -536,6 +568,16 @@ impl Serialize for ClientRequest {
             Op::Steer { text } => {
                 map.serialize_entry("op", "steer")?;
                 map.serialize_entry("text", text)?;
+            }
+            Op::AdmitPrompt {
+                input_id,
+                text,
+                delivery,
+            } => {
+                map.serialize_entry("op", "admit_prompt")?;
+                map.serialize_entry("input_id", input_id)?;
+                map.serialize_entry("text", text)?;
+                map.serialize_entry("delivery", delivery)?;
             }
             Op::SubscribeSession => map.serialize_entry("op", "subscribe_session")?,
             Op::ListTools => map.serialize_entry("op", "list_tools")?,
@@ -646,6 +688,14 @@ impl ClientRequest {
     pub fn remember_workspace(id: impl Into<Value>, path: impl Into<String>) -> Self {
         Self::simple(id, Op::RememberWorkspace { path: path.into() })
     }
+    /// Close a workspace so the picker stops offering it.
+    pub fn forget_workspace(id: impl Into<Value>, workspace: impl Into<String>) -> Self {
+        Self::simple(id, Op::ForgetWorkspace).with_workspace(workspace)
+    }
+    /// Offer a closed workspace again.
+    pub fn restore_workspace(id: impl Into<Value>, workspace: impl Into<String>) -> Self {
+        Self::simple(id, Op::RestoreWorkspace).with_workspace(workspace)
+    }
     /// Build an `ask` request.
     pub fn ask(id: impl Into<Value>, prompt: impl Into<String>) -> Self {
         Self {
@@ -738,6 +788,24 @@ impl ClientRequest {
     /// Build a `steer` request: inject `text` into the running ask.
     pub fn steer(id: impl Into<Value>, text: impl Into<String>) -> Self {
         Self::simple(id, Op::Steer { text: text.into() })
+    }
+
+    pub fn admit_prompt(
+        id: impl Into<Value>,
+        session_id: impl Into<String>,
+        input_id: impl Into<String>,
+        text: impl Into<String>,
+        delivery: PromptDelivery,
+    ) -> Self {
+        Self::simple(
+            id,
+            Op::AdmitPrompt {
+                input_id: input_id.into(),
+                text: text.into(),
+                delivery,
+            },
+        )
+        .with_session(session_id)
     }
 
     pub fn subscribe_session(id: impl Into<Value>, session_id: impl Into<String>) -> Self {
@@ -1143,6 +1211,18 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                 .ok_or_else(|| RequestError::Invalid("remember_workspace requires path".into()))?
                 .to_string(),
         },
+        "forget_workspace" | "restore_workspace" => {
+            if obj.get("workspace").and_then(Value::as_str).is_none() {
+                return Err(RequestError::Invalid(format!(
+                    "{op_str} requires workspace"
+                )));
+            }
+            if op_str == "forget_workspace" {
+                Op::ForgetWorkspace
+            } else {
+                Op::RestoreWorkspace
+            }
+        }
         "ask" => {
             let prompt = obj
                 .get("prompt")
@@ -1196,6 +1276,28 @@ pub fn parse_request(line: &str) -> Result<ClientRequest, RequestError> {
                     RequestError::Invalid("op 'steer' requires a 'text' string".to_string())
                 })?
                 .to_string(),
+        },
+        "admit_prompt" => Op::AdmitPrompt {
+            input_id: obj
+                .get("input_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    RequestError::Invalid("op 'admit_prompt' requires an 'input_id' string".into())
+                })?
+                .into(),
+            text: obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    RequestError::Invalid("op 'admit_prompt' requires a 'text' string".into())
+                })?
+                .into(),
+            delivery: serde_json::from_value(obj.get("delivery").cloned().unwrap_or_default())
+                .map_err(|_| {
+                    RequestError::Invalid(
+                        "op 'admit_prompt' requires 'delivery' to be 'steer' or 'queue'".into(),
+                    )
+                })?,
         },
         "bash_detach" => Op::BashDetach {
             invocation_id: obj
@@ -1422,6 +1524,15 @@ pub struct SessionSummary {
     /// Bounded opening-text label for clients that load transcripts lazily.
     #[serde(default)]
     pub first_prompt: Option<String>,
+    /// The session's model selector (`endpoint/model`), when the sending
+    /// server tracks it. Lets a client restore the model before the first
+    /// session snapshot. Absent/`None` from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The session's explicit reasoning effort; absent means the model's
+    /// configured default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// Whether stored subagent sessions were spawned by this conversation.
     #[serde(default)]
     pub has_children: bool,
@@ -1678,6 +1789,10 @@ pub enum ServerMessage {
         session_id: String,
         agent: String,
         tools: Vec<String>,
+        /// True when the switch was accepted during a running turn and
+        /// applies when it ends, rather than having taken effect already.
+        #[serde(default)]
+        pending: bool,
     },
     /// Reply to a `switch_model` request: the session now runs the model.
     ModelSwitched {
@@ -1693,6 +1808,10 @@ pub enum ServerMessage {
         /// means the new model's configured default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
+        /// True when the switch was accepted during a running turn and
+        /// applies when it ends, rather than having taken effect already.
+        #[serde(default)]
+        pending: bool,
     },
     /// Reply to a `switch_reasoning_effort` request.
     ReasoningEffortSwitched {
@@ -1703,6 +1822,10 @@ pub enum ServerMessage {
         /// The session's explicit effort; `None` means the model default, and
         /// [`PROVIDER_DEFAULT_EFFORT`] means the provider's own default.
         effort: Option<String>,
+        /// True when the switch was accepted during a running turn and
+        /// applies when it ends, rather than having taken effect already.
+        #[serde(default)]
+        pending: bool,
     },
     /// Reply after changing the session's active filesystem root.
     WorkspaceSwitched {
@@ -1725,6 +1848,16 @@ pub enum ServerMessage {
     },
     /// A directory was recorded for the workspace picker.
     WorkspaceRemembered {
+        id: Value,
+        workspace: WorkspaceSummary,
+    },
+    /// A workspace was closed and is no longer offered.
+    WorkspaceForgotten {
+        id: Value,
+        workspace: String,
+    },
+    /// A closed workspace is offered again.
+    WorkspaceRestored {
         id: Value,
         workspace: WorkspaceSummary,
     },
@@ -1792,6 +1925,13 @@ pub enum ServerMessage {
         /// The injected text.
         text: String,
     },
+    PromptAdmitted {
+        id: Value,
+        session_id: String,
+        input_id: String,
+        admit_order: i64,
+        delivery: PromptDelivery,
+    },
     /// Reply to a `question_reply`/`question_reject` request.
     QuestionReplied {
         /// Echo of the client request id.
@@ -1835,6 +1975,11 @@ pub enum ServerMessage {
         /// session has been attached.
         #[serde(default = "default_workspace_id")]
         active_workspace: String,
+        /// Stable identity of the server's session store, minted once per
+        /// database; empty when talking to an older server. Clients that
+        /// remember per-store state key it by this value.
+        #[serde(default)]
+        store_id: String,
     },
     /// Reply to a `usage` request: the session's context usage.
     Usage {
@@ -1991,6 +2136,8 @@ impl ServerMessage {
             ServerMessage::Directories { .. } => "directories",
             ServerMessage::WorkspaceAdded { .. } => "workspace_added",
             ServerMessage::WorkspaceRemembered { .. } => "workspace_remembered",
+            ServerMessage::WorkspaceForgotten { .. } => "workspace_forgotten",
+            ServerMessage::WorkspaceRestored { .. } => "workspace_restored",
             ServerMessage::Ready { .. } => "ready",
             ServerMessage::Event { .. } => "event",
             ServerMessage::WorkflowProgress { .. } => "workflow_progress",
@@ -2000,6 +2147,7 @@ impl ServerMessage {
             ServerMessage::Result { .. } => "result",
             ServerMessage::Interrupted { .. } => "interrupted",
             ServerMessage::Steered { .. } => "steered",
+            ServerMessage::PromptAdmitted { .. } => "prompt_admitted",
             ServerMessage::QuestionReplied { .. } => "question_replied",
             ServerMessage::Error { .. } => "error",
             ServerMessage::WorkflowDraft { .. } => "workflow_draft",
@@ -2044,6 +2192,8 @@ impl ServerMessage {
             ServerMessage::Directories { id, .. } => Some(id),
             ServerMessage::WorkspaceAdded { id, .. } => Some(id),
             ServerMessage::WorkspaceRemembered { id, .. } => Some(id),
+            ServerMessage::WorkspaceForgotten { id, .. }
+            | ServerMessage::WorkspaceRestored { id, .. } => Some(id),
             ServerMessage::Ready { id, .. }
             | ServerMessage::WorkflowDraft { id, .. }
             | ServerMessage::Settings { id, .. }
@@ -2067,6 +2217,7 @@ impl ServerMessage {
             | ServerMessage::Deleted { id, .. } => Some(id),
             ServerMessage::Interrupted { id, .. } | ServerMessage::Error { id, .. } => id.as_ref(),
             ServerMessage::Steered { id, .. } => Some(id),
+            ServerMessage::PromptAdmitted { id, .. } => Some(id),
             ServerMessage::QuestionReplied { id, .. } => Some(id),
             ServerMessage::Event { .. }
             | ServerMessage::BashCompleted { .. }
@@ -2234,6 +2385,63 @@ mod tests {
     }
 
     #[test]
+    fn admit_prompt_request_and_reply_round_trip() {
+        for (delivery, wire_delivery) in [
+            (PromptDelivery::Steer, "steer"),
+            (PromptDelivery::Queue, "queue"),
+        ] {
+            assert_eq!(delivery.as_str(), wire_delivery);
+            let request = ClientRequest::admit_prompt(9, "s", "input", "focus on tests", delivery);
+            let wire = serde_json::json!({
+                "id": 9, "op": "admit_prompt", "session_id": "s", "input_id": "input",
+                "text": "focus on tests", "delivery": wire_delivery,
+            });
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            assert_eq!(parse_request(&wire.to_string()).unwrap(), request);
+
+            let reply = ServerMessage::PromptAdmitted {
+                id: 9.into(),
+                session_id: "s".into(),
+                input_id: "input".into(),
+                admit_order: 4,
+                delivery,
+            };
+            let wire = serde_json::json!({
+                "id": 9, "type": "prompt_admitted", "session_id": "s", "input_id": "input",
+                "admit_order": 4, "delivery": wire_delivery,
+            });
+            assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ServerMessage>(wire).unwrap(),
+                reply
+            );
+            assert_eq!(reply.kind(), "prompt_admitted");
+            assert_eq!(reply.correlation_id(), Some(&9.into()));
+            assert_eq!(reply.is_ask_terminal(), None);
+        }
+    }
+
+    #[test]
+    fn admit_prompt_rejects_missing_or_invalid_payload_fields() {
+        let wire = serde_json::json!({
+            "id": 9, "op": "admit_prompt", "session_id": "s", "input_id": "input",
+            "text": "focus on tests", "delivery": "queue",
+        });
+        for field in ["input_id", "text", "delivery"] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(parse_request(&missing.to_string()).is_err());
+
+            let mut invalid = wire.clone();
+            invalid[field] = 42.into();
+            assert!(parse_request(&invalid.to_string()).is_err());
+        }
+        let mut unknown = wire;
+        unknown["delivery"] = "immediate".into();
+        assert!(parse_request(&unknown.to_string()).is_err());
+    }
+
+    #[test]
     fn workflow_progress_round_trip() {
         let progress = ServerMessage::WorkflowProgress {
             session_id: "s".into(),
@@ -2281,6 +2489,7 @@ mod tests {
             session_id: "s".into(),
             agent: "plan".into(),
             tools: vec![],
+            pending: true,
         };
         assert_eq!(reply.kind(), "agent_switched");
         assert_eq!(reply.correlation_id(), Some(&Value::from(7)));
@@ -2288,6 +2497,7 @@ mod tests {
             serde_json::from_str::<ServerMessage>(&reply.to_line()).unwrap(),
             reply
         );
+        assert!(reply.to_line().contains("\"pending\":true"));
     }
 
     #[test]
@@ -2305,6 +2515,7 @@ mod tests {
             model: "west/coding".into(),
             label: "deepseek-reasoner".into(),
             reasoning_effort: None,
+            pending: false,
         };
         assert_eq!(reply.kind(), "model_switched");
         assert_eq!(reply.correlation_id(), Some(&Value::from(7)));
@@ -2372,6 +2583,7 @@ mod tests {
             id: 7.into(),
             session_id: "s".into(),
             effort: Some("high".into()),
+            pending: true,
         };
         assert_eq!(reply.kind(), "reasoning_effort_switched");
         assert_eq!(reply.correlation_id(), Some(&Value::from(7)));
@@ -2595,6 +2807,7 @@ mod tests {
             working_directory: "/tmp/proj".into(),
             workspaces: vec![],
             active_workspace: "cwd".into(),
+            store_id: "store-1".into(),
         };
         assert_eq!(info.kind(), "info");
         assert!(info.correlation_id().is_some());
@@ -2693,6 +2906,8 @@ mod tests {
         assert_eq!(legacy.agent, "build");
         assert_eq!(legacy.updated_at_ms, None);
         assert_eq!(legacy.title, None);
+        assert_eq!(legacy.model, None);
+        assert_eq!(legacy.reasoning_effort, None);
         assert!(!legacy.has_children);
         let summary = SessionSummary {
             agent: "build".into(),
@@ -2704,6 +2919,8 @@ mod tests {
             title: Some("Saved name".into()),
             workspace: Some("cwd".into()),
             first_prompt: Some("Opening prompt".into()),
+            model: Some("west/coding".into()),
+            reasoning_effort: Some("high".into()),
             has_children: true,
         };
         let sessions = ServerMessage::Sessions {
@@ -3031,6 +3248,23 @@ mod tests {
             ClientRequest::remember_workspace("c", "/tmp/other").to_line(),
             r#"{"id":"c","op":"remember_workspace","path":"/tmp/other"}"#
         );
+        let forget =
+            parse_request(r#"{"id":"d","op":"forget_workspace","workspace":"runtime:/tmp"}"#)
+                .unwrap();
+        assert_eq!(forget.op, Op::ForgetWorkspace);
+        assert_eq!(forget.workspace.as_deref(), Some("runtime:/tmp"));
+        assert_eq!(
+            ClientRequest::forget_workspace("d", "runtime:/tmp").to_line(),
+            r#"{"id":"d","op":"forget_workspace","workspace":"runtime:/tmp"}"#
+        );
+        let restore =
+            parse_request(r#"{"id":"e","op":"restore_workspace","workspace":"cwd"}"#).unwrap();
+        assert_eq!(restore.op, Op::RestoreWorkspace);
+        assert_eq!(
+            ClientRequest::restore_workspace("e", "cwd").to_line(),
+            r#"{"id":"e","op":"restore_workspace","workspace":"cwd"}"#
+        );
+        assert!(parse_request(r#"{"id":"f","op":"forget_workspace"}"#).is_err());
     }
 
     #[test]
@@ -3048,6 +3282,18 @@ mod tests {
                 assert!(workspaces.is_empty());
                 assert_eq!(active_workspace, "cwd");
             }
+            other => panic!("expected info, got {}", other.kind()),
+        }
+    }
+
+    #[test]
+    fn info_without_a_store_id_is_backward_compatible() {
+        let legacy: ServerMessage = serde_json::from_str(
+            r#"{"type":"info","id":1,"model":"m","provider":"p","working_directory":"/tmp"}"#,
+        )
+        .unwrap();
+        match legacy {
+            ServerMessage::Info { store_id, .. } => assert!(store_id.is_empty()),
             other => panic!("expected info, got {}", other.kind()),
         }
     }
@@ -3105,6 +3351,30 @@ mod tests {
         let decoded: ServerMessage =
             serde_json::from_str(&serde_json::to_string(&remembered).unwrap()).unwrap();
         assert_eq!(decoded, remembered);
+
+        let forgotten = ServerMessage::WorkspaceForgotten {
+            id: Value::from(8),
+            workspace: "runtime:/work/other".into(),
+        };
+        assert_eq!(forgotten.kind(), "workspace_forgotten");
+        assert_eq!(forgotten.correlation_id(), Some(&Value::from(8)));
+        let decoded: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&forgotten).unwrap()).unwrap();
+        assert_eq!(decoded, forgotten);
+
+        let restored = ServerMessage::WorkspaceRestored {
+            id: Value::from(9),
+            workspace: WorkspaceSummary {
+                id: "runtime:/work/other".into(),
+                path: "/work/other".into(),
+                name: None,
+            },
+        };
+        assert_eq!(restored.kind(), "workspace_restored");
+        assert_eq!(restored.correlation_id(), Some(&Value::from(9)));
+        let decoded: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+        assert_eq!(decoded, restored);
 
         let dirs = ServerMessage::Directories {
             id: Value::from(6),

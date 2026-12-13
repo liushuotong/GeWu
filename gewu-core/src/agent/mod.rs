@@ -396,13 +396,22 @@ impl Agent {
         inbox: Steering,
     ) -> impl Stream<Item = Result<AgentEvent>> + 'a {
         async_stream::try_stream! {
+            if self.max_turns == Some(0) {
+                yield AgentEvent::Error { error: "Max turns reached without final answer.".to_string() };
+                return;
+            }
             if self.memory.messages().is_empty() && !self.system_prompt.is_empty() {
                 self.memory.add_message(Message::System { content: self.system_prompt.clone() }).await;
             }
 
             // Messages steered while the agent was idle join the transcript
             // ahead of this run's own prompt, preserving send order.
-            for event in self.ingest_steered(&inbox).await? {
+            let mut initial_events = self.ingest_steered(&inbox).await?;
+            initial_events.extend(self.ingest_durable(&inbox, "steer", i64::MAX).await?);
+            if initial_events.is_empty() && user_message.is_none() && media.is_empty() {
+                initial_events = self.ingest_durable(&inbox, "queue", 1).await?;
+            }
+            for event in initial_events {
                 yield event;
             }
 
@@ -437,6 +446,10 @@ impl Agent {
             })));
 
             loop {
+                if self.max_turns.is_some_and(|max| turn >= max) {
+                    yield AgentEvent::Error { error: "Max turns reached without final answer.".to_string() };
+                    break;
+                }
                 // Inject messages steered mid-run before the context
                 // estimate so they count toward compaction. This point is
                 // the only safe spot: all tool results of the previous
@@ -446,11 +459,11 @@ impl Agent {
                     yield event;
                 }
 
-                if let Some(max) = self.max_turns
-                    && turn >= max {
-                        yield AgentEvent::Error { error: "Max turns reached without final answer.".to_string() };
-                        break;
+                if turn != 0 {
+                    for event in self.ingest_durable(&inbox, "steer", i64::MAX).await? {
+                        yield event;
                     }
+                }
                 turn += 1;
 
                 let mut snapshot = crate::traits::InferenceContext::default();
@@ -639,7 +652,11 @@ impl Agent {
                     tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls.clone()) },
                 }).await;
 
-                let turn_disposition = classify_turn(&tool_calls, inbox.is_pending());
+                let steering_pending = tool_calls.is_empty()
+                    && (inbox.is_pending()
+                        || (self.max_turns.is_none_or(|max| turn < max)
+                            && !self.lookup_durable(&inbox, "steer", 1).await?.is_empty()));
+                let turn_disposition = classify_turn(&tool_calls, steering_pending);
                 if turn_disposition != TurnDisposition::Tools {
                     // A steer arriving while the model streams its final
                     // answer must still be answered in this run: continue
@@ -879,6 +896,65 @@ impl Agent {
             }
         }
         Ok(events)
+    }
+
+    async fn lookup_durable(
+        &self,
+        inbox: &Steering,
+        delivery: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        if !inbox.durable_ready() {
+            return Ok(Vec::new());
+        }
+        let prompts = self
+            .memory
+            .pending_prompts(delivery, limit)
+            .await
+            .map_err(|error| Self::durable_delivery_failed(inbox, error))?;
+        Ok(if inbox.durable_ready() {
+            prompts
+        } else {
+            Vec::new()
+        })
+    }
+
+    async fn ingest_durable(
+        &mut self,
+        inbox: &Steering,
+        delivery: &str,
+        limit: i64,
+    ) -> Result<Vec<AgentEvent>> {
+        let mut events = Vec::new();
+        for (id, text) in self.lookup_durable(inbox, delivery, limit).await? {
+            if !inbox.begin_durable_promotion() {
+                break;
+            }
+            let mut reminder = self.reminder.clone();
+            reminder.on_user_turn();
+            let mut message = Message::User {
+                content: vec![ContentPart::Text { text: text.clone() }],
+            };
+            reminder.apply_to(&mut message);
+            if self
+                .memory
+                .promote_prompt(&id, message)
+                .await
+                .map_err(|error| Self::durable_delivery_failed(inbox, error))?
+            {
+                self.reminder = reminder;
+                events.push(AgentEvent::Steered { text });
+            }
+        }
+        Ok(events)
+    }
+
+    fn durable_delivery_failed(inbox: &Steering, error: anyhow::Error) -> anyhow::Error {
+        inbox.pause();
+        anyhow::anyhow!(
+            "input_delivery_failed: {}",
+            crate::redaction::redact_text(&error.to_string())
+        )
     }
 
     /// The tools this agent can call.

@@ -6,10 +6,11 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use gewu_chat_ui::transcript::{ExpansionKind, TranscriptExpansion};
 use gewu_client::session::{Block, Phase, SessionModel};
 use gewu_protocol::{ChildSnapshot, Message, ServerMessage, SubagentSummary, TokenUsage};
 
-use crate::protocol::TabInfo;
+use crate::protocol::{OpenView, TabInfo};
 use crate::workflow::WfSnapshot;
 
 /// Safety cap for tab labels sent to the GUI. The sidebar ellipsizes labels
@@ -46,10 +47,17 @@ pub struct Tab {
     /// Server model name, shown in the status line.
     pub model_label: Option<String>,
     /// The tab's model selector (`endpoint/model`) into the server's model
-    /// catalog; `None` until a snapshot reveals it (means "server default").
+    /// catalog; `None` means "server default". Restored tabs seed it from the
+    /// stored session summary, and a snapshot refreshes it.
     pub model_selector: Option<String>,
     /// The tab's explicit reasoning effort; `None` uses the model default.
     pub reasoning_effort: Option<String>,
+    /// A model, effort, or mode switch accepted during the running turn and
+    /// applied when it ends.
+    pub pending_selection: bool,
+    /// A turn finished while another view was active. The sidebar shows a
+    /// static "finished" dot until the session is opened.
+    pub completed: bool,
     /// Context usage `(used tokens, context limit)`.
     pub context: Option<(u64, u64)>,
     /// Whether `context.0` is anchored to a provider-reported prompt size
@@ -58,18 +66,18 @@ pub struct Tab {
     /// Provider-reported token accounting accumulated across the session,
     /// from which the status line derives the cache hit rate.
     pub cache: Option<TokenUsage>,
-    /// Tool runs the user expanded (keyed by the run's first block index).
-    pub expanded_groups: HashSet<usize>,
-    /// Workflow tool runs the user collapsed; workflow runs default to
-    /// expanded, so collapse is the explicit state worth remembering.
-    pub collapsed_groups: HashSet<usize>,
-    /// Tool calls whose full output the user expanded (block index).
-    pub expanded_outputs: HashSet<usize>,
-    /// Thought blocks whose reasoning text the user expanded (block index).
-    pub expanded_thoughts: HashSet<usize>,
+    /// Which thoughts, tool outputs, and tool runs the user opened, keyed by
+    /// block key so a rebuilt transcript lands on the same cards.
+    pub expansion: TranscriptExpansion,
     /// Steered messages displayed at submit time and not yet confirmed by
     /// the agent's `steered` event: `(text, block index)` in submit order.
     pub pending_steers: Vec<(String, usize)>,
+    /// The next authoritative snapshot may omit a prompt the server dropped
+    /// (interrupt or failed turn); recover it into the composer once.
+    pub recovery_expected: bool,
+    /// Block indices of pending steers already restored from the terminal
+    /// event, so the following snapshot does not restore them twice.
+    pub recovered_steer_blocks: Vec<usize>,
     /// Latest live workflow-run state pushed by the server, keyed by run_id.
     /// Survives transcript rebuilds so cards keep their graphs.
     pub workflows: BTreeMap<String, WfSnapshot>,
@@ -83,6 +91,8 @@ pub struct Tab {
     pub title: Option<String>,
     pub pending_prompt: Option<String>,
     pub pending_history: bool,
+    /// A draft: no conversation yet, so other browsers do not open it.
+    pub local: bool,
 }
 
 /// Storage cursors and public replay for one view, not a second conversation model.
@@ -120,14 +130,15 @@ impl Tab {
             model_label: None,
             model_selector: None,
             reasoning_effort: None,
+            pending_selection: false,
+            completed: false,
             context: None,
             measured: false,
             cache: None,
-            expanded_groups: HashSet::new(),
-            collapsed_groups: HashSet::new(),
-            expanded_outputs: HashSet::new(),
-            expanded_thoughts: HashSet::new(),
+            expansion: TranscriptExpansion::default(),
             pending_steers: Vec::new(),
+            recovery_expected: false,
+            recovered_steer_blocks: Vec::new(),
             workflows: BTreeMap::new(),
             bash_jobs: BTreeMap::new(),
             transcript_start: 0,
@@ -136,6 +147,7 @@ impl Tab {
             title: None,
             pending_prompt: None,
             pending_history: false,
+            local: false,
         }
     }
 
@@ -194,6 +206,24 @@ impl Tab {
             .get(index)
             .cloned()
             .unwrap_or_else(|| format!("block:{index}"))
+    }
+
+    /// Flip one thought, output, or tool run, addressed by block index.
+    /// A run is toggled at its first block, whatever member was clicked.
+    pub fn toggle_expansion(&mut self, kind: ExpansionKind, index: usize) {
+        let mut index = index.min(self.model.blocks.len().saturating_sub(1));
+        if kind == ExpansionKind::Group {
+            while index > 0
+                && crate::view::same_tool_run(
+                    &self.model.blocks[index - 1],
+                    &self.model.blocks[index],
+                )
+            {
+                index -= 1;
+            }
+        }
+        let key = self.block_key(index);
+        self.expansion.toggle(kind, &key);
     }
 
     pub fn record_child_keys(&mut self, before: usize, source: &str) {
@@ -307,16 +337,6 @@ impl Tab {
 
     pub fn rebuild_child(&mut self) {
         let first = self.block_key(self.transcript_start);
-        let expanded: Vec<_> = self
-            .expanded_outputs
-            .iter()
-            .map(|&i| self.block_key(i))
-            .collect();
-        let groups: Vec<_> = self
-            .expanded_groups
-            .iter()
-            .map(|&i| self.block_key(i))
-            .collect();
         let Some(history) = &self.child else { return };
         let mut model = SessionModel::new();
         model.set_session(self.model.session_id.clone());
@@ -369,20 +389,10 @@ impl Tab {
         model.phase = self.model.phase;
         self.model = model;
         self.block_keys = keys;
-        self.expanded_outputs = (0..self.model.blocks.len())
-            .filter(|&i| expanded.contains(&self.block_key(i)))
+        let effective: Vec<String> = (0..self.model.blocks.len())
+            .map(|i| self.block_key(i))
             .collect();
-        self.expanded_groups = (0..self.model.blocks.len())
-            .filter(|&i| groups.contains(&self.block_key(i)))
-            .map(|mut i| {
-                while i > 0
-                    && crate::view::same_tool_run(&self.model.blocks[i - 1], &self.model.blocks[i])
-                {
-                    i -= 1;
-                }
-                i
-            })
-            .collect();
+        self.expansion.regroup(&effective, &self.model.blocks);
         self.transcript_start = (0..self.model.blocks.len())
             .find(|&i| self.block_key(i) == first)
             .unwrap_or(0);
@@ -398,6 +408,21 @@ impl Tab {
             self.model.blocks.len(),
             TRANSCRIPT_WINDOW_BLOCKS,
         );
+    }
+
+    /// This tab as other browsers see it. A tab without a session yet is a
+    /// draft in this window only, so it has no shared identity.
+    pub fn open_view(&self) -> Option<OpenView> {
+        if self.local {
+            return None;
+        }
+        let session_id = self.model.session_id.clone()?;
+        Some(OpenView {
+            session_id: Some(session_id),
+            workspace: self.workspace.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            local: false,
+        })
     }
 
     /// Move the rendered window back one page. Returns the newly revealed
@@ -458,7 +483,9 @@ impl Tab {
             child_available: self.child_available(),
             task_profile: self.parent_session_id.as_ref().map(|_| self.agent.clone()),
             running_jobs: self.running_jobs(),
+            completed: self.completed,
             updated_at_ms: self.updated_at_ms,
+            local: self.local,
         }
     }
 }
@@ -506,7 +533,10 @@ impl Workspace {
     /// Append an empty tab and focus it.
     pub fn open_blank(&mut self) -> u64 {
         let id = self.alloc_id();
-        self.tabs.push(Tab::new(id));
+        let mut tab = Tab::new(id);
+        // A blank view has nothing to share until the user writes a prompt.
+        tab.local = true;
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         id
     }
@@ -522,8 +552,12 @@ impl Workspace {
     pub fn open_pending(&mut self, summary: &gewu_protocol::SessionSummary) -> u64 {
         let id = self.open_blank_in_workspace(summary.workspace.as_deref().unwrap_or("cwd"));
         let tab = self.tab_mut(id).expect("just added");
+        // A stored session is a view other windows may open too.
+        tab.local = false;
         tab.model.set_session(Some(summary.session_id.clone()));
         tab.agent = summary.agent.clone();
+        tab.model_selector = summary.model.clone();
+        tab.reasoning_effort = summary.reasoning_effort.clone();
         tab.title = summary.title.clone();
         tab.pending_prompt = summary.first_prompt.clone();
         tab.updated_at_ms = summary.updated_at_ms.unwrap_or(0);
@@ -580,6 +614,9 @@ impl Workspace {
     pub fn switch_to_id(&mut self, id: u64) -> bool {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             self.active = pos;
+            // Opening the session acknowledges a completion the reader has
+            // now seen.
+            self.tabs[pos].completed = false;
             true
         } else {
             false
@@ -588,6 +625,43 @@ impl Workspace {
 
     pub fn infos(&self) -> Vec<TabInfo> {
         self.tabs.iter().map(Tab::info).collect()
+    }
+
+    /// The open views other browsers should see, in tab order.
+    pub fn open_views(&self) -> Vec<OpenView> {
+        self.tabs.iter().filter_map(Tab::open_view).collect()
+    }
+
+    /// Order this window's shared views the way the server lists them. Local
+    /// views keep the slots they already occupy. The focused tab stays
+    /// focused.
+    pub fn align_views(&mut self, order: &[OpenView]) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let active = self.active_id();
+        let mut slots: Vec<Option<Tab>> = (0..self.tabs.len()).map(|_| None).collect();
+        let mut shared: Vec<(usize, usize, Tab)> = Vec::new();
+        for (slot, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+            match tab
+                .open_view()
+                .and_then(|view| order.iter().position(|other| other.matches(&view)))
+            {
+                Some(rank) => shared.push((rank, slot, tab)),
+                None => slots[slot] = Some(tab),
+            }
+        }
+        let free: Vec<usize> = (0..slots.len())
+            .filter(|slot| slots[*slot].is_none())
+            .collect();
+        shared.sort_by_key(|(rank, _, _)| *rank);
+        for ((_, _, tab), slot) in shared.into_iter().zip(free) {
+            slots[slot] = Some(tab);
+        }
+        self.tabs = slots.into_iter().flatten().collect();
+        if let Some(position) = self.tabs.iter().position(|tab| tab.id == active) {
+            self.active = position;
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -651,6 +725,38 @@ pub fn short_id(session_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_views_skip_drafts_and_align_to_the_shared_order() {
+        let mut workspace = Workspace::new();
+        let draft = workspace.open_blank_in_workspace("cwd");
+        let first = workspace.open_blank_in_workspace("cwd");
+        let second = workspace.open_blank_in_workspace("other");
+        for (id, session) in [(draft, "draft"), (first, "a"), (second, "b")] {
+            let tab = workspace.tab_mut(id).expect("open");
+            tab.model.set_session(Some(session.into()));
+        }
+        // The draft has a session too, but it stays in this window.
+        workspace.tab_mut(draft).expect("draft").local = true;
+        for id in [first, second] {
+            workspace.tab_mut(id).expect("open").local = false;
+        }
+
+        let views = workspace.open_views();
+        assert_eq!(views.len(), 2, "a draft has no shared identity");
+        assert_eq!(views[0].session_id.as_deref(), Some("a"));
+        assert_eq!(views[1].workspace, "other");
+
+        workspace.switch_to_id(first);
+        let shared = vec![views[1].clone(), views[0].clone()];
+        workspace.align_views(&shared);
+        assert_eq!(
+            workspace.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![draft, second, first],
+            "shared views follow the server order in their own slots"
+        );
+        assert_eq!(workspace.active_id(), first, "focus survives reordering");
+    }
 
     fn child_snapshot(
         ids: Vec<i64>,
@@ -801,7 +907,7 @@ mod tests {
             false,
         )
         .unwrap();
-        tab.expanded_outputs.insert(0);
+        tab.toggle_expansion(ExpansionKind::Output, 0);
         let call:Message=serde_json::from_value(serde_json::json!({"role":"assistant","content":null,"reasoning":null,"replay":null,"tool_calls":[{"id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}}]})).unwrap();
         tab.child_page(
             0,
@@ -812,7 +918,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tab.model.blocks.len(), 1);
-        assert!(tab.expanded_outputs.contains(&0));
+        assert!(tab.expansion.output_open(&tab.block_key(0)));
         assert_eq!(tab.block_key(0), "tool:inv");
     }
 
@@ -834,14 +940,16 @@ mod tests {
             false,
         )
         .unwrap();
-        tab.expanded_groups.insert(0);
-        tab.expanded_outputs.insert(1);
+        tab.toggle_expansion(ExpansionKind::Group, 0);
+        tab.toggle_expansion(ExpansionKind::Output, 1);
         tab.child_page(0,"period",4,3,Ok(serde_json::json!({
             "message_ids":[1,2],"messages":[tool("standalone","skill"),tool("first","read_file")],
             "next_cursor":null
         }))).unwrap();
-        assert_eq!(tab.expanded_groups, HashSet::from([1]));
-        assert_eq!(tab.expanded_outputs, HashSet::from([3]));
+        assert!(tab.expansion.group_open(&tab.block_key(1), false));
+        assert!(tab.expansion.output_open(&tab.block_key(3)));
+        assert!(!tab.expansion.group_open(&tab.block_key(0), false));
+        assert!(!tab.expansion.output_open(&tab.block_key(1)));
         assert_eq!(tab.block_key(1), "tool:first");
         assert_eq!(tab.block_key(3), "tool:third");
     }
@@ -987,12 +1095,16 @@ mod tests {
             message_count: 1,
             updated_at: "200".into(),
             updated_at_ms: Some(200_000),
+            model: Some("west/coding".into()),
+            reasoning_effort: Some("high".into()),
             has_children: true,
         });
         let tab = ws.tab(id).unwrap();
         assert_eq!(tab.model.session_id.as_deref(), Some("abcdef123456"));
         assert_eq!(tab.workspace, "project");
         assert_eq!(tab.agent, "plan");
+        assert_eq!(tab.model_selector.as_deref(), Some("west/coding"));
+        assert_eq!(tab.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(tab.updated_at_ms, 200_000);
         assert!(tab.title.is_none());
         assert!(tab.pending_history);

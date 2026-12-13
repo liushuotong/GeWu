@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "gewu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1391,6 +1391,13 @@ dependencies = [
 [[package]]
 name = "gewu-chat-ui"
 version = "0.1.0"
+dependencies = [
+ "gewu-client",
+ "gewu-markdown",
+ "gewu-protocol",
+ "serde_json",
+ "uuid",
+]
 
 [[package]]
 name = "gewu-cli"
@@ -1496,6 +1503,7 @@ dependencies = [
  "axum",
  "base64",
  "clap",
+ "dirs",
  "futures",
  "gewu-chat-ui",
  "gewu-client",
@@ -1613,6 +1621,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

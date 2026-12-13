@@ -28,7 +28,8 @@ use tracing::{info, warn};
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::protocol::{ClientMsg, OpenViews, ServerMsg};
-use crate::session::GuiSession;
+use crate::session::{GuiSession, SessionServices};
+use crate::shared_views::SharedViews;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -90,6 +91,8 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     /// Short-lived download tickets minted by browser sessions.
     pub downloads: Arc<DownloadTickets>,
+    /// Open views every browser shares, and where they are persisted.
+    pub views: Arc<SharedViews>,
 }
 
 /// Serve the GUI until the listener fails.
@@ -159,6 +162,9 @@ async fn js_module(source: &'static str) -> impl IntoResponse {
 struct ConfigResponse {
     server: String,
     auth_required: bool,
+    /// Stable key the browser remembers its open views under; the GUI uses the
+    /// same key for `~/.gewu/gui-views.json`.
+    views_key: String,
 }
 
 async fn index(State(state): State<AppState>) -> impl IntoResponse {
@@ -209,6 +215,7 @@ async fn config(State(state): State<AppState>) -> Json<ConfigResponse> {
     Json(ConfigResponse {
         server: state.endpoint.display(),
         auth_required: state.token.is_some(),
+        views_key: state.views.key().to_string(),
     })
 }
 
@@ -316,10 +323,12 @@ async fn preview(State(state): State<AppState>, Path(ticket): Path<String>) -> R
     }
 
     // The upstream serves every file as an attachment with an opaque type;
-    // override both so the browser renders the page instead of downloading it.
+    // override both so the browser renders the page or image instead of
+    // downloading it.
+    let content_type = crate::view::preview_mime(&path).unwrap_or("text/html; charset=utf-8");
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
@@ -386,10 +395,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, chat: Option<Stri
     match GuiSession::new(
         &state.endpoint,
         state.server_token.as_deref(),
-        &state.version,
-        state.updates.clone(),
-        state.downloads.clone(),
-        state.apps.clone(),
+        SessionServices {
+            version: state.version.clone(),
+            updates: state.updates.clone(),
+            downloads: state.downloads.clone(),
+            apps: state.apps.clone(),
+            shared: state.views.clone(),
+        },
         views,
     )
     .await
@@ -519,6 +531,7 @@ mod tests {
             server_http: "http://127.0.0.1:8422".to_string(),
             http_client: reqwest::Client::new(),
             downloads: Arc::new(DownloadTickets::default()),
+            views: Arc::new(SharedViews::ephemeral("store:test")),
         }
     }
 
@@ -666,6 +679,18 @@ mod tests {
         let mut agent = "build".to_string();
         let mut model = "fake/one".to_string();
         let mut effort = Value::Null;
+        // Workspaces the client closed; `info` stops offering them.
+        let mut hidden: Vec<String> = Vec::new();
+        let summary = |target: &str| {
+            json!({
+                "id": target,
+                "path": match target {
+                    "cwd" => "/tmp/fake-project".to_string(),
+                    "tfseq" => "/canonical/TFSeq".to_string(),
+                    other => other.strip_prefix("runtime:").unwrap_or(other).to_string(),
+                },
+            })
+        };
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(request) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -712,12 +737,41 @@ mod tests {
                         {"type":"event", "id":null, "request_id":"req-1", "event":{"type":"content_delta", "delta":"hello world"}}
                     ], "busy":false, "seq":4})),
                 ],
-                "info" => vec![json!({
-                    "type": "info", "id": id, "model": "fake-model", "provider": "fake",
-                    "working_directory": "/tmp/fake-project",
-                    "workspaces": [{"id":"cwd","path":"/tmp/fake-project"},{"id":"tfseq","path":"/canonical/TFSeq"}],
-                    "active_workspace": if saved && request["session_id"].is_string() { "tfseq" } else { &workspace },
-                })],
+                "info" => {
+                    let workspaces: Vec<Value> = [
+                        json!({"id":"cwd","path":"/tmp/fake-project"}),
+                        json!({"id":"tfseq","path":"/canonical/TFSeq"}),
+                    ]
+                    .into_iter()
+                    .filter(|entry| !hidden.iter().any(|closed| entry["id"] == closed.as_str()))
+                    .collect();
+                    vec![json!({
+                        "type": "info", "id": id, "model": "fake-model", "provider": "fake",
+                        "working_directory": "/tmp/fake-project",
+                        "workspaces": workspaces,
+                        "active_workspace": if saved && request["session_id"].is_string() { "tfseq" } else { &workspace },
+                    })]
+                }
+                "forget_workspace" => {
+                    let target = request["workspace"].as_str().unwrap_or("").to_string();
+                    if !hidden.iter().any(|closed| closed == &target) {
+                        hidden.push(target.clone());
+                    }
+                    vec![json!({"type":"workspace_forgotten", "id":id, "workspace":target})]
+                }
+                "restore_workspace" => {
+                    let target = request["workspace"].as_str().unwrap_or("").to_string();
+                    hidden.retain(|closed| closed != &target);
+                    vec![json!({"type":"workspace_restored", "id":id, "workspace":summary(&target)})]
+                }
+                "remember_workspace" => {
+                    let target = format!(
+                        "runtime:{}",
+                        request["path"].as_str().unwrap_or_default()
+                    );
+                    hidden.retain(|closed| closed != &target);
+                    vec![json!({"type":"workspace_remembered", "id":id, "workspace":summary(&target)})]
+                }
                 "list_models" => vec![json!({
                     "type": "models", "id": id,
                     "models": [
@@ -742,7 +796,10 @@ mod tests {
                     "effort": request.get("effort").cloned().unwrap_or(Value::Null),
                 })],
                 "list_sessions" => vec![json!({
-                    "type": "sessions", "id": id, "sessions": if saved { vec![json!({"session_id":"sess-1","agent":"build","message_count":0,"updated_at":"2026-01-01"})] } else { vec![] },
+                    "type": "sessions", "id": id, "sessions": if saved { vec![json!({
+                        "session_id":"sess-1","agent":"build","message_count":0,"updated_at":"2026-01-01",
+                        "model":"fake/two","reasoning_effort":"max",
+                    })] } else { vec![] },
                 })],
                 "get_session" => {
                     vec![json!({"type":"session","id":id,"session_id":"sess-1","messages":[]})]
@@ -1137,6 +1194,10 @@ mod tests {
             response.contains("\"server\":\"tcp://127.0.0.1:8421\""),
             "{response}"
         );
+        assert!(
+            response.contains("\"views_key\":\"store:test\""),
+            "{response}"
+        );
     }
 
     async fn http_get(addr: std::net::SocketAddr, path: &str) -> Vec<u8> {
@@ -1306,6 +1367,35 @@ mod tests {
         );
         assert!(request.contains("session_id=sess-1"), "{request}");
         assert!(request.contains("path=docs%2fa.html"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn previews_of_images_keep_their_own_content_type() {
+        let (upstream, _requests) = spawn_http_upstream("200 OK", "png-bytes").await;
+        let state = AppState {
+            server_http: format!("http://{upstream}"),
+            ..test_state(None)
+        };
+        let id = state
+            .downloads
+            .mint_preview("sess-1".to_string(), "shots/a.png".to_string());
+        let addr = spawn_gui(state).await;
+        let response = download_client()
+            .get(format!("http://{addr}/preview/{id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert!(
+            !response.headers().contains_key(header::CONTENT_DISPOSITION),
+            "previews must render, not download"
+        );
     }
 
     #[tokio::test]
@@ -1522,25 +1612,27 @@ mod tests {
             ))
             .await
             .unwrap();
+            // Async observation refreshes can interleave with the close, so
+            // wait for the sidebar state instead of the next frame.
+            let mut last_tabs = Value::Null;
             loop {
                 let value = next_json(&mut ws).await;
                 assert_ne!(value["type"], "error");
-                if value["type"] == "tabs" && value["active"].as_u64() != Some(initial) {
-                    assert_eq!(value["tabs"].as_array().unwrap().len(), 1);
-                    assert_ne!(value["active"].as_u64().unwrap(), initial);
-                    assert_eq!(value["tabs"][0]["workspace"], "");
-                    assert!(value["tabs"][0]["session_id"].is_null());
+                if value["type"] == "tabs" {
+                    last_tabs = value;
+                } else if value["type"] == "session_sidebar"
+                    && !value["html"]
+                        .as_str()
+                        .unwrap()
+                        .contains("data-session-workspace-group=\"cwd\"")
+                {
                     break;
                 }
             }
-            let sidebar = next_json(&mut ws).await;
-            assert_eq!(sidebar["type"], "session_sidebar");
-            assert!(
-                !sidebar["html"]
-                    .as_str()
-                    .unwrap()
-                    .contains("data-session-workspace-group=\"cwd\"")
-            );
+            assert_ne!(last_tabs["active"].as_u64().unwrap(), initial);
+            assert_eq!(last_tabs["tabs"].as_array().unwrap().len(), 1);
+            assert_eq!(last_tabs["tabs"][0]["workspace"], "");
+            assert!(last_tabs["tabs"][0]["session_id"].is_null());
             for op in ["create_tab", "close_workspace", "create_tab"] {
                 ws.send(WsMessage::text(
                     json!({"op":op,"workspace":"runtime:/tmp/other","path":"/tmp/other"})
@@ -1548,19 +1640,17 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+                let expected = op != "close_workspace";
                 loop {
                     let value = next_json(&mut ws).await;
                     assert_ne!(value["type"], "error");
-                    if value["type"] == "tabs" {
-                        let sidebar = next_json(&mut ws).await;
-                        assert_eq!(sidebar["type"], "session_sidebar");
-                        assert_eq!(
-                            sidebar["html"]
-                                .as_str()
-                                .unwrap()
-                                .contains("data-session-workspace-group=\"runtime:/tmp/other\""),
-                            op != "close_workspace"
-                        );
+                    if value["type"] == "session_sidebar"
+                        && value["html"]
+                            .as_str()
+                            .unwrap()
+                            .contains("data-session-workspace-group=\"runtime:/tmp/other\"")
+                            == expected
+                    {
                         break;
                     }
                 }
@@ -1570,10 +1660,256 @@ mod tests {
                 observed.push(op);
             }
             assert!(observed.iter().any(|op| op == "close_session"));
+            assert!(observed.iter().any(|op| op == "forget_workspace"));
             assert!(!observed.iter().any(|op| op == "delete_session"));
         })
         .await
         .expect("workspace close must not use the forbidden delete_session operation");
+    }
+
+    /// A fake upstream that keeps `sess-1` in its store, so another browser
+    /// can open the view by id.
+    async fn spawn_saved_upstream() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (ops, rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let history = Arc::new(std::sync::Mutex::new(None));
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_fake_connection(
+                    stream,
+                    ops.clone(),
+                    None,
+                    true,
+                    history.clone(),
+                ));
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Poll the shared set until `done` accepts it.
+    async fn settled_views(
+        shared: &SharedViews,
+        done: impl Fn(&[crate::protocol::OpenView]) -> bool,
+    ) -> Vec<crate::protocol::OpenView> {
+        for _ in 0..200 {
+            let (_, views) = shared.snapshot();
+            if done(&views) {
+                return views;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("shared views did not settle: {:?}", shared.snapshot().1);
+    }
+
+    #[tokio::test]
+    async fn open_views_are_shared_and_closed_everywhere() {
+        timeout(Duration::from_secs(10), async {
+            let (upstream, mut ops) = spawn_saved_upstream().await;
+            let state = AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            };
+            let shared = Arc::clone(&state.views);
+            let addr = spawn_gui(state).await;
+
+            // The first window opens a session; its blank draft stays local.
+            let mut first = connect_gui(addr, json!({"tabs":[],"active":0})).await;
+            let snapshot = next_json(&mut first).await;
+            assert_eq!(snapshot["type"], "snapshot");
+
+            // A blank draft is not shared until it holds a conversation.
+            first
+                .send(WsMessage::text(
+                    json!({"op":"create_tab","workspace":"tfseq","path":"/alias/TFSeq"})
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+            let tab = loop {
+                let value = next_json(&mut first).await;
+                if value["type"] == "tabs" {
+                    break value["active"].as_u64().unwrap();
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                shared.snapshot().1.is_empty(),
+                "a blank draft stays in its window"
+            );
+
+            first
+                .send(WsMessage::text(
+                    json!({"op":"ask","tab":tab,"prompt":"hello"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            settled_views(&shared, |views| {
+                views.len() == 1 && views[0].session_id.as_deref() == Some("sess-1")
+            })
+            .await;
+
+            // A second window adopts the shared view and keeps its own focus.
+            let mut second = connect_gui(addr, Value::Null).await;
+            let snapshot = next_json(&mut second).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            let tabs = snapshot["tabs"].as_array().unwrap();
+            assert_eq!(tabs.len(), 1, "{snapshot}");
+            assert_eq!(tabs[0]["session_id"], "sess-1");
+            assert_eq!(snapshot["active"], tabs[0]["id"]);
+
+            // Closing in the first window closes the view in the second and
+            // stops the session exactly once.
+            first
+                .send(WsMessage::text(
+                    json!({"op":"close_tab","tab":tab}).to_string(),
+                ))
+                .await
+                .unwrap();
+            settled_views(&shared, |views| views.is_empty()).await;
+            // Startup frames may still be in flight, so wait for the update
+            // instead of reading exactly one. The replacement is a draft: the
+            // file tree refresh gives it a session, but it stays local.
+            loop {
+                let value = next_json(&mut second).await;
+                if value["type"] == "tabs"
+                    && value["tabs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|tab| tab["local"] == true)
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(shared.snapshot().1.is_empty(), "a closed view stays closed");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stops = 0;
+            while let Ok(op) = ops.try_recv() {
+                if op == "close_session" {
+                    stops += 1;
+                }
+            }
+            assert_eq!(stops, 1, "only the closing window stops the session");
+            first.close(None).await.unwrap();
+            second.close(None).await.unwrap();
+        })
+        .await
+        .expect("shared views must reach both windows");
+    }
+
+    #[tokio::test]
+    async fn a_shared_view_this_window_cannot_open_is_not_dropped() {
+        timeout(Duration::from_secs(10), async {
+            let upstream = spawn_fake_upstream().await;
+            let shared = Arc::new(SharedViews::ephemeral("test-endpoint"));
+            shared.publish(vec![crate::protocol::OpenView {
+                session_id: Some("gone".into()),
+                workspace: "cwd".into(),
+                parent_session_id: None,
+                local: false,
+            }]);
+            let state = AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                views: Arc::clone(&shared),
+                ..test_state(None)
+            };
+            let addr = spawn_gui(state).await;
+            let mut socket = connect_gui(addr, Value::Null).await;
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            // The session is gone, so this window shows a blank view instead.
+            assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 1);
+            assert!(snapshot["tabs"][0]["session_id"].is_null());
+
+            // A local change must not close the view for the other windows.
+            socket
+                .send(WsMessage::text(
+                    json!({"op":"create_tab","workspace":"cwd","path":"/tmp/fake"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            loop {
+                let value = next_json(&mut socket).await;
+                if value["type"] == "tabs" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                shared
+                    .snapshot()
+                    .1
+                    .iter()
+                    .any(|view| view.session_id.as_deref() == Some("gone")),
+                "a view this window cannot open must stay shared"
+            );
+            socket.close(None).await.unwrap();
+        })
+        .await
+        .expect("an unopenable shared view must survive");
+    }
+
+    #[tokio::test]
+    async fn shared_views_survive_a_gui_restart() {
+        timeout(Duration::from_secs(10), async {
+            let (upstream, _ops) = spawn_saved_upstream().await;
+            let endpoint = Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port: upstream.port(),
+            };
+            let path = std::env::temp_dir()
+                .join(format!("gewu-gui-views-{}", uuid::Uuid::new_v4()))
+                .join("gui-views.json");
+            let views = Arc::new(SharedViews::at(Some(path.clone()), "test-endpoint"));
+            let addr = spawn_gui(AppState {
+                endpoint: endpoint.clone(),
+                views: Arc::clone(&views),
+                ..test_state(None)
+            })
+            .await;
+            let mut first = connect_gui(addr, json!({"tabs":[],"active":0})).await;
+            let snapshot = next_json(&mut first).await;
+            let tab = snapshot["active"].as_u64().unwrap();
+            first
+                .send(WsMessage::text(
+                    json!({"op":"ask","tab":tab,"prompt":"remember me"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            settled_views(&views, |views| !views.is_empty()).await;
+            first.close(None).await.unwrap();
+
+            // A fresh GUI reads the same file: the view is back even though
+            // this browser remembers nothing.
+            let reopened = Arc::new(SharedViews::at(Some(path), "test-endpoint"));
+            let addr = spawn_gui(AppState {
+                endpoint,
+                views: Arc::clone(&reopened),
+                ..test_state(None)
+            })
+            .await;
+            let mut second = connect_gui(addr, Value::Null).await;
+            let snapshot = next_json(&mut second).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            let tabs = snapshot["tabs"].as_array().unwrap();
+            assert_eq!(tabs.len(), 1, "{snapshot}");
+            assert_eq!(tabs[0]["session_id"], "sess-1");
+            second.close(None).await.unwrap();
+        })
+        .await
+        .expect("a restart must restore the shared views");
     }
 
     #[tokio::test]
@@ -1655,6 +1991,89 @@ mod tests {
                 }
             }
             assert_eq!(histories, vec![json!("sess-1")]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remembered_views_render_the_stored_model_before_the_first_snapshot() {
+        timeout(Duration::from_secs(5), async {
+            let (records, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let (ops, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let history = Arc::new(std::sync::Mutex::new(None));
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_fake_connection(
+                        stream,
+                        ops.clone(),
+                        Some(records.clone()),
+                        true,
+                        history.clone(),
+                    ));
+                }
+            });
+            let addr = spawn_gui(AppState {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: upstream.port(),
+                },
+                ..test_state(None)
+            })
+            .await;
+            let mut socket = connect_gui(
+                addr,
+                json!({"tabs":[{"session_id":"sess-1","workspace":"cwd"}],"active":0}),
+            )
+            .await;
+            // The stored summary already names the session's model, so the
+            // first paint must not fall back to the server default while the
+            // observer snapshot is still in flight.
+            let snapshot = next_json(&mut socket).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            let status = snapshot["status"].as_str().unwrap();
+            assert!(
+                status.contains("<option value=\"fake/two\" selected>fake-other</option>"),
+                "{status}"
+            );
+            assert!(!status.contains("value=\"fake/one\" selected"), "{status}");
+            // `fake/two` cannot run an explicit effort, so the stored `max`
+            // is dropped with the selector instead of flashing and settling.
+            assert!(!status.contains("value=\"max\" selected"), "{status}");
+
+            // Reopening the saved conversation from History also renders the
+            // stored model on its first status frame.
+            socket
+                .send(WsMessage::text(
+                    json!({"op":"close_tab","tab":snapshot["active"]}).to_string(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(WsMessage::text(
+                    json!({"op":"reopen_session","session_id":"sess-1"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            let mut reopened = None;
+            for _ in 0..40 {
+                let value = next_json(&mut socket).await;
+                assert_ne!(value["type"], "error", "{value}");
+                if value["type"] != "status" {
+                    continue;
+                }
+                let html = value["html"].as_str().unwrap();
+                if html.contains("<option value=\"fake/two\" selected>fake-other</option>") {
+                    reopened = Some(html.to_string());
+                    break;
+                }
+            }
+            assert!(
+                reopened.is_some(),
+                "reopening a session must select its stored model"
+            );
         })
         .await
         .unwrap();

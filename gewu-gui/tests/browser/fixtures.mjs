@@ -20,7 +20,7 @@ async function port() {
   const {port}=server.address(); server.close(); await once(server,'close'); return port;
 }
 
-export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off'} = {}) {
+export async function startFixture({packagePath, settings = {}, useDemo = !packagePath, disabled = false, marketplace, appOrigins = false, respond, installed, contextProvider = false, titleModel = 'off', extraModels = {}} = {}) {
   const startedAt = Date.now();
   const temp=await mkdtemp(join(process.env.GEWU_TEST_TMP ?? process.env.TMPDIR ?? '/tmp','gewu-addon-'));
   const root=join(temp,'workspace');
@@ -132,7 +132,7 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
   const config=join(temp,'config.json');
   await writeFile(config,JSON.stringify({
     model:'local/fixture',title_model:titleModel,
-    endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'}}}},
+    endpoints:{local:{base_url:`${origin}/v1`,api_key:'test-only',models:{fixture:{provider:'openai-compatible'},...extraModels}}},
     workspaces:{other},plugins:marketplace ? {} : {[manifest.id]:{package:installed ? '' : pkg,enabled:!disabled,settings:useDemo && !installed ? {service:origin, ...(contextProvider ? {contextFixture:true} : {})} : settings}},
   }));
   // Bind port zero in each listening process. Keep the assigned addresses for
@@ -222,10 +222,11 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     }
   };
   try { await ready(); timing('ready', startedAt); } catch (error) { await close(); throw error; }
-  const restart=async({crash=false}={})=>{
+  const restart=async({crash=false,newUpstream=false}={})=>{
     if(crash && server.exitCode===null && server.signalCode===null) {const exited=once(server,'exit');server.kill('SIGKILL');await exited;}
     await stop();
     guiChild=undefined;
+    if (newUpstream) socket=tcp=http=0;
     server=serve();
     await ready();
   };
@@ -241,17 +242,17 @@ export async function startFixture({packagePath, settings = {}, useDemo = !packa
     if(wasClosed) await page.locator('[data-sessions-collapse]').click();
   };
   const restoreWorkspace=async(page, target=url)=>{
-    const endpoint=(await (await page.request.get(`${target}/api/config`)).json()).server;
-    await page.addInitScript(({origin, endpoint})=>{
+    const viewsKey=(await (await page.request.get(`${target}/api/config`)).json()).views_key;
+    await page.addInitScript(({origin, viewsKey})=>{
       if(location.origin!==origin) return;
-      const key=`gewu-open-views.v2:${endpoint}`;
+      const key=`gewu-open-views.v2:${viewsKey}`;
       if(sessionStorage.getItem(key)===null) {
         sessionStorage.setItem(key,JSON.stringify({tabs:[{session_id:null,workspace:'cwd'}],active:0}));
       }
-    },{origin:target,endpoint});
+    },{origin:target,viewsKey});
     await page.goto(target);
   };
-  return {url,guiUrl,openWorkspace,restoreWorkspace,close,restart,root,other,home:temp,start,tcp,packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
+  return {url,guiUrl,openWorkspace,restoreWorkspace,close,restart,root,other,home:temp,start,get tcp(){return tcp;},packagePath:pkg,requests,log:()=>output,manifest, finishNativeStream:()=>nativeStream.end('data: done\n\n')};
 }
 
 export function reply(response, text) {

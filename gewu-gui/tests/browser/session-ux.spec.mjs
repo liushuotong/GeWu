@@ -6,7 +6,10 @@ const isTitle = turn => turn.messages.some(m => m.role==='system' && String(m.co
 
 function savedMessages(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
-  try { return db.prepare('SELECT id,session_id,content,created_at FROM memory_messages ORDER BY id').all(); }
+  try {
+    db.exec('PRAGMA busy_timeout = 10000');
+    return db.prepare('SELECT id,session_id,content,created_at FROM memory_messages ORDER BY id').all();
+  }
   finally { db.close(); }
 }
 

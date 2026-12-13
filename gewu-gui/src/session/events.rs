@@ -76,6 +76,14 @@ pub(super) struct WorkflowCompletion {
 pub(super) struct TabEffects {
     pub(super) active: bool,
     pub(super) terminal: bool,
+    // The turn ended by interrupt or failure, so the server may have dropped
+    // an unanswered prompt and any un-ingested steered messages.
+    pub(super) recover_prompt: bool,
+    // Prompts to prepend to this tab's composer (canceled or reverted).
+    pub(super) composer_drafts: Vec<String>,
+    // The turn ended with a model/effort/mode switch queued on the server;
+    // the profile (and its tool list) may have changed with it.
+    pub(super) pending_applied: bool,
     pub(super) usage_updated: bool,
     // A transient status (LLM retry backoff, compaction) arrived: only
     // the status line re-renders, not the transcript.
@@ -124,6 +132,9 @@ pub(super) fn apply_tab_event(
     let mut effects = TabEffects {
         active,
         terminal: false,
+        recover_prompt: false,
+        composer_drafts: Vec::new(),
+        pending_applied: false,
         usage_updated: false,
         status_updated: false,
         sidebar_updated: false,
@@ -220,6 +231,7 @@ pub(super) fn apply_tab_event(
                     full: true,
                     jobs: bash_jobs,
                 });
+                let previous_prompts = prompt_blocks(&tab.model.blocks);
                 let mut model = gewu_client::SessionModel::new();
                 model.set_session(Some(session_id));
                 for message in &messages {
@@ -267,6 +279,20 @@ pub(super) fn apply_tab_event(
                         .take_while(|block| matches!(block, Block::Info(_)))
                         .cloned(),
                 );
+                // A failed or interrupted turn's first authoritative snapshot
+                // no longer carries the prompt the server dropped. Recover
+                // the boundary prompt (the only one a revert removes too) so
+                // the user can edit and resend it instead of retyping.
+                if tab.recovery_expected {
+                    tab.recovery_expected = false;
+                    if let Some((index, text)) = removed_boundary_prompt(&previous_prompts, &model)
+                        && !tab.recovered_steer_blocks.contains(&index)
+                        && recoverable_prompt(&text)
+                    {
+                        effects.composer_drafts.push(text);
+                    }
+                    tab.recovered_steer_blocks.clear();
+                }
                 let changed = tab.model.blocks != model.blocks
                     || tab.model.phase != model.phase
                     || tab.model.foreground_bash != model.foreground_bash;
@@ -485,6 +511,10 @@ pub(super) fn apply_tab_event(
                 tab.model.set_session(Some(session_id));
                 effects.terminal = true;
                 effects.update = TabUpdate::Full;
+                // A turn that ends while the reader is elsewhere leaves a
+                // static done marker on its row until the session is opened.
+                // The active view already shows the answer arrive.
+                tab.completed = !active;
             }
             Some(Ok(ServerMessage::Error { error, .. })) => {
                 effects.alert = Some(AlertEffect {
@@ -492,12 +522,16 @@ pub(super) fn apply_tab_event(
                     key: Some(format!("error:{error}")),
                 });
                 tab.model.fail(error);
+                // A failed turn drops an unanswered prompt and pauses the
+                // steering inbox, so both are candidates for the composer.
+                effects.recover_prompt = true;
                 effects.terminal = true;
                 effects.update = TabUpdate::Full;
             }
             Some(Ok(_)) => {}
             Some(Err(ClientError::Interrupted)) => {
                 tab.model.note("interrupted");
+                effects.recover_prompt = true;
                 effects.terminal = true;
                 effects.update = TabUpdate::Full;
             }
@@ -554,10 +588,30 @@ pub(super) fn apply_tab_event(
         }
 
         if effects.terminal {
+            effects.pending_applied = tab.pending_selection;
+            tab.pending_selection = false;
             tab.model.finish_ask();
-            // A steer queued upstream but dropped before ingestion (turn
-            // ended first) must not suppress a future identical steer.
-            tab.pending_steers.clear();
+            if effects.recover_prompt {
+                // The interrupt/failure cleared the steering inbox without
+                // ingesting these: return their text to the composer and
+                // remember the blocks so the next snapshot skips them.
+                tab.recovery_expected = true;
+                let pending = std::mem::take(&mut tab.pending_steers);
+                tab.recovered_steer_blocks = pending.iter().map(|(_, index)| *index).collect();
+                effects.composer_drafts.extend(
+                    pending
+                        .into_iter()
+                        .map(|(text, _)| text)
+                        .filter(|text| recoverable_prompt(text)),
+                );
+            } else {
+                // A steer queued upstream but dropped before ingestion (turn
+                // ended first) must not suppress a future identical steer.
+                // At a normal end an un-ingested steer resumes upstream, so
+                // it must not also reappear in the composer.
+                tab.pending_steers.clear();
+                tab.recovered_steer_blocks.clear();
+            }
         }
         if tab.follow && tab.evict_overflow() && active {
             effects.update = TabUpdate::Full;
@@ -609,6 +663,45 @@ fn tool_update(blocks: &[Block], affected: Option<usize>, appended: bool) -> Tab
     } else {
         TabUpdate::ToolCard(run_start)
     }
+}
+
+/// User prompt blocks with their transcript indices, in order, without the
+/// plugin/view context appended server-side.
+fn prompt_blocks(blocks: &[Block]) -> Vec<(usize, String)> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| {
+            view::block_user_prompt(block).map(|text| (index, text.to_owned()))
+        })
+        .collect()
+}
+
+/// The prompt a failed or interrupted turn's snapshot removed, if the new
+/// prompt list is the old list truncated at a tail boundary. Compaction
+/// removes a prefix (the surviving prompts form a suffix), and a normal turn
+/// keeps every prompt, so neither is ever recovered here.
+fn removed_boundary_prompt(
+    before: &[(usize, String)],
+    after: &gewu_client::SessionModel,
+) -> Option<(usize, String)> {
+    let after = prompt_blocks(&after.blocks);
+    if after.len() >= before.len()
+        || !before
+            .iter()
+            .zip(&after)
+            .all(|((_, was), (_, now))| was == now)
+    {
+        return None;
+    }
+    before.get(after.len()).cloned()
+}
+
+/// Whether a prompt is user-typed text rather than an injected notice
+/// (`Background bash …`, background task reports) that must not be resent.
+pub(super) fn recoverable_prompt(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && !text.starts_with("Background ")
 }
 
 /// Whether pending steer entries form a contiguous run of blocks that ends
@@ -1036,5 +1129,269 @@ mod tests {
         let history = workspace.tab(tab_id).unwrap().child.as_ref().unwrap();
         assert!(!conn.observing && !history.connecting && history.error.is_some());
         assert!(effects.status_updated && effects.sidebar_updated && !effects.terminal);
+    }
+
+    #[test]
+    fn finished_turns_mark_inactive_rows_until_opened() {
+        let mut workspace = Workspace::new();
+        let other = workspace.open_blank();
+        let active = workspace.open_blank();
+        assert_eq!(workspace.active_id(), active);
+
+        let apply = |workspace: &mut Workspace, tab_id: u64, frame: ServerMessage| {
+            apply_tab_event(
+                workspace,
+                None,
+                &[],
+                None,
+                TabEvent {
+                    tab_id,
+                    frame: Some(Ok(frame)),
+                    source: TabSource::Observer,
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let result = |session_id: &str| ServerMessage::Result {
+            id: serde_json::Value::Null,
+            request_id: "request".into(),
+            session_id: session_id.into(),
+            response: "done".into(),
+        };
+
+        apply(&mut workspace, other, result("other"));
+        assert!(workspace.tab(other).unwrap().completed);
+        // The visible tab already shows the answer arrive.
+        apply(&mut workspace, active, result("active"));
+        assert!(!workspace.tab(active).unwrap().completed);
+
+        // Opening the session acknowledges the completion.
+        workspace.switch_to_id(other);
+        assert!(!workspace.tab(other).unwrap().completed);
+
+        // A failure is surfaced as an alert, not a done marker.
+        workspace.switch_to_id(active);
+        apply(
+            &mut workspace,
+            other,
+            ServerMessage::Error {
+                id: None,
+                error: "provider down".into(),
+            },
+        );
+        assert!(!workspace.tab(other).unwrap().completed);
+    }
+
+    fn apply_frame(
+        workspace: &mut Workspace,
+        tab_id: u64,
+        frame: gewu_client::Result<ServerMessage>,
+        source: TabSource,
+    ) -> TabEffects {
+        apply_tab_event(
+            workspace,
+            None,
+            &[],
+            None,
+            TabEvent {
+                tab_id,
+                frame: Some(frame),
+                source,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn user_message(text: &str) -> gewu_protocol::Message {
+        gewu_protocol::Message::User {
+            content: vec![gewu_protocol::ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    fn snapshot(
+        session_id: &str,
+        messages: Vec<gewu_protocol::Message>,
+        busy: bool,
+    ) -> ServerMessage {
+        ServerMessage::SessionSnapshot {
+            child: None,
+            bash_jobs: vec![],
+            session_id: session_id.into(),
+            messages,
+            frames: vec![],
+            busy,
+            seq: 1,
+            model: None,
+            reasoning_effort: None,
+        }
+    }
+
+    #[test]
+    fn interrupt_returns_un_ingested_steers_to_the_composer() {
+        let mut workspace = Workspace::new();
+        let tab_id = workspace.open_blank();
+        {
+            let tab = workspace.tab_mut(tab_id).unwrap();
+            tab.model.submit("first".into());
+            tab.model
+                .apply_event(&AgentEvent::Steered {
+                    text: "queued".into(),
+                })
+                .unwrap();
+            tab.pending_steers.push(("queued".into(), 1));
+        }
+
+        let effects = apply_frame(
+            &mut workspace,
+            tab_id,
+            Err(ClientError::Interrupted),
+            TabSource::Ask,
+        );
+        assert!(effects.terminal && effects.recover_prompt);
+        assert_eq!(effects.composer_drafts, ["queued"]);
+        let tab = workspace.tab(tab_id).unwrap();
+        assert!(tab.pending_steers.is_empty());
+        assert!(tab.recovery_expected);
+        assert_eq!(tab.recovered_steer_blocks, [1]);
+    }
+
+    #[test]
+    fn snapshot_recovers_the_prompt_an_interrupted_turn_dropped() {
+        let mut workspace = Workspace::new();
+        let tab_id = workspace.open_blank();
+        {
+            let tab = workspace.tab_mut(tab_id).unwrap();
+            tab.model.submit("first".into());
+            tab.model
+                .apply_event(&AgentEvent::Steered {
+                    text: "queued".into(),
+                })
+                .unwrap();
+            tab.pending_steers.push(("queued".into(), 1));
+        }
+        let interrupted = apply_frame(
+            &mut workspace,
+            tab_id,
+            Err(ClientError::Interrupted),
+            TabSource::Ask,
+        );
+        assert_eq!(interrupted.composer_drafts, ["queued"]);
+
+        // The turn produced no output, so the server dropped both prompts.
+        let effects = apply_frame(
+            &mut workspace,
+            tab_id,
+            Ok(snapshot("s", vec![], false)),
+            TabSource::Observer,
+        );
+        assert_eq!(effects.composer_drafts, ["first"]);
+        let tab = workspace.tab(tab_id).unwrap();
+        assert!(!tab.recovery_expected);
+        assert!(tab.recovered_steer_blocks.is_empty());
+        assert!(tab.pending_steers.is_empty());
+    }
+
+    #[test]
+    fn snapshot_does_not_restore_a_steer_already_returned_by_the_interrupt() {
+        let mut workspace = Workspace::new();
+        let tab_id = workspace.open_blank();
+        {
+            let tab = workspace.tab_mut(tab_id).unwrap();
+            tab.model.submit("first".into());
+            tab.model
+                .apply_event(&AgentEvent::Steered {
+                    text: "queued".into(),
+                })
+                .unwrap();
+            tab.pending_steers.push(("queued".into(), 1));
+        }
+        let interrupted = apply_frame(
+            &mut workspace,
+            tab_id,
+            Err(ClientError::Interrupted),
+            TabSource::Ask,
+        );
+        assert_eq!(interrupted.composer_drafts, ["queued"]);
+
+        // The answered first prompt survives; only the steer was dropped.
+        let effects = apply_frame(
+            &mut workspace,
+            tab_id,
+            Ok(snapshot("s", vec![user_message("first")], false)),
+            TabSource::Observer,
+        );
+        assert!(effects.composer_drafts.is_empty());
+    }
+
+    #[test]
+    fn snapshot_recovery_ignores_a_compacted_prefix() {
+        let mut workspace = Workspace::new();
+        let tab_id = workspace.open_blank();
+        {
+            let tab = workspace.tab_mut(tab_id).unwrap();
+            tab.model.submit("old".into());
+            tab.model.submit("recent".into());
+            tab.recovery_expected = true;
+        }
+
+        let effects = apply_frame(
+            &mut workspace,
+            tab_id,
+            Ok(snapshot(
+                "s",
+                vec![
+                    gewu_protocol::Message::Compaction {
+                        summary: "summary".into(),
+                        recent: "recent".into(),
+                        media: vec![],
+                    },
+                    user_message("recent"),
+                ],
+                false,
+            )),
+            TabSource::Observer,
+        );
+        assert!(effects.composer_drafts.is_empty());
+        assert!(!workspace.tab(tab_id).unwrap().recovery_expected);
+    }
+
+    #[test]
+    fn normal_result_leaves_queued_steers_out_of_the_composer() {
+        let mut workspace = Workspace::new();
+        let tab_id = workspace.open_blank();
+        {
+            let tab = workspace.tab_mut(tab_id).unwrap();
+            tab.model.submit("first".into());
+            tab.model
+                .apply_event(&AgentEvent::Steered {
+                    text: "queued".into(),
+                })
+                .unwrap();
+            tab.pending_steers.push(("queued".into(), 1));
+        }
+
+        let result = ServerMessage::Result {
+            id: serde_json::Value::Null,
+            request_id: "request".into(),
+            session_id: "s".into(),
+            response: "done".into(),
+        };
+        let effects = apply_frame(&mut workspace, tab_id, Ok(result), TabSource::Ask);
+        assert!(effects.terminal && !effects.recover_prompt);
+        assert!(effects.composer_drafts.is_empty());
+        let tab = workspace.tab(tab_id).unwrap();
+        assert!(tab.pending_steers.is_empty());
+        assert!(!tab.recovery_expected);
+    }
+
+    #[test]
+    fn injected_notices_are_not_recovered_into_the_composer() {
+        assert!(!recoverable_prompt(
+            "Background bash job-1: finished\noutput"
+        ));
+        assert!(recoverable_prompt("Retry the migration"));
+        assert!(!recoverable_prompt("  \n "));
     }
 }

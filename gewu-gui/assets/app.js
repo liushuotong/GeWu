@@ -27,6 +27,7 @@ import {mountChat} from '/chat-ui/chat.js';
     retry: document.getElementById("retry"),
     interrupt: document.getElementById("interrupt"),
     transcript: document.getElementById("transcript"),
+    scrollBottom: document.getElementById("scroll-bottom"),
     status: document.getElementById("status"),
     composer: document.getElementById("composer"),
     prompt: document.getElementById("prompt"),
@@ -64,9 +65,11 @@ import {mountChat} from '/chat-ui/chat.js';
     ready: false,
     authRequired: false,
     token: loadToken(),
+    viewsKey: "",
     active: 0,
     transcriptTab: null,
     stuck: true,
+    smooth: null,
     scrollTops: new Map(),
     busy: false,
     inUseElsewhere: false,
@@ -446,7 +449,8 @@ import {mountChat} from '/chat-ui/chat.js';
         && Number.isSafeInteger(saved.active) && saved.active >= 0
         && saved.tabs.every(tab => tab && typeof tab.workspace === "string"
           && (tab.session_id === null || typeof tab.session_id === "string")
-          && (tab.parent_session_id == null || typeof tab.parent_session_id === "string"))) return saved;
+          && (tab.parent_session_id == null || typeof tab.parent_session_id === "string")
+          && (tab.local == null || typeof tab.local === "boolean"))) return saved;
     return null;
   }
 
@@ -459,11 +463,13 @@ import {mountChat} from '/chat-ui/chat.js';
       const response = await fetch("/api/config", { cache: "no-store" });
       const config = await response.json();
       state.authRequired = Boolean(config.auth_required);
-      state.endpoint = config.server || "";
+      // The GUI keys its remembered set by the server's session store, so a
+      // new server port or a GUI restart reopens the same views.
+      state.viewsKey = config.views_key || location.origin;
       // This browser tab's live views win; a fresh tab or window reopens the
       // last set any window left behind instead of a default view.
-      state.openViews = readViews(sessionStorage, OPEN_VIEWS_KEY(state.endpoint))
-        || readViews(localStorage, LAST_VIEWS_KEY(state.endpoint));
+      state.openViews = readViews(sessionStorage, OPEN_VIEWS_KEY(state.viewsKey))
+        || readViews(localStorage, LAST_VIEWS_KEY(state.viewsKey));
     } catch (error) {
       showAlert(`Could not reach gewu-gui: ${error.message}`);
     }
@@ -895,12 +901,14 @@ import {mountChat} from '/chat-ui/chat.js';
         session_id: tab.session_id,
         workspace: tab.workspace,
         parent_session_id: tab.parent_session_id ?? null,
+        // A draft stays in this window; the server never shares it.
+        local: Boolean(tab.local),
       })),
       active: tabs.findIndex(tab => tab.id === active),
     };
     const serialized = JSON.stringify(state.openViews);
-    try { sessionStorage.setItem(OPEN_VIEWS_KEY(state.endpoint), serialized); } catch {}
-    try { localStorage.setItem(LAST_VIEWS_KEY(state.endpoint), serialized); } catch {}
+    try { sessionStorage.setItem(OPEN_VIEWS_KEY(state.viewsKey), serialized); } catch {}
+    try { localStorage.setItem(LAST_VIEWS_KEY(state.viewsKey), serialized); } catch {}
   }
 
   function syncPanels(message) {
@@ -912,12 +920,25 @@ import {mountChat} from '/chat-ui/chat.js';
     }
     panels.switchTab(activeView());
     mountPanels();
-    schedulePanelSync();
+    // A running turn can open or close instances from the agent side, so its
+    // tab updates must list again instead of reusing the switch's snapshot.
+    schedulePanelSync(message.tabs.some((tab) => tab.id === message.active && tab.busy));
   }
 
-  function schedulePanelSync() {
+  let panelSyncFresh = false;
+  /// `fresh` asks the sync to list again instead of reusing the render that
+  /// preceded it. Agent turns and tool results change instances without the
+  /// panel hearing about it, so their syncs must not be served from cache;
+  /// a pending request must not be downgraded by a later cached one.
+  function schedulePanelSync(fresh = false) {
     clearTimeout(panelSyncTimer);
-    if (!activeView()?.parent_session_id) panelSyncTimer = setTimeout(() => panels.sync(), 120);
+    panelSyncFresh ||= fresh;
+    if (activeView()?.parent_session_id) { panelSyncFresh = false; return; }
+    panelSyncTimer = setTimeout(() => {
+      const live = panelSyncFresh;
+      panelSyncFresh = false;
+      panels.sync(live);
+    }, 120);
   }
 
   function activeView() { return pluginTabs.find(tab=>tab.id===state.active); }
@@ -1161,8 +1182,9 @@ import {mountChat} from '/chat-ui/chat.js';
       case "tool_card":
         replaceToolCard(message.first, message.html);
         revealWorkflowShows();
-        // plugin_open can change view intent before the agent turn finishes.
-        schedulePanelSync();
+        // plugin_open can open an instance before the agent turn finishes, and
+        // nothing else would ask for the new list.
+        schedulePanelSync(true);
         break;
       case "tool_card_start":
         startToolCard(message.first, message.html, message.assistant);
@@ -1246,7 +1268,7 @@ import {mountChat} from '/chat-ui/chat.js';
         }
         const opened = window.open(message.url, "_blank");
         if (!opened) {
-          showAlert("Allow popups for this site to preview HTML files", "error");
+          showAlert("Allow popups for this site to preview files", "error");
           break;
         }
         // The new window starts as a same-origin blank page; drop the opener
@@ -1272,6 +1294,9 @@ import {mountChat} from '/chat-ui/chat.js';
       }
       case "close_workflow_zoom":
         hideWorkflowZoom();
+        break;
+      case "composer_draft":
+        restoreComposerDraft(message.tab, message.text);
         break;
       default:
         break;
@@ -1387,8 +1412,70 @@ import {mountChat} from '/chat-ui/chat.js';
     return node.scrollHeight - node.scrollTop - node.clientHeight < 96;
   }
 
+  // While the arrow's animated jump is in flight this is a no-op: the frame
+  // loop re-reads `scrollHeight`, so growing output still lands on the live
+  // edge without yanking the animation forward.
   function scrollToBottom() {
+    if (state.smooth) return;
     el.transcript.scrollTop = el.transcript.scrollHeight;
+  }
+
+  function prefersReducedMotion() {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function cancelSmoothScroll() {
+    if (!state.smooth) return;
+    cancelAnimationFrame(state.smooth.raf);
+    state.smooth = null;
+    state.stuck = nearBottom();
+    syncFollow();
+  }
+
+  // Animated jump to the live edge, used only by the arrow button. The
+  // follow path keeps the instant `scrollToBottom` above so streamed output
+  // never animates.
+  function scrollToLatest() {
+    cancelSmoothScroll();
+    const node = el.transcript;
+    const start = node.scrollTop;
+    const distance = node.scrollHeight - node.clientHeight - start;
+    if (distance <= 4 || prefersReducedMotion()) {
+      node.scrollTop = node.scrollHeight;
+      return;
+    }
+    const duration = Math.min(520, Math.max(180, Math.sqrt(distance) * 14));
+    const startedAt = performance.now();
+    const animation = { raf: 0 };
+    state.smooth = animation;
+    const step = (now) => {
+      if (state.smooth !== animation) return;
+      const t = Math.min(1, (now - startedAt) / duration);
+      const eased = 1 - (1 - t) ** 3;
+      const target = node.scrollHeight - node.clientHeight;
+      node.scrollTop = start + (target - start) * eased;
+      if (t < 1) {
+        animation.raf = requestAnimationFrame(step);
+        return;
+      }
+      state.smooth = null;
+      node.scrollTop = node.scrollHeight;
+      if (state.transcriptTab != null) {
+        state.scrollTops.set(state.transcriptTab, node.scrollTop);
+      }
+      syncFollow();
+    };
+    animation.raf = requestAnimationFrame(step);
+  }
+
+  // A user gesture or a transcript swap takes the viewport back from the
+  // animation rather than fighting it.
+  for (const type of ["wheel", "touchstart", "keydown"]) {
+    el.transcript.addEventListener(type, cancelSmoothScroll, { passive: true });
+  }
+
+  function syncScrollCue() {
+    el.scrollBottom.hidden = state.smooth != null || nearBottom();
   }
 
   // Stick-to-bottom: follow new content until the user scrolls away, and
@@ -1397,8 +1484,17 @@ import {mountChat} from '/chat-ui/chat.js';
   // unsticks; the next update re-anchors to the bottom instead. The live
   // offset is also recorded per tab so switching back restores it.
   el.transcript.addEventListener("scroll", () => {
+    if (state.smooth) {
+      // Frames of our own animation must not unstick the view or trigger
+      // `maybeLoadEarlier` on the way past the top.
+      if (state.transcriptTab != null) {
+        state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
+      }
+      return;
+    }
     const wasStuck = state.stuck;
     state.stuck = nearBottom();
+    syncScrollCue();
     if (state.transcriptTab != null) {
       state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
     }
@@ -1406,7 +1502,17 @@ import {mountChat} from '/chat-ui/chat.js';
     maybeLoadEarlier();
   });
 
+  el.scrollBottom.addEventListener("click", () => {
+    scrollToLatest();
+    state.stuck = true;
+    if (state.transcriptTab != null) {
+      state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
+    }
+    syncFollow();
+  });
+
   function setTranscript(html, forceScroll) {
+    cancelSmoothScroll();
     const switched = state.transcriptTab !== state.active;
     const previousTop = el.transcript.scrollTop;
     const following = state.stuck;
@@ -1414,7 +1520,9 @@ import {mountChat} from '/chat-ui/chat.js';
       state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
     }
     state.transcriptTab = state.active;
+    const thoughts = switched ? [] : thoughtScrolls();
     el.transcript.innerHTML = html;
+    restoreThoughtScrolls(thoughts);
     if (switched && !forceScroll && state.scrollTops.has(state.active)) {
       // Returning to a visited tab: put the viewport back where it was.
       el.transcript.scrollTop = state.scrollTops.get(state.active);
@@ -1433,6 +1541,7 @@ import {mountChat} from '/chat-ui/chat.js';
   }
 
   function mergeTranscript(html) {
+    cancelSmoothScroll();
     const top=el.transcript.getBoundingClientRect().top;
     const anchor=[...el.transcript.querySelectorAll('[data-anchor]')].find(node=>node.getBoundingClientRect().bottom>top);
     const key=anchor?.dataset.anchor, offset=anchor?.getBoundingClientRect().top-top;
@@ -1461,6 +1570,7 @@ import {mountChat} from '/chat-ui/chat.js';
 
   // Tell the server whether new output should evict old rendered blocks.
   function syncFollow() {
+    syncScrollCue();
     if (!state.connected || !state.ready) return;
     if (state.transcriptTab !== state.active) return;
     const following = state.stuck;
@@ -1474,6 +1584,7 @@ import {mountChat} from '/chat-ui/chat.js';
   // Insert a rendered older page above the transcript without moving the
   // content the reader is looking at.
   function prependTranscript(html) {
+    cancelSmoothScroll();
     state.loadingEarlier = false;
     if (state.transcriptTab !== state.active) {
       requestRefresh();
@@ -1500,9 +1611,54 @@ import {mountChat} from '/chat-ui/chat.js';
     maybeLoadEarlier();
   }
 
+  // A replaced block gets a fresh DOM subtree, so an expanded thought body
+  // would jump back to its first line on every reasoning delta. Capture the
+  // scroller before the swap and replay it afterwards, following the stream
+  // only when the reader was already parked at the bottom.
+  function thoughtScroll(block) {
+    const body = block.querySelector(".thought-body");
+    if (!body) return null;
+    return {
+      top: body.scrollTop,
+      follow: body.scrollHeight - body.scrollTop - body.clientHeight <= 24,
+    };
+  }
+
+  function restoreThoughtScroll(block, saved) {
+    if (!saved) return;
+    const body = block.querySelector(".thought-body");
+    if (!body) return;
+    if (saved.follow) {
+      body.scrollTop = body.scrollHeight;
+      return;
+    }
+    const limit = Math.max(0, body.scrollHeight - body.clientHeight);
+    body.scrollTop = Math.min(saved.top, limit);
+  }
+
+  // A full transcript refresh rebuilds the subtree too, so capture every open
+  // thought scroller before the swap and replay it afterwards.
+  function thoughtScrolls() {
+    const saved = [];
+    for (const block of el.transcript.querySelectorAll(".block.thought")) {
+      if (!block.querySelector(".thought-body")) continue;
+      saved.push({block: block.dataset.block, ...thoughtScroll(block)});
+    }
+    return saved;
+  }
+
+  function restoreThoughtScrolls(saved) {
+    for (const entry of saved) {
+      const block = el.transcript.querySelector(
+        `.block[data-block="${entry.block}"]`,
+      );
+      if (block) restoreThoughtScroll(block, entry);
+    }
+  }
+
   // Replace one streaming block's rendered Markdown body in place: keeping
   // the `.block` node avoids re-triggering its entry animation or moving the
-  // scroll position.
+  // transcript's scroll position.
   function updateStreamingBody(index, html) {
     const block = el.transcript.querySelector(
       `.block[data-block="${Number(index)}"]`,
@@ -1516,7 +1672,9 @@ import {mountChat} from '/chat-ui/chat.js';
       requestRefresh();
       return;
     }
+    const saved = thoughtScroll(block);
     block.replaceChildren(body);
+    restoreThoughtScroll(block, saved);
     if (state.stuck) scrollToBottom();
   }
 
@@ -1536,15 +1694,33 @@ import {mountChat} from '/chat-ui/chat.js';
       requestRefresh();
       return;
     }
+    const saved = thoughtScroll(block);
     block.replaceWith(node);
+    restoreThoughtScroll(node, saved);
   }
 
+  // While a model/effort picker is open, swapping the status would close it;
+  // keep the latest HTML and apply it once focus leaves the picker.
+  let pendingStatus = null;
   function setStatus(html) {
+    if (el.status.querySelector("[data-model-picker]:focus, [data-effort-picker]:focus")) {
+      pendingStatus = html;
+      syncJobsChip();
+      return;
+    }
+    pendingStatus = null;
     const refocus = document.activeElement === el.jobsChip;
     el.status.innerHTML = html;
     syncJobsChip();
     if (refocus && !el.jobsChip.hidden) el.jobsChip.focus();
   }
+  el.status.addEventListener("focusout", (event) => {
+    if (pendingStatus === null || !event.target.closest("[data-model-picker], [data-effort-picker]")) return;
+    const html = pendingStatus;
+    requestAnimationFrame(() => {
+      if (!el.status.querySelector("select:focus")) setStatus(html);
+    });
+  });
 
   // Swap one card's contents in place: keeping the `.tool-card` node avoids
   // re-triggering its entry animation or moving the scroll position.
@@ -1654,6 +1830,29 @@ import {mountChat} from '/chat-ui/chat.js';
   function autosize() {
     el.prompt.style.height = "auto";
     el.prompt.style.height = `${Math.min(el.prompt.scrollHeight, 220)}px`;
+  }
+
+  // Put a canceled or reverted prompt back above whatever draft remains:
+  // the restored text is the next thing to edit, so it goes first.
+  function restoreComposerDraft(tab, text) {
+    const value = String(text ?? "").replace(/\s+$/, "");
+    if (!value) return;
+    if (tab === state.active) {
+      el.prompt.value = el.prompt.value ? `${value}\n\n${el.prompt.value}` : value;
+      state.revisions.set(tab, (state.revisions.get(tab) || 0) + 1);
+      autosize();
+      el.prompt.focus();
+      el.prompt.setSelectionRange(value.length, value.length);
+      return;
+    }
+    const draft = state.drafts.get(tab) || {
+      text: "", start: 0, end: 0, attachments: [],
+      revision: state.revisions.get(tab) || 0,
+    };
+    draft.text = draft.text ? `${value}\n\n${draft.text}` : value;
+    draft.start = draft.end = value.length;
+    draft.revision = (draft.revision || 0) + 1;
+    state.drafts.set(tab, draft);
   }
 
   function submitPrompt(text) {
@@ -2048,14 +2247,14 @@ import {mountChat} from '/chat-ui/chat.js';
   });
   el.status.addEventListener("click", (event) => {
     const button = event.target.closest("[data-mode]");
-    if (button && !state.busy) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
+    if (button) send({ op: "switch_agent", tab: state.active, agent: button.dataset.mode });
     if (!event.target.closest("[data-model-picker]") && !event.target.closest("[data-effort-picker]") && !event.target.closest("#jobs-chip")) el.prompt.focus();
   });
   el.status.addEventListener("change", (event) => {
     const picker = event.target.closest("[data-model-picker]");
-    if (picker && !state.busy) send({ op: "switch_model", tab: Number(picker.dataset.tab), model: picker.value });
+    if (picker) send({ op: "switch_model", tab: Number(picker.dataset.tab), model: picker.value });
     const effort = event.target.closest("[data-effort-picker]");
-    if (effort && !state.busy) send({
+    if (effort) send({
       op: "switch_reasoning_effort",
       tab: Number(effort.dataset.tab),
       effort: effort.value,
@@ -2337,7 +2536,7 @@ import {mountChat} from '/chat-ui/chat.js';
   function openFileMenu(entry, x, y) {
     state.fileMenu = { path: entry.dataset.path, entry };
     const preview = el.fileMenu.querySelector("[data-file-preview]");
-    if (preview) preview.hidden = !isHtmlEntry(entry);
+    if (preview) preview.hidden = !isPreviewableEntry(entry);
     el.fileMenu.hidden = false;
     el.fileMenu.style.left = "0px";
     el.fileMenu.style.top = "0px";
@@ -2350,8 +2549,9 @@ import {mountChat} from '/chat-ui/chat.js';
     if (item) item.focus({ preventScroll: true });
   }
 
-  function isHtmlEntry(entry) {
-    return entry.classList.contains("tree-file") && /\.html?$/i.test(entry.dataset.path || "");
+  function isPreviewableEntry(entry) {
+    return entry.classList.contains("tree-file") &&
+      /\.(html?|svg|png|jpe?g|gif|webp)$/i.test(entry.dataset.path || "");
   }
 
   // The preview window is opened inside the click gesture because popup

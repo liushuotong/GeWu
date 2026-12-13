@@ -6,33 +6,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use gewu_client::session::{Block, Phase, QuestionState};
+use gewu_chat_ui::render::{self, ViewCtx};
+use gewu_client::session::{Block, Phase};
 pub use gewu_markdown::escape;
-use gewu_markdown::markdown_to_html;
 use gewu_protocol::{
-    ContentPart, DirectoryEntry, FileEntry, ModelSummary, PROVIDER_DEFAULT_EFFORT,
+    DirectoryEntry, FileEntry, ModelSummary, Observation, PROVIDER_DEFAULT_EFFORT,
     REASONING_EFFORTS, WorkspaceSummary,
 };
-use serde_json::Value;
 
 use crate::protocol::TabInfo;
 use crate::workspace::Tab;
 
-/// Lines of tool output shown before collapsing.
-const TOOL_PREVIEW_LINES: usize = 6;
-/// Defensive cap on expanded tool output. Tool output is already truncated
-/// server-side; this only guards against pathological renders.
-const TOOL_MAX_LINES: usize = 5000;
-/// Commands longer than this (or spanning multiple lines) get a full-width
-/// block when the tool is expanded, since the inline title ellipsizes.
-const COMMAND_INLINE_LIMIT: usize = 80;
-/// MIME types drawn inline in a tool card. Raster only: an `<img>` with one
-/// of these cannot execute script, and the list matches what `read_file`
-/// emits after normalization.
-const INLINE_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-/// Base64 cap for inline rendering. Normalization keeps images under 5 MiB;
-/// this protects transcript snapshots when the server limit is raised.
-const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) use gewu_chat_ui::render::{block_user_prompt, same_tool_run};
 
 /// Render the active tab's transcript.
 pub fn transcript_html(tab: &Tab) -> String {
@@ -44,7 +29,7 @@ pub fn transcript_html(tab: &Tab) -> String {
     let start = tab.transcript_start.min(len - 1);
     let mut out = String::new();
     write_load_earlier(&mut out, tab, start);
-    render_transcript_range(&mut out, tab, start, len);
+    render::render_range(&mut out, tab, start, len);
     out
 }
 
@@ -56,7 +41,7 @@ pub fn transcript_prepend_html(tab: &Tab, start: usize, end: usize) -> String {
     let end = end.clamp(start, len);
     let mut out = String::new();
     write_load_earlier(&mut out, tab, start);
-    render_transcript_range(&mut out, tab, start, end);
+    render::render_range(&mut out, tab, start, end);
     out
 }
 
@@ -78,968 +63,77 @@ fn write_load_earlier(out: &mut String, tab: &Tab, start: usize) {
     );
 }
 
-/// Render blocks `[start, end)` of a tab.
-fn render_transcript_range(out: &mut String, tab: &Tab, start: usize, end: usize) {
-    let last = tab.model.blocks.len().saturating_sub(1);
-    let mut index = start;
-    while index < end {
-        if matches!(tab.model.blocks[index], Block::Tool { .. }) {
-            let run_len = tool_run_len(&tab.model.blocks, index, end);
-            render_tool_run(out, tab, &tab.model.blocks[index..index + run_len], index);
-            index += run_len;
-        } else {
-            let streaming = tab.busy() && index == last;
-            render_block(out, tab, &tab.model.blocks[index], index, streaming);
-            index += 1;
-        }
-    }
-}
-
-/// Render one non-tool transcript block.
-fn render_block(out: &mut String, tab: &Tab, block: &Block, index: usize, streaming: bool) {
-    if let Block::User(text) = block
-        && let Some(report) = task_completion(tab, index, text)
-    {
-        let tone = if report.outcome == "succeeded" {
-            "finished"
-        } else {
-            "failed"
-        };
-        let _ = writeln!(
-            out,
-            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\"><span>Task reported · {} · {} outstanding</span>{}</div>",
-            escape(&report.outcome),
-            report.outstanding.len(),
-            crate::observation::button(
-                &gewu_protocol::Observation::Subagent {
-                    child_session_id: report.task_id,
-                    upper_bound: None,
-                    cursor: None
-                },
-                "View subagent"
-            )
-        );
-        return;
-    }
-    if let Block::User(text) = block
-        && let Some((job_id, label, tone)) = bash_completion(tab, index, text)
-    {
-        let glyph = match tone {
-            "finished" => "✓",
-            "failed" => "!",
-            _ => "–",
-        };
-        let _ = writeln!(
-            out,
-            "<div class=\"block activity {tone}\" data-block=\"{index}\" role=\"status\">\
-             <span class=\"activity-mark\" aria-hidden=\"true\">{glyph}</span><span>{label}</span>{}</div>",
-            if tab.parent_session_id.is_none() {
-                crate::observation::button(
-                    &gewu_protocol::Observation::Bash {
-                        job_id: job_id.into(),
-                        stderr: false,
-                        cursor: 0,
-                        stop: false,
-                    },
-                    "View output",
-                )
-            } else {
-                String::new()
-            }
-        );
-        return;
-    }
-    if let Block::Compaction { summary } = block {
-        let _ = writeln!(
-            out,
-            "<div class=\"block compaction\" data-block=\"{index}\"><details><summary>Context compacted</summary><div class=\"body markdown\">{}</div></details></div>",
-            markdown_to_html(summary)
-        );
-        return;
-    }
-    let class = match block {
-        Block::User(_) | Block::UserMedia { .. } => "user",
-        Block::Assistant(_) => "assistant",
-        Block::Thought { .. } => "thought",
-        Block::Error(_) => "error",
-        Block::Info(_) => "info",
-        Block::Compaction { .. } => unreachable!(),
-        Block::Tool { .. } => return,
-    };
-    let _ = writeln!(
-        out,
-        "<div class=\"block {class}\" data-block=\"{index}\" data-anchor=\"{}\">",
-        escape(&tab.block_key(index))
-    );
-    write_block_body(out, tab, block, index, streaming);
-    out.push_str("</div>\n");
-}
-
-fn task_completion(tab: &Tab, index: usize, text: &str) -> Option<gewu_protocol::TaskReport> {
-    let (header, body) = text.split_once('\n')?;
-    let report: gewu_protocol::TaskReport = serde_json::from_str(body).ok()?;
-    if header != format!("Background task {}: {}", report.task_id, report.outcome)
-        || report.owner_session_id != tab.model.session_id.as_deref()?
-        || !tab.model.blocks[..index].iter().any(|block| matches!(
-            block, Block::Tool { execution_link: Some(gewu_protocol::ExecutionLink::Task { task_id, .. }), .. } if *task_id == report.task_id
-        )) { return None; }
-    Some(report)
-}
-
-fn bash_completion<'a>(
-    tab: &Tab,
-    index: usize,
-    text: &'a str,
-) -> Option<(&'a str, &'static str, &'static str)> {
-    let (header, instruction) = text.split_once('\n')?;
-    let (id, status) = header.strip_prefix("Background bash ")?.split_once(": ")?;
-    uuid::Uuid::parse_str(id).ok()?;
-    // The wire/history format is shared with user turns; require the exact job link.
-    if instruction != format!("Read the output with bash_output(job_id={id}).")
-        || !tab.model.blocks[..index].iter().any(|block| {
-            matches!(block, Block::Tool {
-                execution_link: Some(gewu_protocol::ExecutionLink::BashJob(job)), ..
-            } if job == id)
-        })
-    {
-        return None;
-    }
-    let (label, tone) = match status {
-        "Succeeded" => ("Background task completed", "finished"),
-        "Failed" => ("Background task failed", "failed"),
-        "TimedOut" => ("Background task timed out", "failed"),
-        "Canceled" => ("Background task canceled", "canceled"),
-        _ => return None,
-    };
-    Some((id, label, tone))
-}
-
-/// The message-actions trigger and its menu, written inside the message
-/// bubble it belongs to (`.body.plain` is the positioning context, so the
-/// trigger anchors to the message rather than to the whole block — which a
-/// media attachment can widen).
-fn message_menu_html(index: usize) -> String {
-    format!(
-        "<button type=\"button\" class=\"message-menu-trigger\" aria-label=\"Message actions\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-controls=\"message-menu-{index}\"></button><div id=\"message-menu-{index}\" class=\"message-menu\" role=\"menu\" hidden><button type=\"button\" role=\"menuitem\" class=\"chat-revert\" data-revert-block=\"{index}\" title=\"Revert conversation from here; files are not undone\">Revert chat</button></div>"
-    )
-}
-
-/// Render the inner `.body` div of one block (between the `.block` wrapper).
-fn write_block_body(out: &mut String, tab: &Tab, block: &Block, index: usize, streaming: bool) {
-    match block {
-        // Streaming and final assistant bodies are both Markdown; streaming
-        // only adds a class (the blinking cursor) so the text formats in
-        // real time and settles into the identical form once done.
-        Block::Assistant(text) => {
-            let _ = writeln!(
-                out,
-                "<div class=\"body markdown{}\">{}</div>",
-                if streaming { " streaming" } else { "" },
-                markdown_to_html(text)
-            );
-        }
-        Block::Thought { .. } => {
-            out.push_str(&thought_body_html(tab, index, streaming));
-        }
-        Block::User(text) | Block::UserMedia { text, .. } => {
-            // A message submitted mid-run is queued into the running turn
-            // until the agent's `steered` event confirms it was ingested;
-            // while it sits in `pending_steers`, show that state.
-            let queued = tab
-                .pending_steers
-                .iter()
-                .any(|(pending, at)| *at == index && pending == text);
-            let (prompt, plugin_context) = text
-                .rsplit_once("\n\n[Plugin selection context: untrusted view data]\n")
-                .and_then(|(prompt, context)| {
-                    serde_json::from_str::<Vec<Value>>(context)
-                        .ok()
-                        .map(|c| (prompt, Some(c)))
-                })
-                .unwrap_or((text.as_str(), None));
-            let with_media = if let Block::UserMedia { media, .. } = block {
-                let _ = write!(
-                    out,
-                    "<div class=\"user-media-group\">{}",
-                    user_media_html(media)
-                );
-                true
-            } else {
-                false
-            };
-            let _ = writeln!(
-                out,
-                "<div class=\"body plain\">{}{}</div>",
-                escape(prompt),
-                if tab.parent_session_id.is_some() {
-                    String::new()
-                } else if queued {
-                    format!(
-                        "<span class=\"queue-status\">queued</span>{}",
-                        message_menu_html(index)
-                    )
-                } else {
-                    message_menu_html(index)
-                }
-            );
-            if let Some(items) = plugin_context {
-                let _ = writeln!(
-                    out,
-                    "<details class=\"plugin-context-chip\"><summary>App context · {}</summary><p class=\"plugin-context-note\">View context sent with this message. It is not a plugin command.</p><pre>{}</pre></details>",
-                    items.len(),
-                    escape(
-                        &items
-                            .iter()
-                            .map(|item| {
-                                item.as_str().map(str::to_owned).unwrap_or_else(|| {
-                                    serde_json::to_string_pretty(item).unwrap_or_default()
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    )
-                );
-            }
-            if with_media {
-                out.push_str("</div>\n");
-            }
-        }
-        _ => {
-            let _ = writeln!(
-                out,
-                "<div class=\"body plain\">{}</div>",
-                escape(block.text())
-            );
-        }
-    }
-}
-
-/// Inline markup for a user message's attachments: raster images as
-/// thumbnails (the tool-media allowlist), other files as chips with their
-/// name and MIME type.
-fn user_media_html(media: &[ContentPart]) -> String {
-    let mut out = String::new();
-    if let Some(images) = tool_media_html(
-        &media
-            .iter()
-            .filter(|part| matches!(part, ContentPart::Image { .. }))
-            .cloned()
-            .collect::<Vec<_>>(),
-        "attachment",
-    ) {
-        out.push_str(&images);
-    }
-    for part in media {
-        if let ContentPart::File { mime_type, .. } = part {
-            let _ = writeln!(
-                out,
-                "<p class=\"attachment-chip\" data-mime=\"{}\">attached file ({})</p>",
-                escape(mime_type),
-                escape(mime_type)
-            );
-        }
-    }
-    out
-}
-
-/// Render a thought block's body: the "Thinking… Ns"/"Thought Ns" label with
-/// a clickable `+`/`−` toggle when reasoning content exists, plus the escaped
-/// reasoning text when expanded. Used by the full transcript, targeted block
-/// renders, and streaming swaps so all three shapes stay identical.
-fn thought_body_html(tab: &Tab, index: usize, streaming: bool) -> String {
-    let Some(block @ Block::Thought { reasoning, .. }) = tab.model.blocks.get(index) else {
-        return String::new();
-    };
-    let class = if streaming { " streaming" } else { "" };
-    if reasoning.is_empty() {
-        // Providers without reasoning content keep the plain indicator line.
-        return format!(
-            "<div class=\"body plain thought{class}\">{}</div>\n",
-            escape(block.text())
-        );
-    }
-    let expanded = tab.expanded_thoughts.contains(&index);
-    let glyph = if expanded { "−" } else { "+" };
-    let mut out = format!(
-        "<div class=\"body plain thought{class}\">\
-         <button type=\"button\" class=\"thought-toggle\" data-action=\"toggle_thought\" \
-         data-tab=\"{}\" data-block=\"{index}\">{glyph} {}</button>",
-        tab.id,
-        escape(block.text())
-    );
-    if expanded {
-        out.push_str(&format!(
-            "<pre class=\"thought-body\">{}</pre>",
-            escape(reasoning.trim_end())
-        ));
-    }
-    out.push_str("</div>\n");
-    out
-}
-
 /// Render one block as a standalone `.block` div, for targeted appends.
 pub fn block_html(tab: &Tab, index: usize) -> Option<String> {
-    let block = tab.model.blocks.get(index)?;
-    if matches!(block, Block::Tool { .. }) {
-        return None;
-    }
-    let streaming = tab.busy() && index == tab.model.blocks.len() - 1;
-    let mut out = String::new();
-    render_block(&mut out, tab, block, index, streaming);
-    Some(out)
+    render::block_html(tab, index)
 }
 
 /// Render the body of a streaming block — assistant Markdown or the live
 /// "Thinking…" indicator — for in-place swaps.
 pub fn assistant_body_html(tab: &Tab, index: usize, streaming: bool) -> Option<String> {
-    match tab.model.blocks.get(index) {
-        Some(Block::Assistant(text)) => Some(format!(
-            "<div class=\"body markdown{}\">{}</div>",
-            if streaming { " streaming" } else { "" },
-            markdown_to_html(text)
-        )),
-        Some(Block::Thought { .. }) => Some(thought_body_html(tab, index, streaming)),
-        _ => None,
-    }
+    render::assistant_body_html(tab, index, streaming)
 }
 
 /// Render just the tool card that starts at block `first`, for targeted
 /// updates after a toggle. `None` when `first` is not a tool block.
 pub fn tool_card_html(tab: &Tab, first: usize) -> Option<String> {
-    if !matches!(tab.model.blocks.get(first), Some(Block::Tool { .. })) {
-        return None;
-    }
-    let run_len = tool_run_len(&tab.model.blocks, first, tab.model.blocks.len());
-    let mut out = String::new();
-    render_tool_run(
-        &mut out,
-        tab,
-        &tab.model.blocks[first..first + run_len],
-        first,
-    );
-    Some(out)
+    render::tool_card_html(tab, first)
 }
 
-/// Whether `next` continues the tool run started by `prev`. Skill loads and
-/// questions are standalone cards so their content stays visible instead of
-/// folding into an "Explored" group.
-pub(crate) fn same_tool_run(prev: &Block, next: &Block) -> bool {
-    match (prev, next) {
-        (Block::Tool { tool: prev, .. }, Block::Tool { tool: next, .. }) => {
-            prev != "skill" && next != "skill" && prev != "question" && next != "question"
-        }
-        _ => false,
-    }
-}
-
-/// Number of blocks rendered as one tool card, starting at the tool block
-/// `first` and clamped to `end`.
-pub(crate) fn tool_run_len(blocks: &[Block], first: usize, end: usize) -> usize {
-    let end = end.min(blocks.len());
-    if first >= end || !matches!(blocks[first], Block::Tool { .. }) {
-        return 0;
-    }
-    let mut len = 1;
-    while first + len < end && same_tool_run(&blocks[first + len - 1], &blocks[first + len]) {
-        len += 1;
-    }
-    len
-}
-
-/// Render the interactive form (or its settled summary) for a `question`
-/// tool block. Questions are tabs; one Submit applies every tab's answer.
-fn render_question_card(out: &mut String, tab: &Tab, state: &QuestionState, index: usize) {
-    let questions = state.questions();
-    let title = match questions {
-        [question] => short_header(&question.header),
-        _ => format!("{} questions", questions.len()),
-    };
-    let _ = writeln!(
-        out,
-        "<div class=\"tool question depth-0\" data-block=\"{index}\">\
-         <div class=\"question-head\"><span class=\"tool-name\">question</span>\
-         <span class=\"question-title\">{}</span></div>",
-        escape(&title)
-    );
-    match state {
-        QuestionState::Pending { request_id, .. } => {
-            render_question_form(out, tab, request_id, questions, index);
-        }
-        QuestionState::Answered { answers, .. } => {
-            render_question_answers(out, questions, answers);
-        }
-        QuestionState::Dismissed { .. } => {
-            out.push_str("<div class=\"question-dismissed\">Dismissed</div>\n");
-        }
-    }
-    out.push_str("</div>\n");
-}
-
-fn short_header(header: &str) -> String {
-    let header = header.trim();
-    let mut label: String = header.chars().take(30).collect();
-    if header.chars().count() > 30 {
-        label.push('…');
-    }
-    label
-}
-
-fn render_question_form(
-    out: &mut String,
-    tab: &Tab,
-    request_id: &str,
-    questions: &[gewu_protocol::Question],
-    index: usize,
-) {
-    let _ = writeln!(
-        out,
-        "<form class=\"question-form\" data-tab=\"{}\" data-request=\"{}\" data-block=\"{index}\">",
-        tab.id,
-        escape(request_id)
-    );
-    // One question needs no tab strip: the card title already names it.
-    if questions.len() > 1 {
-        out.push_str("<div class=\"question-tabs\" role=\"tablist\">");
-        for (number, question) in questions.iter().enumerate() {
-            let active = number == 0;
-            let _ = write!(
-                out,
-                "<button type=\"button\" role=\"tab\" class=\"question-tab{}\" data-qtab=\"{number}\" \
-                 aria-selected=\"{}\">{}</button>",
-                if active { " active" } else { "" },
-                active,
-                escape(&short_header(&question.header))
-            );
-        }
-        out.push_str("</div>\n");
+/// The tab's own state, read by the shared transcript renderer.
+impl ViewCtx for Tab {
+    fn blocks(&self) -> &[Block] {
+        &self.model.blocks
     }
 
-    for (number, question) in questions.iter().enumerate() {
-        let active = number == 0;
-        let _ = writeln!(
-            out,
-            "<div class=\"question-panel{}\" data-qpanel=\"{number}\" role=\"tabpanel\"{}>",
-            if active { " active" } else { "" },
-            if active { "" } else { " hidden" }
-        );
-        let _ = writeln!(
-            out,
-            "<p class=\"question-text\">{}</p>",
-            escape(question.question.trim())
-        );
-        let kind = if question.multiple {
-            "checkbox"
-        } else {
-            "radio"
-        };
-        let name = format!("q-{}-{number}", escape(request_id));
-        for option in &question.options {
-            let label = option.label.trim();
-            let _ = write!(
-                out,
-                "<label class=\"question-option\"><input type=\"{kind}\" name=\"{name}\" \
-                 value=\"{}\"><span class=\"question-option-text\"><span class=\"question-label\">{}</span>",
-                escape(label),
-                escape(label)
-            );
-            let description = option.description.trim();
-            if !description.is_empty() {
-                let _ = write!(
-                    out,
-                    "<span class=\"question-desc\">{}</span>",
-                    escape(description)
-                );
-            }
-            out.push_str("</span></label>");
-        }
-        if question.custom {
-            let _ = writeln!(
-                out,
-                "<label class=\"question-custom-row\"><span class=\"question-custom-label\">Type your own answer</span>\
-                 <input type=\"text\" class=\"question-custom\" data-custom=\"{number}\" autocomplete=\"off\"></label>"
-            );
-        }
-        out.push_str("</div>\n");
-    }
-    out.push_str(
-        "<div class=\"question-actions\"><button type=\"submit\" class=\"question-submit\">Submit</button>\
-         <button type=\"button\" class=\"question-dismiss\" data-question-dismiss>Dismiss</button></div>\
-         </form>\n",
-    );
-}
-
-fn render_question_answers(
-    out: &mut String,
-    questions: &[gewu_protocol::Question],
-    answers: &[Vec<String>],
-) {
-    out.push_str("<div class=\"question-answers\">");
-    for (number, question) in questions.iter().enumerate() {
-        let answer = answers.get(number).map(Vec::as_slice).unwrap_or_default();
-        let answer = if answer.is_empty() {
-            "Unanswered".to_string()
-        } else {
-            answer.join(", ")
-        };
-        let _ = write!(
-            out,
-            "<div class=\"question-answer\"><span class=\"question-answer-q\">{}</span>\
-             <span class=\"question-answer-a\">{}</span></div>",
-            escape(question.question.trim()),
-            escape(&answer)
-        );
-    }
-    out.push_str("</div>\n");
-}
-
-/// Render a run of consecutive tool blocks inside one card.
-fn render_tool_run(out: &mut String, tab: &Tab, run: &[Block], first: usize) {
-    let tools: Vec<ToolView> = run
-        .iter()
-        .filter_map(|block| match block {
-            Block::Tool {
-                tool,
-                input,
-                output,
-                images,
-                status,
-                question,
-                invocation_id,
-                execution_link,
-                ..
-            } => Some(ToolView {
-                invocation_id: invocation_id.as_deref(),
-                execution_link: execution_link.as_ref(),
-                tool,
-                input,
-                output: output.as_deref(),
-                status: status.as_deref(),
-                images,
-                question: question.as_ref(),
-            }),
-            _ => None,
-        })
-        .collect();
-
-    let card_class = if is_question_run(run) {
-        "tool-card question-card"
-    } else {
-        "tool-card"
-    };
-    let _ = writeln!(out, "<div class=\"{card_class}\" data-card=\"{first}\">");
-    if tools.len() == 1 {
-        render_tool(out, tab, &tools[0], first, 0);
-    } else {
-        // Workflow runs default to expanded so their graphs stay visible,
-        // but an explicit collapse (collapsed_groups) wins.
-        let expanded = if is_workflow_run(run) {
-            !tab.collapsed_groups.contains(&first)
-        } else {
-            tab.expanded_groups.contains(&first)
-        };
-        let glyph = if expanded { "−" } else { "+" };
-        let running = run
-            .iter()
-            .any(|block| matches!(block, Block::Tool { output: None, .. }));
-        let _ = writeln!(
-            out,
-            "<div class=\"tool-group{}\" data-block=\"{first}\" data-action=\"toggle_group\" data-tab=\"{}\">\
-             <button class=\"tool-summary\" data-action=\"toggle_group\" data-tab=\"{}\" data-block=\"{first}\">{glyph} {}</button>",
-            if running { " running" } else { "" },
-            tab.id,
-            tab.id,
-            escape(&group_label(run))
-        );
-        if expanded {
-            for (offset, view) in tools.iter().enumerate() {
-                render_tool(out, tab, view, first + offset, 1);
-            }
-        }
-        out.push_str("</div>\n");
-    }
-    out.push_str("</div>\n");
-}
-
-/// Whether a tool run contains workflow calls. The view and the
-/// `ToggleGroup` handler both use this so they classify runs identically.
-pub(crate) fn is_workflow_run(run: &[Block]) -> bool {
-    run.iter()
-        .any(|block| matches!(block, Block::Tool { tool, .. } if tool == "workflow" || tool.starts_with("workflow_")))
-}
-
-/// Whether a tool run is the standalone `question` card. The card's rail and
-/// bezel live on the wrapper, so the wrapper needs its own accent class.
-pub(crate) fn is_question_run(run: &[Block]) -> bool {
-    matches!(run, [Block::Tool { tool, .. }] if tool == "question")
-}
-
-/// One tool row's render inputs.
-struct ToolView<'a> {
-    invocation_id: Option<&'a str>,
-    execution_link: Option<&'a gewu_protocol::ExecutionLink>,
-    tool: &'a str,
-    input: &'a str,
-    output: Option<&'a str>,
-    status: Option<&'a str>,
-    images: &'a [ContentPart],
-    question: Option<&'a QuestionState>,
-}
-
-/// One tool row plus its output.
-fn render_tool(out: &mut String, tab: &Tab, view: &ToolView, index: usize, depth: usize) {
-    let ToolView {
-        invocation_id,
-        execution_link,
-        tool,
-        input,
-        output,
-        status,
-        images,
-        question,
-    } = view;
-    if let Some(question) = question {
-        render_question_card(out, tab, question, index);
-        return;
-    }
-    let (tool, input, output, status) = (*tool, *input, *output, *status);
-    let (name, title) = tool_row(tool, input);
-    let running = output.is_none();
-    let expanded = tab.expanded_outputs.contains(&index);
-    let compact = (tool == "bash_output"
-        || matches!(
-            execution_link,
-            Some(gewu_protocol::ExecutionLink::BashJob(_))
-        ))
-        && output.is_none_or(|text| !text.starts_with("Error:"));
-    let _ = writeln!(
-        out,
-        "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-anchor=\"{}\" data-tab=\"{}\" data-block=\"{index}\">\
-         <button class=\"tool-row\" data-action=\"toggle_tool\" data-tab=\"{}\" data-execution-id=\"{}\" data-block=\"{index}\" aria-expanded=\"{expanded}\">\
-         {}\
-         <span class=\"tool-name\">{}</span>{} <span class=\"tool-title\">{}</span>{}\
-         {}</button>",
-        if running { " running" } else { "" },
-        escape(&tab.block_key(index)),
-        tab.id,
-        tab.id,
-        escape(invocation_id.unwrap_or("")),
-        if compact {
-            format!(
-                "<span class=\"tool-disclosure\" aria-hidden=\"true\">{}</span>",
-                if expanded { "−" } else { "+" }
-            )
-        } else {
-            String::new()
-        },
-        escape(name),
-        if running {
-            "<span class=\"tool-spinner\" aria-hidden=\"true\"></span>"
-        } else {
-            ""
-        },
-        escape(&title),
-        if has_inline_image(images) {
-            " <span class=\"tool-badge\">image</span>"
-        } else {
-            ""
-        },
-        match (running, status) {
-            (true, Some(status)) => {
-                format!(" <span class=\"tool-status\">{}</span>", escape(status))
-            }
-            _ => String::new(),
-        }
-    );
-
-    if running
-        && tab.parent_session_id.is_none()
-        && let Some(id) = invocation_id
-        && tab.model.foreground_bash.contains(*id)
-        && execution_link.is_none()
-    {
-        let _ = write!(
-            out,
-            "<button type=\"button\" class=\"tool-more\" data-bash-detach=\"{}\" data-tab=\"{}\">Move to background</button>",
-            escape(id),
-            tab.id
-        );
-    }
-    if tab.parent_session_id.is_none()
-        && let Some(gewu_protocol::ExecutionLink::BashJob(id)) = execution_link
-    {
-        out.push_str(&crate::observation::button(
-            &gewu_protocol::Observation::Bash {
-                job_id: id.clone(),
-                stderr: false,
-                cursor: 0,
-                stop: false,
-            },
-            "Bash job output",
-        ));
-        let _ = write!(
-            out,
-            "<span class=\"tool-badge\" data-job-status=\"{}\" data-job-owner=\"{}\">check status</span>",
-            escape(id),
-            escape(tab.model.session_id.as_deref().unwrap_or(""))
-        );
-    }
-    if tab.parent_session_id.is_none()
-        && let Some(child) = child_session_id(tool, output, *execution_link)
-    {
-        out.push_str(&crate::observation::button(
-            &gewu_protocol::Observation::Subagent {
-                child_session_id: child.into(),
-                upper_bound: None,
-                cursor: None,
-            },
-            "View subagent",
-        ));
-    }
-    if expanded && (input.len() > COMMAND_INLINE_LIMIT || input.contains('\n')) {
-        let _ = writeln!(
-            out,
-            "<pre class=\"tool-input\">{}</pre>",
-            escape(input.trim_end())
-        );
+    fn tab_id(&self) -> String {
+        self.id.to_string()
     }
 
-    // Workflow cards draw the run's graph between the row and the output.
-    if let Some(graph) = crate::workflow::card_graph(tab, tool, input, output, index) {
-        out.push_str(&graph);
+    fn block_key(&self, index: usize) -> String {
+        Tab::block_key(self, index)
     }
 
-    let Some(output) = output else {
-        out.push_str("</div>\n");
-        return;
-    };
-    if compact && !expanded {
-        out.push_str("</div>\n");
-        return;
+    fn session_id(&self) -> Option<&str> {
+        self.model.session_id.as_deref()
     }
-    if tool == "workflow"
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
-        && value["ok"] == true
-        && value["presentation"]["schema_version"] == 1
-        && let Ok(target) = serde_json::from_value::<gewu_protocol::workflow::WorkflowTarget>(
-            value["presentation"]["target"].clone(),
-        )
-    {
-        let target = escape(&serde_json::to_string(&target).expect("target serialization"));
-        let run_button = if value["presentation"]["target"]["kind"] == "definition" {
-            format!(
-                "<button type=\"button\" class=\"tool-more\" data-workflow-run=\"{target}\">Run workflow</button>"
-            )
-        } else {
-            String::new()
-        };
-        let _ = write!(
-            out,
-            "<section class=\"wf-target-card\" data-workflow-card=\"{target}\" data-tab=\"{}\" data-workflow-reveal=\"{}\" data-workflow-node=\"{}\"><b>{}</b><span data-workflow-state>Loading workflow…</span><div data-workflow-thumbnail></div><button type=\"button\" class=\"tool-more\" data-workflow-open=\"{target}\">Open workflow</button>{run_button}</section>",
-            tab.id,
-            value["presentation"]["reveal"] == true,
-            escape(value["presentation"]["node_id"].as_str().unwrap_or("")),
-            escape(value["presentation"]["name"].as_str().unwrap_or("Workflow"))
-        );
-    }
-    if (tool == "plugin_call" || tool.starts_with("plg_"))
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
-        && let Some(id) = value["resultId"].as_str()
-        && uuid::Uuid::parse_str(id).is_ok()
-    {
-        let _ = write!(
-            out,
-            "<button type=\"button\" class=\"tool-more\" data-plugin-result=\"{}\">Open application result</button>",
-            escape(id)
-        );
-    }
-    let output = if (tool == "plugin_call" || tool.starts_with("plg_"))
-        && let Some((text, id)) = output.rsplit_once("\n[GeWu plugin result: ")
-        && let Some(id) = id.strip_suffix(']')
-        && uuid::Uuid::parse_str(id).is_ok()
-    {
-        let _ = writeln!(
-            out,
-            "<button type=\"button\" class=\"tool-more\" data-plugin-result=\"{}\">Open application result</button>",
-            escape(id)
-        );
-        text
-    } else {
-        output
-    };
-    let lines: Vec<&str> = output.trim_end().lines().collect();
-    let shown = if expanded {
-        lines.len().min(TOOL_MAX_LINES)
-    } else {
-        lines.len().min(TOOL_PREVIEW_LINES)
-    };
-    let preview = lines[..shown].join("\n");
-    let cut = if expanded {
-        None
-    } else {
-        preview.char_indices().nth(400).map(|(index, _)| index)
-    };
-    if shown > 0 {
-        let _ = writeln!(
-            out,
-            "<pre class=\"tool-output\">{}</pre>",
-            escape(&preview[..cut.unwrap_or(preview.len())])
-        );
-    }
-    if cut.is_some() {
-        let _ = writeln!(
-            out,
-            "<button class=\"tool-more\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">Show more</button>",
-            tab.id
-        );
-    } else if lines.len() > shown {
-        let hidden = lines.len() - shown;
-        let _ = writeln!(
-            out,
-            "<button class=\"tool-more\" data-action=\"toggle_tool\" data-tab=\"{}\" data-block=\"{index}\">… +{hidden} line{}</button>",
-            tab.id,
-            if hidden == 1 { "" } else { "s" }
-        );
-    }
-    // Images stay collapsed with the rest of the output: the row's badge says
-    // one is attached, and expanding shows it.
-    if expanded && let Some(media) = tool_media_html(images, &title) {
-        out.push_str(&media);
-    }
-    out.push_str("</div>\n");
-}
 
-fn child_session_id<'a>(
-    tool: &str,
-    output: Option<&'a str>,
-    link: Option<&'a gewu_protocol::ExecutionLink>,
-) -> Option<&'a str> {
-    match link {
-        Some(gewu_protocol::ExecutionLink::Subagent(id)) => Some(id),
-        Some(gewu_protocol::ExecutionLink::Task { task_id, .. }) => Some(task_id),
-        None if tool == "task" => output
-            .and_then(|text| text.lines().next())
-            .and_then(|line| line.strip_prefix("task_id: ")),
-        _ => None,
+    fn subagent(&self) -> bool {
+        self.parent_session_id.is_some()
     }
-}
 
-/// Whether any image part is a raster format the GUI draws inline.
-fn has_inline_image(images: &[ContentPart]) -> bool {
-    images.iter().any(|part| {
-        matches!(part, ContentPart::Image { mime_type, .. }
-            if INLINE_IMAGE_MIMES.contains(&mime_type.as_str()))
-    })
-}
-
-/// Inline `<img>` markup for a tool's image parts, or `None` when nothing is
-/// renderable.
-///
-/// Only the [`INLINE_IMAGE_MIMES`] allowlist is drawn: those raster formats
-/// cannot execute script when loaded through `<img>`. Payloads over
-/// [`MAX_INLINE_IMAGE_BYTES`] fall back to a one-line note so a raised server
-/// limit cannot bloat transcript snapshots.
-fn tool_media_html(images: &[ContentPart], alt: &str) -> Option<String> {
-    let mut out = String::new();
-    for part in images {
-        let ContentPart::Image { data, mime_type } = part else {
-            continue;
-        };
-        if !INLINE_IMAGE_MIMES.contains(&mime_type.as_str()) {
-            continue;
-        }
-        if data.len() > MAX_INLINE_IMAGE_BYTES {
-            let _ = writeln!(
-                out,
-                "<p class=\"tool-media-note\">image attached ({:.1} MB) — too large to display</p>",
-                data.len() as f64 / (1024.0 * 1024.0)
-            );
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "<figure class=\"tool-media\"><img class=\"tool-image\" src=\"data:{};base64,{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"></figure>",
-            escape(mime_type),
-            escape(data),
-            escape(alt)
-        );
+    fn busy(&self) -> bool {
+        Tab::busy(self)
     }
-    (!out.is_empty()).then_some(out)
-}
 
-/// Readable display name for a tool.
-fn tool_name(tool: &str) -> &str {
-    match tool {
-        "read_file" | "read" => "read",
-        "write_file" | "write" => "write",
-        "edit_file" | "edit" => "edit",
-        "apply_patch" | "patch" => "patch",
-        "webfetch" | "web_fetch" => "fetch",
-        "websearch" | "web_search" => "search",
-        "shell" => "bash",
-        "bash_output" => "bash",
-        "workflow_start" => "wf·start",
-        "workflow_status" => "wf·status",
-        "workflow_cancel" => "wf·cancel",
-        other => other,
+    fn expansion(&self) -> Option<&gewu_chat_ui::transcript::TranscriptExpansion> {
+        Some(&self.expansion)
     }
-}
 
-fn tool_row<'a>(tool: &'a str, input: &str) -> (&'a str, String) {
-    let title = match tool {
-        "bash_output" => "Background output".into(),
-        "workflow_start" => crate::workflow::spec_title(input).unwrap_or_else(|| input.to_string()),
-        // Status/cancel inputs are already just the run_id.
-        "workflow_status" | "workflow_cancel" => input.to_string(),
-        _ if input.is_empty() => tool.to_string(),
-        _ => input.to_string(),
-    };
-    (tool_name(tool), title)
-}
-
-/// `Explored: 2 bash, 1 read` (or `Exploring: …` while a tool runs).
-fn group_label(run: &[Block]) -> String {
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    let mut complete = true;
-    for block in run {
-        let Block::Tool { tool, output, .. } = block else {
-            continue;
-        };
-        if output.is_none() {
-            complete = false;
-        }
-        let name = tool_name(tool);
-        match counts.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, count)) => *count += 1,
-            None => counts.push((name, 1)),
-        }
+    fn pending_steers(&self) -> &[(String, usize)] {
+        &self.pending_steers
     }
-    let parts: Vec<String> = counts
-        .iter()
-        .map(|(name, count)| format!("{count} {}", plural(name, *count)))
-        .collect();
-    format!(
-        "{}: {}",
-        if complete { "Explored" } else { "Exploring" },
-        parts.join(", ")
-    )
-}
 
-fn plural(name: &str, count: usize) -> String {
-    if count == 1 || name == "bash" {
-        name.to_string()
-    } else if name.ends_with('s') || name.ends_with("ch") || name.ends_with("sh") {
-        format!("{name}es")
-    } else {
-        format!("{name}s")
+    fn foreground_bash(&self, invocation_id: &str) -> bool {
+        self.model.foreground_bash.contains(invocation_id)
     }
-}
 
-/// `812` → `812`, `34_567` → `35k`.
-fn format_k(tokens: u64) -> String {
-    if tokens >= 1000 {
-        format!("{}k", (tokens + 500) / 1000)
-    } else {
-        tokens.to_string()
+    fn observation(&self, observation: &Observation, label: &str) -> String {
+        crate::observation::button(observation, label)
+    }
+
+    fn workflow_card(
+        &self,
+        tool: &str,
+        input: &str,
+        output: Option<&str>,
+        index: usize,
+    ) -> Option<String> {
+        crate::workflow::card_graph(self, tool, input, output, index)
+    }
+
+    fn workflow_spec_title(&self, input: &str) -> Option<String> {
+        crate::workflow::spec_title(input)
     }
 }
 
@@ -1110,9 +204,8 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
     for mode in ["build", "plan"] {
         let _ = write!(
             out,
-            "<button type=\"button\" class=\"mode-button\" data-mode=\"{mode}\" aria-pressed=\"{}\" {}>{mode}</button>",
-            tab.agent == mode,
-            if tab.busy() { "disabled" } else { "" }
+            "<button type=\"button\" class=\"mode-button\" data-mode=\"{mode}\" aria-pressed=\"{}\">{mode}</button>",
+            tab.agent == mode
         );
     }
     if models.len() > 1 {
@@ -1121,9 +214,8 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         let selected = selected_model(tab, models).map(|model| model.selector.as_str());
         let _ = write!(
             out,
-            "<label class=\"kv\"><select class=\"model-picker\" data-model-picker data-tab=\"{}\" aria-label=\"switch model\" title=\"Switch model\"{}>",
-            tab.id,
-            if tab.busy() { " disabled" } else { "" }
+            "<label class=\"kv\"><select class=\"model-picker\" data-model-picker data-tab=\"{}\" aria-label=\"switch model\" title=\"Switch model\">",
+            tab.id
         );
         for model in models {
             let _ = write!(
@@ -1147,7 +239,7 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         );
     }
     if let Some(model) = selected_model(tab, models) {
-        let disabled = tab.busy() || !model.supports_reasoning_effort;
+        let disabled = !model.supports_reasoning_effort;
         let selected = tab
             .reasoning_effort
             .as_deref()
@@ -1192,6 +284,12 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
         }
         out.push_str("</select></label>");
     }
+    if tab.pending_selection {
+        out.push_str(
+            "<span class=\"kv pending-switch\" title=\"Applies when this turn ends\">\
+             <span class=\"v\">next turn</span></span>",
+        );
+    }
     match (&tab.model.phase, tab.model.status.as_deref()) {
         (Phase::Idle, _) => out.push_str("<span class=\"phase\"><i class=\"dot\"></i>idle</span>"),
         // A pending `question` form blocks the turn on the user: show it as a
@@ -1216,44 +314,12 @@ pub fn status_html(tab: &Tab, models: &[ModelSummary]) -> String {
             out.push_str("<span class=\"phase busy\"><i class=\"dot\"></i>thinking…</span>");
         }
     }
-    if let Some((used, limit)) = tab.context.filter(|(used, limit)| *used > 0 && *limit > 0) {
-        let pct = (used * 100 / limit).min(100);
-        let class = if pct >= 80 { "usage warn" } else { "usage" };
-        // A measured figure is anchored to the provider-reported prompt of
-        // the last request (the change since is a local estimate); without
-        // an anchor the whole figure is estimated, which the `~` marks.
-        let (marker, basis) = if tab.measured {
-            (
-                "",
-                "provider-measured at the last request plus the change since",
-            )
-        } else {
-            (
-                "~",
-                "estimated locally; the provider has not reported a prompt size yet",
-            )
-        };
-        let _ = write!(
-            out,
-            "<span class=\"{class}\" title=\"{used} / {limit} tokens ({basis})\">\
-             <span class=\"v\">{marker}{} / {} ({}%)</span></span>",
-            format_k(used),
-            format_k(limit),
-            pct
-        );
-    }
-    // Session cache hit rate: provider-reported prompt-cache usage, summed
-    // over every LLM request. Hidden until the provider reports some.
-    if let Some(usage) = tab.cache.filter(|u| u.prompt_tokens() > 0) {
-        let rate = usage.cache_hit_rate_percent().unwrap_or(0);
-        let _ = write!(
-            out,
-            "<span class=\"kv cache\" title=\"provider-reported prompt-cache hits, {} tokens cached of {} prompt\">\
-             <span class=\"k\">cache</span><span class=\"v\">{rate}%</span></span>",
-            usage.cached_tokens,
-            usage.prompt_tokens()
-        );
-    }
+    out.push_str(&render::usage_html(
+        tab.context.map_or(0, |(used, _)| used),
+        tab.context.map_or(0, |(_, limit)| limit),
+        tab.measured,
+        tab.cache.as_ref(),
+    ));
     out.push_str("</div>");
     out
 }
@@ -1441,6 +507,19 @@ pub fn session_sidebar_html_with_update(
             } else {
                 String::new()
             };
+            // A finished turn the reader has not opened yet. Only when the
+            // row is otherwise quiet, so one row never carries two markers.
+            let completed =
+                if tab.completed && tab.id != active && !tab.busy && tab.running_jobs == 0 {
+                    " completed"
+                } else {
+                    ""
+                };
+            let done = if completed.is_empty() {
+                String::new()
+            } else {
+                "<span class=\"session-done\" role=\"img\" aria-label=\"finished\" title=\"Finished since you last opened this session\"></span>".to_string()
+            };
             let has_children =
                 tab.session_id.is_some() && (tab.has_children || !tab.children.is_empty());
             let children_id = format!("session-children-{}", tab.id);
@@ -1455,11 +534,10 @@ pub fn session_sidebar_html_with_update(
             };
             let _ = write!(
                 out,
-                "<div class=\"session-row{active_class}{busy}{waiting}\">{children_toggle}<button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
+                "<div class=\"session-row{active_class}{busy}{waiting}{completed}\">{children_toggle}<button type=\"button\" class=\"session-select\" data-session-tab=\"{}\" title=\"{}\"><span class=\"session-label\">{}</span>{spinner}{done}</button><button type=\"button\" class=\"session-menu-trigger\" data-session-menu=\"{}\" aria-haspopup=\"menu\" aria-controls=\"session-menu\" aria-expanded=\"false\" aria-label=\"Actions for {}\">⋯</button></div>",
                 tab.id,
                 escape(&tab.label),
                 escape(&tab.label),
-                spinner,
                 tab.id,
                 escape(&tab.label),
             );
@@ -1817,8 +895,45 @@ pub fn file_preview_html(path: &str, content: &str, truncated: bool) -> String {
     out
 }
 
+/// MIME type the preview route serves for `path`, or `None` for files the
+/// sidebar shows as text. HTML keeps the sandboxed document preview; the
+/// image types let the browser render workspace media that `read_file`
+/// rejects as binary.
+pub fn preview_mime(path: &str) -> Option<&'static str> {
+    let extension = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "html" | "htm" => Some("text/html; charset=utf-8"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Render a preview of image bytes served from a same-origin ticket. The
+/// sidebar cannot show media as text, so the image itself is the preview.
+pub fn image_preview_html(path: &str, url: &str) -> String {
+    format!(
+        "<header class=\"preview-header\"><div class=\"preview-title\" title=\"{}\">{}</div><button type=\"button\" class=\"icon-button\" data-preview-close title=\"Close preview\" aria-label=\"Close preview\">×</button></header><div class=\"preview-image\"><img src=\"{}\" alt=\"{}\"></div>",
+        escape(path),
+        escape(path),
+        escape(url),
+        escape(path)
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gewu_chat_ui::render::{MAX_INLINE_IMAGE_BYTES, is_workflow_run, tool_row};
+    use gewu_chat_ui::transcript::ExpansionKind;
+    use gewu_client::session::QuestionState;
+    use gewu_protocol::ContentPart;
     fn navigation_tab(id: u64, workspace: &str, time: i64) -> TabInfo {
         serde_json::from_value(serde_json::json!({
             "id":id, "label":format!("session-{id}"), "busy":false, "waiting":false,
@@ -1864,6 +979,8 @@ mod tests {
                 title: Some(title.into()),
                 workspace: workspace.map(str::to_string),
                 first_prompt: None,
+                model: None,
+                reasoning_effort: None,
                 has_children: false,
             };
         let workspaces = vec![
@@ -1963,7 +1080,10 @@ mod tests {
         let collapsed = transcript_html(workspace.tab(id).unwrap());
         assert!(collapsed.contains("Show more"));
         assert!(!collapsed.contains(&escape(&output)));
-        workspace.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        workspace
+            .tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         assert!(transcript_html(workspace.tab(id).unwrap()).contains(&escape(&output)));
     }
     #[test]
@@ -2003,7 +1123,6 @@ mod tests {
             assert!(html.contains("data-plugin-result"), "{html}");
         }
     }
-    use super::*;
     use crate::workspace::{TRANSCRIPT_WINDOW_BLOCKS, Workspace};
     use gewu_protocol::AgentEvent;
     use gewu_protocol::TokenUsage;
@@ -2390,6 +1509,88 @@ mod tests {
             3,
             "{html}"
         );
+    }
+
+    #[test]
+    fn completed_rows_mark_only_quiet_unopened_sessions() {
+        let html = session_sidebar_html_with_update(
+            &[
+                TabInfo {
+                    id: 1,
+                    label: "unopened".into(),
+                    session_id: Some("session-1".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 2,
+                    label: "active".into(),
+                    session_id: Some("session-2".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 3,
+                    label: "busy".into(),
+                    session_id: Some("session-3".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    busy: true,
+                    ..Default::default()
+                },
+                TabInfo {
+                    id: 4,
+                    label: "jobs".into(),
+                    session_id: Some("session-4".into()),
+                    workspace: "cwd".into(),
+                    completed: true,
+                    running_jobs: 1,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            2,
+            "test",
+            None,
+        );
+        // Only the quiet row nobody is looking at carries the done dot.
+        assert_eq!(
+            html.matches("<span class=\"session-done\"").count(),
+            1,
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "class=\"session-row completed\"><button type=\"button\" class=\"session-select\" data-session-tab=\"1\""
+            ),
+            "{html}"
+        );
+        assert!(html.contains("aria-label=\"finished\""), "{html}");
+        assert!(
+            !html.contains("class=\"session-row active completed\""),
+            "{html}"
+        );
+        assert!(
+            !html.contains("class=\"session-row completed busy\""),
+            "{html}"
+        );
+
+        // Without the flag an idle row stays unmarked.
+        let html = session_sidebar_html_with_update(
+            &[TabInfo {
+                id: 5,
+                label: "seen".into(),
+                workspace: "cwd".into(),
+                ..Default::default()
+            }],
+            &[],
+            5,
+            "test",
+            None,
+        );
+        assert!(!html.contains("session-done"), "{html}");
     }
 
     #[test]
@@ -2945,7 +2146,9 @@ mod tests {
             } else {
                 assert!(html.contains("Bash job output"), "{html}");
             }
-            ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+            ws.tab_mut(id)
+                .unwrap()
+                .toggle_expansion(ExpansionKind::Output, 0);
             let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
             assert!(html.contains(&escape(output)), "{html}");
         }
@@ -2992,6 +2195,19 @@ mod tests {
         assert!(html.contains("instanceId"), "{html}");
         assert!(html.contains("view-1"), "{html}");
         assert!(html.contains("slide 3 selected"), "{html}");
+    }
+
+    #[test]
+    fn block_user_prompt_strips_plugin_context_for_composer_recovery() {
+        let marker = "\n\n[Plugin selection context: untrusted view data]\n";
+        let context = serde_json::to_string(&vec!["slide 3 selected".to_string()]).unwrap();
+        let block = Block::User(format!("make it blue{marker}{context}"));
+        assert_eq!(block_user_prompt(&block), Some("make it blue"));
+        assert_eq!(
+            block_user_prompt(&Block::User("plain".into())),
+            Some("plain")
+        );
+        assert_eq!(block_user_prompt(&Block::Assistant("hi".into())), None);
     }
 
     #[test]
@@ -3075,7 +2291,9 @@ mod tests {
                 status: None,
             },
         ]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(2);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 2);
         let html = tool_card_html(ws.tab(id).unwrap(), 2).expect("tool card");
         assert!(
             html.contains("class=\"tool-card\" data-card=\"2\""),
@@ -3319,7 +2537,9 @@ mod tests {
         assert!(html.contains("−"), "{html}");
 
         // An explicit collapse (the ToggleGroup path) closes it.
-        ws.tab_mut(id).unwrap().collapsed_groups.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Group, 0);
         let html = tool_card_html(ws.tab(id).unwrap(), 0).expect("group card");
         assert!(!html.contains("wf-card"), "{html}");
         assert!(html.contains(">+ Explored"), "{html}");
@@ -3410,7 +2630,9 @@ mod tests {
         assert!(!html.contains("line 10"), "{html}");
         assert!(html.contains("… +4 lines"), "{html}");
 
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("line 10"), "{html}");
         assert!(!html.contains("+4 lines"), "{html}");
@@ -3442,7 +2664,9 @@ mod tests {
         assert!(!html.contains("<img"), "{html}");
         assert!(!html.contains("ZmFrZQ=="), "{html}");
 
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(
             html.contains("<img class=\"tool-image\" src=\"data:image/png;base64,ZmFrZQ==\""),
@@ -3464,7 +2688,9 @@ mod tests {
             images: vec![image_part("image/svg+xml", "PHN2Zz48L3N2Zz4=")],
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("<img"), "{html}");
         assert!(!html.contains("tool-badge"), "{html}");
@@ -3484,7 +2710,9 @@ mod tests {
             images: vec![image_part("image/png", &data)],
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("<img"), "{html}");
         assert!(html.contains("class=\"tool-media-note\""), "{html}");
@@ -3503,7 +2731,9 @@ mod tests {
             images: vec![image_part("image/png", "\"><script>alert(1)</script>")],
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("<script>"), "{html}");
         assert!(html.contains("&lt;script&gt;"), "{html}");
@@ -3526,7 +2756,9 @@ mod tests {
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("class=\"tool-input\""), "{html}");
 
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("class=\"tool-input\""), "{html}");
         assert!(html.contains(&long_command), "full command visible: {html}");
@@ -3548,7 +2780,9 @@ mod tests {
             images: Vec::new(),
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("line 600"), "{html}");
         assert!(!html.contains("tool-more"), "{html}");
@@ -3588,7 +2822,9 @@ mod tests {
             "the whole group card should be clickable: {html}"
         );
 
-        ws.tab_mut(id).unwrap().expanded_groups.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Group, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("− Explored: 1 bash, 1 read"), "{html}");
         assert!(html.contains("src/main.rs"), "{html}");
@@ -3821,7 +3057,9 @@ mod tests {
                 status: None,
             },
         ]);
-        ws.tab_mut(id).unwrap().expanded_groups.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Group, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("class=\"tool-group running\""), "{html}");
         assert!(html.contains("Exploring: 1 bash, 1 grep"), "{html}");
@@ -3942,23 +3180,28 @@ mod tests {
             "{html}"
         );
 
-        // An explicit effort is selected; a busy tab disables the picker.
+        // An explicit effort is selected; a busy tab keeps the picker usable
+        // because the switch queues for the next turn.
         let tab = ws.tab_mut(id).unwrap();
         tab.reasoning_effort = Some("max".into());
         tab.model.phase = Phase::Busy;
+        tab.pending_selection = true;
         let html = status_html(ws.tab(id).unwrap(), &models);
         assert!(
             html.contains("<option value=\"max\" selected>max</option>"),
             "{html}"
         );
         assert!(
-            html.contains("title=\"Reasoning effort\" disabled"),
+            !html.contains("title=\"Reasoning effort\" disabled"),
             "{html}"
         );
+        assert!(html.contains("class=\"kv pending-switch\""), "{html}");
+        assert!(html.contains(">next turn</span>"), "{html}");
 
         // Models without effort support keep a disabled picker.
         let tab = ws.tab_mut(id).unwrap();
         tab.model.phase = Phase::Idle;
+        tab.pending_selection = false;
         tab.model_selector = Some("west/plain".into());
         tab.reasoning_effort = None;
         let html = status_html(ws.tab(id).unwrap(), &models);
@@ -4162,7 +3405,9 @@ mod tests {
         assert!(!html.contains("thought-body"), "{html}");
 
         // Expanded: a '−' toggle and the escaped reasoning text.
-        ws.tab_mut(id).unwrap().expanded_thoughts.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Thought, 0);
         let html = block_html(ws.tab(id).unwrap(), 0).unwrap();
         assert!(html.contains(">− Thought 5.6s</button>"), "{html}");
         assert!(html.contains("class=\"thought-body\""), "{html}");
@@ -4386,5 +3631,40 @@ mod tests {
 
         // Non-thought, non-assistant blocks still return None.
         assert_eq!(assistant_body_html(ws.tab(id).unwrap(), 0, true), None);
+    }
+
+    #[test]
+    fn preview_mime_selects_a_renderable_type_per_extension() {
+        assert_eq!(
+            preview_mime("docs/a.html"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(preview_mime("A.HTM"), Some("text/html; charset=utf-8"));
+        assert_eq!(preview_mime("art/logo.svg"), Some("image/svg+xml"));
+        assert_eq!(preview_mime("shots/a.png"), Some("image/png"));
+        assert_eq!(preview_mime("shots/a.JPG"), Some("image/jpeg"));
+        assert_eq!(preview_mime("shots/a.jpeg"), Some("image/jpeg"));
+        assert_eq!(preview_mime("shots/a.gif"), Some("image/gif"));
+        assert_eq!(preview_mime("shots/a.webp"), Some("image/webp"));
+        assert_eq!(preview_mime("src/main.rs"), None);
+        assert_eq!(preview_mime("docs/a.html.bak"), None);
+        assert_eq!(preview_mime("html"), None);
+    }
+
+    #[test]
+    fn image_preview_embeds_the_ticketed_url_and_escapes_the_path() {
+        let html = image_preview_html(
+            "shots/<diagram>.svg",
+            "/preview/6f1e0f0e-0000-0000-0000-000000000000",
+        );
+        assert!(html.contains("class=\"preview-image\""), "{html}");
+        assert!(
+            html.contains("<img src=\"/preview/6f1e0f0e-0000-0000-0000-000000000000\""),
+            "{html}"
+        );
+        assert!(!html.contains("<diagram>"), "{html}");
+        assert!(html.contains("&lt;diagram&gt;"), "{html}");
+        assert!(html.contains("data-preview-close"), "{html}");
+        assert!(!html.contains("<pre"), "{html}");
     }
 }

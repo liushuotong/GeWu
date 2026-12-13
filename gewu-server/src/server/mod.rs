@@ -133,6 +133,106 @@ impl Subscriber {
     }
 }
 
+/// The turn state a (re)connecting subscriber needs, cloned under the turn
+/// lock.
+///
+/// Snapshot construction reads storage and writes a socket, so it runs on a
+/// clone: a subscriber must never make the agent's next publish wait on I/O,
+/// and the turn lock is exactly what that publish waits on.
+struct LiveView {
+    request_id: String,
+    messages: Vec<Message>,
+    frames: Vec<ServerMessage>,
+    busy: bool,
+    seq: u64,
+    model: String,
+    reasoning_effort: Option<String>,
+    updated_at_ms: Option<i64>,
+    history_upper: Option<i64>,
+}
+
+/// Live frames kept per turn before the turn is cancelled: a turn that
+/// streams more than this has no reconnectable state left worth keeping in
+/// memory.
+const MAX_TURN_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// How often a running turn is probed for progress.
+const TURN_STALL_PROBE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The turn lock only guards memory work, so holding it this long means
+/// something is awaited under it and the agent is blocked behind it.
+const TURN_STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A turn that publishes nothing for this long is reported. Longer than a
+/// model request, which is legitimately silent while it runs.
+const TURN_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long the agent may wait for the turn lock, or a subscriber attach may
+/// take, before it is logged.
+const SLOW_TURN_LOCK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Watches a running turn and reports stalls.
+///
+/// It only ever `try_lock`s the turn, so a held lock is reported instead of
+/// hanging the watchdog, and it stays silent while the turn makes progress.
+fn watch_turn(session_id: &str, request_id: &str, turn: Arc<Mutex<LiveTurn>>) {
+    let session_id = session_id.to_owned();
+    let request_id = request_id.to_owned();
+    tokio::spawn(async move {
+        let mut last_progress = std::time::Instant::now();
+        let mut lock_free = std::time::Instant::now();
+        let mut reported = std::time::Instant::now();
+        let mut seq = 0;
+        loop {
+            tokio::time::sleep(TURN_STALL_PROBE).await;
+            let mut lock_held = true;
+            if let Ok(live) = turn.try_lock() {
+                if !live.busy {
+                    return;
+                }
+                lock_held = false;
+                lock_free = std::time::Instant::now();
+                if live.seq != seq {
+                    seq = live.seq;
+                    last_progress = std::time::Instant::now();
+                }
+            }
+            if reported.elapsed() < TURN_STALL_AFTER {
+                continue;
+            }
+            if lock_held && lock_free.elapsed() >= TURN_STALL_AFTER {
+                reported = std::time::Instant::now();
+                warn!(
+                    session_id,
+                    request_id,
+                    locked_ms = lock_free.elapsed().as_millis() as u64,
+                    last_seq = seq,
+                    "turn lock held; something is awaited under it and the agent is blocked"
+                );
+            } else if last_progress.elapsed() >= TURN_QUIET_AFTER {
+                reported = std::time::Instant::now();
+                warn!(
+                    session_id,
+                    request_id,
+                    quiet_ms = last_progress.elapsed().as_millis() as u64,
+                    last_seq = seq,
+                    "turn published nothing; the agent may be stuck instead of working"
+                );
+            }
+        }
+    });
+}
+
+/// Why a turn ended, for the turn-end log.
+fn turn_end_reason(failure: &Option<String>, live: &LiveTurn) -> &'static str {
+    match failure {
+        None => "completed",
+        Some(_) if live.interrupted => "interrupted",
+        Some(_) if live.budget_exceeded => "frame_budget",
+        Some(_) => "error",
+    }
+}
+
 /// Session-owned execution and reconnect state. Socket writers never own
 /// the worker and never backpressure it.
 struct LiveTurn {
@@ -147,12 +247,18 @@ struct LiveTurn {
     model: String,
     /// The explicit reasoning effort the turn runs on, echoed in snapshots.
     reasoning_effort: Option<String>,
+    /// Model, effort, and profile switches accepted while the turn ran.
+    /// Applied when it ends so the running ask keeps its starting settings.
+    pending: Option<PendingSwitch>,
     /// Notified (waiters) when `busy` flips back to false at turn
     /// finalization, so interrupts await completion without spinning.
     done: Arc<tokio::sync::Notify>,
     subscribers: Vec<Subscriber>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     interrupted: bool,
+    /// Set when the frame budget cancelled the turn, so the finalizer can
+    /// tell a client interrupt from a server-side one.
+    budget_exceeded: bool,
     terminal: Option<ServerMessage>,
     history_upper: Option<i64>,
 }
@@ -168,13 +274,34 @@ impl LiveTurn {
         });
     }
 
+    fn view(&self) -> LiveView {
+        LiveView {
+            request_id: self.request_id.clone(),
+            messages: self.messages.clone(),
+            frames: self.frames.clone(),
+            busy: self.busy,
+            seq: self.seq,
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            updated_at_ms: self.updated_at_ms,
+            history_upper: self.history_upper,
+        }
+    }
+
     fn publish(&mut self, message: ServerMessage) {
         self.seq += 1;
         let line = message.to_line();
         self.bytes += line.len();
-        if self.bytes > 16 * 1024 * 1024
+        if self.bytes > MAX_TURN_FRAME_BYTES
             && let Some(cancel) = self.cancel.take()
         {
+            self.budget_exceeded = true;
+            warn!(
+                request_id = self.request_id.as_str(),
+                bytes = self.bytes,
+                frames = self.frames.len(),
+                "turn exceeded the live frame budget; cancelling it so the session can resync"
+            );
             let _ = cancel.send(());
         }
         // Disconnect slow readers rather than silently losing updates.
@@ -182,6 +309,21 @@ impl LiveTurn {
             .retain_mut(|subscriber| subscriber.send_message(&message));
         self.frames.push(message);
     }
+}
+
+/// A model, effort, or profile switch accepted during a running turn.
+///
+/// The running ask keeps the settings it started with; the switch applies at
+/// teardown. Later requests of the same kind replace earlier ones, so the
+/// last choice wins.
+#[derive(Debug, Default, Clone)]
+struct PendingSwitch {
+    /// Target model selector (`endpoint/model`).
+    model: Option<String>,
+    /// Explicit effort request; `Some(None)` selects the model default.
+    effort: Option<Option<String>>,
+    /// Target agent profile name.
+    agent: Option<String>,
 }
 
 fn title_message(session_id: &str, title: String) -> ServerMessage {
@@ -242,80 +384,145 @@ async fn publish_idle_snapshot(state: &ServerState, session_id: &str, messages: 
     });
 }
 
+/// Register a subscriber on a session's turn and write its initial snapshot.
+///
+/// The turn lock guards what the agent's next publish waits on, so it is only
+/// ever held for memory work here: the snapshot is built from a [`LiveView`]
+/// clone and written with non-blocking sends. A subscriber that stops reading
+/// is disconnected instead of stalling the running turn.
 async fn attach_subscriber(
     state: &ServerState,
     session_id: &str,
     mut subscriber: Subscriber,
 ) -> Result<(), RequestError> {
+    let started = std::time::Instant::now();
+    let is_child = subscriber.child.is_some();
     let title = gewu_storage::session_title(&state.bootstrap.pool, session_id)
         .await
         .map_err(|error| RequestError::Failed(error.to_string()))?;
     let turn = state.turns.lock().await.get(session_id).cloned();
-    if let Some(turn) = turn {
-        let mut live = turn.lock().await;
-        // Hold the turn lock through snapshot send and registration; a
-        // publisher cannot send an event into the snapshot/live gap.
-        let snapshot = subagents::snapshot(state, session_id, &live, &mut subscriber).await?;
-        subscriber
-            .out
-            .send(snapshot.to_line())
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        if subscriber.child.is_some() {
-            live.subscribers
-                .retain(|s| !s.out.same_channel(&subscriber.out));
-            live.subscribers.push(subscriber);
-            return Ok(());
+    // Replay material is gathered before the turn is locked so the critical
+    // section below stays free of storage and socket waits.
+    let replay = if is_child {
+        Replay::default()
+    } else {
+        subscribe_replay(state, session_id).await?
+    };
+    let (live, view) = match turn {
+        Some(turn) => {
+            let view = {
+                let mut live = turn.lock().await;
+                // A reconnecting subscriber replaces the earlier one on the
+                // same channel, so frames published while the snapshot is
+                // built are replayed below instead of being delivered twice.
+                live.subscribers
+                    .retain(|s| !s.out.same_channel(&subscriber.out));
+                live.view()
+            };
+            (turn, view)
         }
-        // Replay the latest workflow state so a reconnecting UI can draw
-        // live graphs again. Sent under the turn lock, so no live publish
-        // can slip between the snapshot and its workflow state.
-        let runs: Vec<WorkflowRunState> = state
-            .workflows
-            .lock()
-            .await
-            .get(session_id)
-            .map(|runs| runs.values().cloned().collect())
-            .unwrap_or_default();
-        for run in runs {
-            subscriber
-                .out
-                .send(
-                    ServerMessage::WorkflowProgress {
-                        session_id: session_id.to_owned(),
-                        run,
-                    }
-                    .to_line(),
-                )
-                .await
-                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        }
-        live.subscribers
-            .retain(|s| !s.out.same_channel(&subscriber.out));
-        replay_workflow_completions(state, session_id, &mut subscriber).await?;
-        if let Some(updated_at_ms) = live.updated_at_ms {
-            subscriber
-                .out
-                .send(
-                    ServerMessage::SessionActivity {
-                        session_id: session_id.into(),
-                        updated_at_ms,
-                    }
-                    .to_line(),
-                )
-                .await
-                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        }
-        if let Some(title) = title {
-            subscriber
-                .out
-                .send(title_message(session_id, title).to_line())
-                .await
-                .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        }
-        live.subscribers.push(subscriber);
-        return Ok(());
+        None => fresh_turn(state, session_id, &subscriber).await?,
+    };
+    let mut snapshot = subagents::snapshot(state, session_id, &view, &mut subscriber).await?;
+    let built = started.elapsed();
+    let lock_wait = std::time::Instant::now();
+    let mut live = live.lock().await;
+    let wait = lock_wait.elapsed();
+    if let ServerMessage::SessionSnapshot { busy, seq, .. } = &mut snapshot {
+        // The snapshot was built from a view captured before this lock, so
+        // the turn may have ended meanwhile: report its current state rather
+        // than leaving the client waiting on a finished turn.
+        *busy = live.busy;
+        *seq = live.seq;
     }
+    let line = snapshot.to_line();
+    if built > SLOW_TURN_LOCK || wait > SLOW_TURN_LOCK {
+        info!(
+            session_id,
+            snapshot_bytes = line.len(),
+            snapshot_ms = built.as_millis() as u64,
+            lock_wait_ms = wait.as_millis() as u64,
+            "slow subscriber attach"
+        );
+    }
+    if !subscriber.send(&line) {
+        return Err(RequestError::Failed("subscriber disconnected".into()));
+    }
+    if !is_child {
+        for run in replay.runs {
+            let line = ServerMessage::WorkflowProgress {
+                session_id: session_id.to_owned(),
+                run,
+            }
+            .to_line();
+            if !subscriber.send(&line) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+        for (line, _) in &replay.completions {
+            if !subscriber.send(line) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+        if let Some(updated_at_ms) = view.updated_at_ms {
+            let line = ServerMessage::SessionActivity {
+                session_id: session_id.into(),
+                updated_at_ms,
+            }
+            .to_line();
+            if !subscriber.send(&line) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+        if let Some(title) = title
+            && !subscriber.send(&title_message(session_id, title).to_line())
+        {
+            return Err(RequestError::Failed("subscriber disconnected".into()));
+        }
+    }
+    // Frames published while the snapshot was built: still under the lock, so
+    // nothing can slip between them and later live publishes.
+    if live.seq >= view.seq {
+        let extras = live.frames.get(view.frames.len()..).unwrap_or_default();
+        for frame in extras {
+            if !subscriber.send_message(frame) {
+                return Err(RequestError::Failed("subscriber disconnected".into()));
+            }
+        }
+    }
+    live.subscribers.push(subscriber);
+    drop(live);
+    mark_workflow_notifications_read(state, &replay.completions).await;
+    Ok(())
+}
+
+/// State a reconnecting subscriber needs replayed after its snapshot.
+#[derive(Default)]
+struct Replay {
+    runs: Vec<WorkflowRunState>,
+    /// Ready-to-send frames and the notification each one marks read.
+    completions: Vec<(String, String)>,
+}
+
+async fn subscribe_replay(state: &ServerState, session_id: &str) -> Result<Replay, RequestError> {
+    // The latest workflow state lets a reconnecting UI draw live graphs again.
+    let runs: Vec<WorkflowRunState> = state
+        .workflows
+        .lock()
+        .await
+        .get(session_id)
+        .map(|runs| runs.values().cloned().collect())
+        .unwrap_or_default();
+    let completions = unread_workflow_completions(state, session_id).await?;
+    Ok(Replay { runs, completions })
+}
+
+/// Borrow a session's live turn, creating an idle one when it has none.
+async fn fresh_turn(
+    state: &ServerState,
+    session_id: &str,
+    subscriber: &Subscriber,
+) -> Result<(Arc<Mutex<LiveTurn>>, LiveView), RequestError> {
     let Some(session) = state.sessions.lock().await.get(session_id).cloned() else {
         return Err(RequestError::Failed("unknown session".into()));
     };
@@ -339,62 +546,24 @@ async fn attach_subscriber(
         updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
+        pending: None,
         done: Arc::new(tokio::sync::Notify::new()),
         subscribers: Vec::new(),
         cancel: None,
         interrupted: false,
+        budget_exceeded: false,
         terminal: None,
         history_upper,
     }));
-    // Hold the fresh turn's lock across the snapshot/replay/registration
-    // below, so a publisher that finds the turn cannot emit a frame ahead
-    // of its snapshot.
-    let mut live_guard = live.lock().await;
+    // Registered before the snapshot is built: no worker is attached to this
+    // turn yet, so nothing can publish ahead of the snapshot.
+    let view = live.lock().await.view();
     state
         .turns
         .lock()
         .await
         .insert(session_id.to_owned(), live.clone());
-    let snapshot = subagents::snapshot(state, session_id, &live_guard, &mut subscriber).await?;
-    subscriber
-        .out
-        .send(snapshot.to_line())
-        .await
-        .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-    if subscriber.child.is_some() {
-        live_guard.subscribers.push(subscriber);
-        return Ok(());
-    }
-    let runs: Vec<WorkflowRunState> = state
-        .workflows
-        .lock()
-        .await
-        .get(session_id)
-        .map(|runs| runs.values().cloned().collect())
-        .unwrap_or_default();
-    for run in runs {
-        subscriber
-            .out
-            .send(
-                ServerMessage::WorkflowProgress {
-                    session_id: session_id.to_owned(),
-                    run,
-                }
-                .to_line(),
-            )
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-    }
-    replay_workflow_completions(state, session_id, &mut subscriber).await?;
-    if let Some(title) = title {
-        subscriber
-            .out
-            .send(title_message(session_id, title).to_line())
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-    }
-    live_guard.subscribers.push(subscriber);
-    Ok(())
+    Ok((live, view))
 }
 
 /// Workflow runs kept per session for replay to reconnecting subscribers.
@@ -512,39 +681,41 @@ async fn forward_workflow_completions(
     }
 }
 
-async fn replay_workflow_completions(
+/// Unread workflow completions for a session, rendered and ready to send.
+async fn unread_workflow_completions(
     state: &ServerState,
     session_id: &str,
-    subscriber: &mut Subscriber,
-) -> Result<(), RequestError> {
+) -> Result<Vec<(String, String)>, RequestError> {
     let unread = gewu_storage::workflows::unread_notifications(&state.bootstrap.pool, session_id)
         .await
         .map_err(|error| RequestError::Failed(error.to_string()))?;
-    for notification in unread {
-        let payload = notification.payload;
-        let notification_id = notification.notification_id.clone();
-        subscriber
-            .out
-            .send(
-                ServerMessage::WorkflowCompleted {
-                    session_id: session_id.to_owned(),
-                    notification_id: notification.notification_id,
-                    run_id: notification.run_id,
-                    outcome: payload["outcome"].as_str().unwrap_or("failed").into(),
-                    summary: payload["summary"].as_str().unwrap_or_default().into(),
-                    loops: payload["loops"].clone(),
-                }
-                .to_line(),
-            )
-            .await
-            .map_err(|_| RequestError::Failed("subscriber disconnected".into()))?;
-        let _ = gewu_storage::workflows::mark_notification_read(
-            &state.bootstrap.pool,
-            &notification_id,
-        )
-        .await;
+    Ok(unread
+        .into_iter()
+        .map(|notification| {
+            let payload = notification.payload;
+            let id = notification.notification_id.clone();
+            let line = ServerMessage::WorkflowCompleted {
+                session_id: session_id.to_owned(),
+                notification_id: notification.notification_id,
+                run_id: notification.run_id,
+                outcome: payload["outcome"].as_str().unwrap_or("failed").into(),
+                summary: payload["summary"].as_str().unwrap_or_default().into(),
+                loops: payload["loops"].clone(),
+            }
+            .to_line();
+            (line, id)
+        })
+        .collect())
+}
+
+/// Marks replayed completions read. Runs after they were sent, so a
+/// disconnect cannot consume a notification the client never saw.
+async fn mark_workflow_notifications_read(state: &ServerState, completions: &[(String, String)]) {
+    for (_, notification_id) in completions {
+        let _ =
+            gewu_storage::workflows::mark_notification_read(&state.bootstrap.pool, notification_id)
+                .await;
     }
-    Ok(())
 }
 
 /// Per-connection session: one agent plus its identity.
@@ -1242,6 +1413,7 @@ impl ServerState {
             inbox,
             workspace,
         };
+        entry.inbox.steering.enable_durable();
         *current = Some(entry.clone());
         sessions.insert(entry.session_id.clone(), entry.clone());
         entry.inbox.watcher.get_or_init(|| {
@@ -1585,6 +1757,328 @@ fn resolve_workspace_path(
             Ok(canonical_file)
         }
     }
+}
+
+/// Refresh a session under a fresh claim.
+///
+/// A finishing turn may have applied a queued switch between this
+/// connection's cache refresh and the claim; the map is authoritative.
+async fn claimed_session(
+    state: &Arc<ServerState>,
+    current: ConnectionSession,
+) -> ConnectionSession {
+    state
+        .sessions
+        .lock()
+        .await
+        .get(&current.session_id)
+        .cloned()
+        .unwrap_or(current)
+}
+
+/// The effort a model switch leaves in force: the queued explicit effort when
+/// one was requested, otherwise the current effort when the new model runs it.
+fn queued_effort(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    pending: &PendingSwitch,
+    model: &str,
+) -> Result<Option<String>, RequestError> {
+    let Some(entry) = state.bootstrap.models.get(model) else {
+        return Err(RequestError::Invalid(format!("unknown model: {model}")));
+    };
+    let effort = match &pending.effort {
+        Some(effort) => effort.clone(),
+        None => current
+            .reasoning_effort
+            .clone()
+            .filter(|effort| entry.supports_effort(effort)),
+    };
+    if let Some(effort) = &effort
+        && !entry.supports_effort(effort)
+    {
+        return Err(RequestError::Invalid(format!(
+            "unknown reasoning effort: {effort}"
+        )));
+    }
+    if entry.provider_for(effort.as_deref()).is_none() {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort is unavailable for model '{model}'"
+        )));
+    }
+    Ok(effort)
+}
+
+/// Validate an explicit effort against the model it will run on (the queued
+/// one when a model switch is already pending).
+fn queued_explicit_effort(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    pending: &PendingSwitch,
+    effort: Option<String>,
+) -> Result<(), RequestError> {
+    let model = pending.model.as_deref().unwrap_or(&current.model);
+    let Some(entry) = state.bootstrap.models.get(model) else {
+        return Err(RequestError::Failed(format!("unknown model: {model}")));
+    };
+    if !entry.supports_reasoning_effort {
+        return Err(RequestError::Invalid(format!(
+            "model '{model}' does not support reasoning effort"
+        )));
+    }
+    if let Some(effort) = &effort
+        && !entry.supports_effort(effort)
+    {
+        return Err(RequestError::Invalid(format!(
+            "unknown reasoning effort: {effort}"
+        )));
+    }
+    if entry.provider_for(effort.as_deref()).is_none() {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort '{}' is unavailable for model '{model}'",
+            effort.as_deref().unwrap_or("default")
+        )));
+    }
+    Ok(())
+}
+
+/// Apply a model switch to the session's connection fields and shared agent,
+/// persisting the choice and the effort it implies. Returns that effort.
+async fn apply_model_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    target: &str,
+) -> Result<Option<String>, RequestError> {
+    let Some(entry) = state.bootstrap.models.get(target) else {
+        return Err(RequestError::Invalid(format!("unknown model: {target}")));
+    };
+    let reasoning_effort = session
+        .reasoning_effort
+        .clone()
+        .filter(|effort| entry.supports_effort(effort));
+    let Some(provider) = entry.provider_for(reasoning_effort.as_deref()) else {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort is unavailable for model '{target}'"
+        )));
+    };
+    gewu_storage::set_session_model(&state.bootstrap.pool, &session.session_id, target)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    gewu_storage::set_session_reasoning_effort(
+        &state.bootstrap.pool,
+        &session.session_id,
+        reasoning_effort.as_deref(),
+    )
+    .await
+    .map_err(|e| RequestError::Failed(e.to_string()))?;
+    agent.set_llm(provider.clone());
+    agent.context_limit = entry.context_limit;
+    session.model = target.to_string();
+    session.provider = provider;
+    session.reasoning_effort = reasoning_effort.clone();
+    session.context_limit = entry.context_limit;
+    Ok(reasoning_effort)
+}
+
+/// Apply an explicit reasoning effort to the session's provider and agent.
+async fn apply_effort_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    effort: Option<String>,
+) -> Result<Option<String>, RequestError> {
+    let Some(entry) = state.bootstrap.models.get(&session.model).cloned() else {
+        return Err(RequestError::Failed(format!(
+            "unknown model: {}",
+            session.model
+        )));
+    };
+    if !entry.supports_reasoning_effort {
+        return Err(RequestError::Invalid(format!(
+            "model '{}' does not support reasoning effort",
+            session.model
+        )));
+    }
+    if let Some(effort) = &effort
+        && !entry.supports_effort(effort)
+    {
+        return Err(RequestError::Invalid(format!(
+            "unknown reasoning effort: {effort}"
+        )));
+    }
+    let Some(provider) = entry.provider_for(effort.as_deref()) else {
+        return Err(RequestError::Invalid(format!(
+            "reasoning effort '{}' is unavailable for model '{}'",
+            effort.as_deref().unwrap_or("default"),
+            session.model
+        )));
+    };
+    gewu_storage::set_session_reasoning_effort(
+        &state.bootstrap.pool,
+        &session.session_id,
+        effort.as_deref(),
+    )
+    .await
+    .map_err(|e| RequestError::Failed(e.to_string()))?;
+    agent.set_llm(provider.clone());
+    session.provider = provider;
+    session.reasoning_effort = effort.clone();
+    Ok(effort)
+}
+
+/// Apply a profile switch: rebuild the profile, keep a bound session's
+/// declared tool allowlist, and persist the reminder state.
+async fn apply_agent_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    target: &str,
+) -> Result<(Vec<String>, Vec<String>), RequestError> {
+    if !["build", "plan"].contains(&target) {
+        return Err(RequestError::Invalid(
+            "switch_agent supports build or plan".into(),
+        ));
+    }
+    let ((tools, prompt, registry), tools_unavailable) = state
+        .session_profile(session, target, &session.workspace)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    gewu_storage::set_session_agent(&state.bootstrap.pool, &session.session_id, target)
+        .await
+        .map_err(|e| RequestError::Failed(e.to_string()))?;
+    let reminder = registry::profile_reminder(Some(&session.agent_name), target);
+    let policy =
+        registry::profile_tool_policy(target, &state.bootstrap.agents, &state.bootstrap.mcp_tools);
+    agent.set_profile(prompt, tools, reminder, policy);
+    *session.inbox.workflow_control.write().unwrap() = Some(registry);
+    if let Err(e) =
+        gewu_storage::set_reminder(&state.bootstrap.pool, &session.session_id, agent.reminder())
+            .await
+    {
+        tracing::error!("failed to persist reminder state after switch: {e}");
+    }
+    let tools = agent.list_tools();
+    session.agent_name = target.to_string();
+    session.tools = tools.clone();
+    session.tools_unavailable = tools_unavailable.clone();
+    Ok((tools, tools_unavailable))
+}
+
+/// Apply a queued switch at turn teardown, in the order the user expects:
+/// the model decides the effective effort, an explicit effort then overrides
+/// it, and the profile is rebuilt last on the final provider.
+async fn apply_pending_switch(
+    state: &Arc<ServerState>,
+    session: &mut ConnectionSession,
+    agent: &mut gewu_core::Agent,
+    pending: PendingSwitch,
+) -> Result<(), RequestError> {
+    if let Some(model) = &pending.model {
+        apply_model_switch(state, session, agent, model).await?;
+    }
+    if let Some(effort) = &pending.effort {
+        apply_effort_switch(state, session, agent, effort.clone()).await?;
+    }
+    if let Some(target) = &pending.agent {
+        apply_agent_switch(state, session, agent, target).await?;
+    }
+    Ok(())
+}
+
+/// Queue a model switch on this connection's running turn and build its
+/// acknowledgement. `None` means the turn already ended: apply immediately.
+async fn queue_model_switch(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    id: &Value,
+    target: &str,
+) -> Result<Option<ServerMessage>, RequestError> {
+    let Some(turn) = state.turns.lock().await.get(&current.session_id).cloned() else {
+        return Ok(None);
+    };
+    let mut live = turn.lock().await;
+    if !live.busy {
+        return Ok(None);
+    }
+    let Some(entry) = state.bootstrap.models.get(target) else {
+        return Err(RequestError::Invalid(format!("unknown model: {target}")));
+    };
+    let mut pending = live.pending.clone().unwrap_or_default();
+    pending.model = Some(target.to_string());
+    // The effort chosen for the previous model does not carry over when the
+    // new one cannot run it; mirror the immediate switch, which drops it.
+    if pending
+        .effort
+        .as_ref()
+        .and_then(|effort| effort.as_deref())
+        .is_some_and(|effort| !entry.supports_effort(effort))
+    {
+        pending.effort = None;
+    }
+    let reasoning_effort = queued_effort(state, current, &pending, target)?;
+    live.pending = Some(pending);
+    Ok(Some(ServerMessage::ModelSwitched {
+        id: id.clone(),
+        session_id: current.session_id.clone(),
+        model: target.to_string(),
+        label: entry.label.clone(),
+        reasoning_effort,
+        pending: true,
+    }))
+}
+
+/// Queue an explicit effort change on this connection's running turn.
+async fn queue_effort_switch(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    id: &Value,
+    effort: Option<String>,
+) -> Result<Option<ServerMessage>, RequestError> {
+    let Some(turn) = state.turns.lock().await.get(&current.session_id).cloned() else {
+        return Ok(None);
+    };
+    let mut live = turn.lock().await;
+    if !live.busy {
+        return Ok(None);
+    }
+    let mut pending = live.pending.clone().unwrap_or_default();
+    queued_explicit_effort(state, current, &pending, effort.clone())?;
+    pending.effort = Some(effort.clone());
+    live.pending = Some(pending);
+    Ok(Some(ServerMessage::ReasoningEffortSwitched {
+        id: id.clone(),
+        session_id: current.session_id.clone(),
+        effort,
+        pending: true,
+    }))
+}
+
+/// Queue a profile switch on this connection's running turn. The reply
+/// carries the tools in force until the turn ends.
+async fn queue_agent_switch(
+    state: &Arc<ServerState>,
+    current: &ConnectionSession,
+    id: &Value,
+    target: &str,
+) -> Result<Option<ServerMessage>, RequestError> {
+    let Some(turn) = state.turns.lock().await.get(&current.session_id).cloned() else {
+        return Ok(None);
+    };
+    let mut live = turn.lock().await;
+    if !live.busy {
+        return Ok(None);
+    }
+    let mut pending = live.pending.clone().unwrap_or_default();
+    pending.agent = Some(target.to_string());
+    live.pending = Some(pending);
+    Ok(Some(ServerMessage::AgentSwitched {
+        id: id.clone(),
+        session_id: current.session_id.clone(),
+        agent: target.to_string(),
+        tools: current.tools.clone(),
+        pending: true,
+    }))
 }
 
 /// Handle one parsed client request, producing a reply or an ask to run.
@@ -1937,11 +2431,6 @@ async fn handle_request(
                 })
         }
         Op::SwitchAgent { agent: target } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot switch agent while a turn is running".into(),
-                ));
-            }
             if !["build", "plan"].contains(&target.as_str()) {
                 return Err(RequestError::Invalid(
                     "switch_agent supports build or plan".into(),
@@ -1951,69 +2440,45 @@ async fn handle_request(
                 .get_or_create_session(session, request.session_id, None)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if running
+                .as_ref()
+                .is_some_and(|active| active.session_id == current.session_id)
+                && let Some(reply) =
+                    queue_agent_switch(state, &current, &request.id, &target).await?
+            {
+                return Ok(Handled::Reply(reply));
+            }
             if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(
                     "session is busy on another connection".into(),
                 ));
             }
-            let replacement = state
-                .session_profile(&current, &target, &current.workspace)
-                .await;
-            let result = match replacement {
-                Ok(((tools, prompt, registry), tools_unavailable)) => {
-                    match gewu_storage::set_session_agent(
-                        &state.bootstrap.pool,
-                        &current.session_id,
-                        &target,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            let mut agent = current.agent.lock().await;
-                            let reminder =
-                                registry::profile_reminder(Some(&current.agent_name), &target);
-                            let policy = registry::profile_tool_policy(
-                                &target,
-                                &state.bootstrap.agents,
-                                &state.bootstrap.mcp_tools,
-                            );
-                            agent.set_profile(prompt, tools, reminder, policy);
-                            *current.inbox.workflow_control.write().unwrap() = Some(registry);
-                            if let Err(e) = gewu_storage::set_reminder(
-                                &state.bootstrap.pool,
-                                &current.session_id,
-                                agent.reminder(),
-                            )
-                            .await
-                            {
-                                tracing::error!(
-                                    "failed to persist reminder state after switch: {e}"
-                                );
-                            }
-                            let tools = agent.list_tools();
-                            *session = Some(ConnectionSession {
-                                agent_name: target.clone(),
-                                tools: tools.clone(),
-                                tools_unavailable: tools_unavailable.clone(),
-                                ..current.clone()
-                            });
-                            state.sessions.lock().await.insert(
-                                current.session_id.clone(),
-                                session.as_ref().unwrap().clone(),
-                            );
-                            Ok(Handled::Reply(ServerMessage::AgentSwitched {
-                                id: request.id,
-                                session_id: current.session_id.clone(),
-                                agent: target,
-                                tools,
-                            }))
-                        }
-                        Err(e) => Err(RequestError::Failed(e.to_string())),
-                    }
-                }
-                Err(e) => Err(RequestError::Failed(e.to_string())),
+            let mut current = claimed_session(state, current).await;
+            let session_id = current.session_id.clone();
+            let agent_arc = current.agent.clone();
+            let result = {
+                let mut agent = agent_arc.lock().await;
+                apply_agent_switch(state, &mut current, &mut agent, &target).await
             };
-            state.release_session(&current.session_id).await;
+            let result = match result {
+                Ok((tools, _)) => {
+                    state
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), current.clone());
+                    *session = Some(current);
+                    Ok(Handled::Reply(ServerMessage::AgentSwitched {
+                        id: request.id,
+                        session_id: session_id.clone(),
+                        agent: target,
+                        tools,
+                        pending: false,
+                    }))
+                }
+                Err(error) => Err(error),
+            };
+            state.release_session(&session_id).await;
             result
         }
         Op::SwitchWorkspace { workspace } => workspaces::activate(
@@ -2042,176 +2507,118 @@ async fn handle_request(
         Op::RememberWorkspace { path } => workspaces::remember(state, request.id, &path)
             .await
             .map(Handled::Reply),
+        Op::ForgetWorkspace => workspaces::forget(state, request.id, request.workspace.as_deref())
+            .await
+            .map(Handled::Reply),
+        Op::RestoreWorkspace => {
+            workspaces::restore(state, request.id, request.workspace.as_deref())
+                .await
+                .map(Handled::Reply)
+        }
         Op::RenameWorkspace { name } => {
             workspaces::rename(state, request.id, request.workspace.as_deref(), &name)
                 .await
                 .map(Handled::Reply)
         }
         Op::SwitchModel { model: target } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot switch model while a turn is running".into(),
-                ));
-            }
             let current = state
                 .get_or_create_session(session, request.session_id, None)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if running
+                .as_ref()
+                .is_some_and(|active| active.session_id == current.session_id)
+                && let Some(reply) =
+                    queue_model_switch(state, &current, &request.id, &target).await?
+            {
+                return Ok(Handled::Reply(reply));
+            }
             if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(
                     "session is busy on another connection".into(),
                 ));
             }
-            let result = match state.bootstrap.models.get(&target) {
-                Some(entry) => {
-                    // Keep the explicit effort only when the new model
-                    // supports it; otherwise fall back to its default.
-                    let reasoning_effort = current
-                        .reasoning_effort
-                        .clone()
-                        .filter(|effort| entry.supports_effort(effort));
-                    let Some(provider) = entry.provider_for(reasoning_effort.as_deref()) else {
-                        state.release_session(&current.session_id).await;
-                        return Err(RequestError::Invalid(format!(
-                            "reasoning effort is unavailable for model '{target}'"
-                        )));
-                    };
-                    match gewu_storage::set_session_model(
-                        &state.bootstrap.pool,
-                        &current.session_id,
-                        &target,
-                    )
-                    .await
-                    {
-                        Ok(()) => match gewu_storage::set_session_reasoning_effort(
-                            &state.bootstrap.pool,
-                            &current.session_id,
-                            reasoning_effort.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                {
-                                    let mut agent = current.agent.lock().await;
-                                    agent.set_llm(provider.clone());
-                                    agent.context_limit = entry.context_limit;
-                                }
-                                let replacement = ConnectionSession {
-                                    model: target.clone(),
-                                    provider,
-                                    reasoning_effort: reasoning_effort.clone(),
-                                    context_limit: entry.context_limit,
-                                    ..current.clone()
-                                };
-                                *session = Some(replacement.clone());
-                                state
-                                    .sessions
-                                    .lock()
-                                    .await
-                                    .insert(current.session_id.clone(), replacement);
-                                if let Some(turn) =
-                                    state.turns.lock().await.get(&current.session_id).cloned()
-                                {
-                                    let mut turn = turn.lock().await;
-                                    turn.model = target.clone();
-                                    turn.reasoning_effort = reasoning_effort.clone();
-                                }
-                                Ok(Handled::Reply(ServerMessage::ModelSwitched {
-                                    id: request.id,
-                                    session_id: current.session_id.clone(),
-                                    model: target,
-                                    label: entry.label.clone(),
-                                    reasoning_effort,
-                                }))
-                            }
-                            Err(e) => Err(RequestError::Failed(e.to_string())),
-                        },
-                        Err(e) => Err(RequestError::Failed(e.to_string())),
-                    }
-                }
-                None => Err(RequestError::Invalid(format!("unknown model: {target}"))),
+            let mut current = claimed_session(state, current).await;
+            let session_id = current.session_id.clone();
+            let agent_arc = current.agent.clone();
+            let result = {
+                let mut agent = agent_arc.lock().await;
+                apply_model_switch(state, &mut current, &mut agent, &target).await
             };
-            state.release_session(&current.session_id).await;
+            let result = match (result, state.bootstrap.models.get(&target)) {
+                (Ok(reasoning_effort), Some(entry)) => {
+                    state
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), current.clone());
+                    *session = Some(current);
+                    if let Some(turn) = state.turns.lock().await.get(&session_id).cloned() {
+                        let mut turn = turn.lock().await;
+                        turn.model = target.clone();
+                        turn.reasoning_effort = reasoning_effort.clone();
+                    }
+                    Ok(Handled::Reply(ServerMessage::ModelSwitched {
+                        id: request.id,
+                        session_id: session_id.clone(),
+                        model: target,
+                        label: entry.label.clone(),
+                        reasoning_effort,
+                        pending: false,
+                    }))
+                }
+                (Ok(_), None) => Err(RequestError::Invalid(format!("unknown model: {target}"))),
+                (Err(error), _) => Err(error),
+            };
+            state.release_session(&session_id).await;
             result
         }
         Op::SwitchReasoningEffort { effort } => {
-            if running.is_some() {
-                return Err(RequestError::Failed(
-                    "cannot switch reasoning effort while a turn is running".into(),
-                ));
-            }
             let current = state
                 .get_or_create_session(session, request.session_id, None)
                 .await
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if running
+                .as_ref()
+                .is_some_and(|active| active.session_id == current.session_id)
+                && let Some(reply) =
+                    queue_effort_switch(state, &current, &request.id, effort.clone()).await?
+            {
+                return Ok(Handled::Reply(reply));
+            }
             if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(
                     "session is busy on another connection".into(),
                 ));
             }
-            let result = match state.bootstrap.models.get(&current.model).cloned() {
-                Some(entry) if !entry.supports_reasoning_effort => {
-                    Err(RequestError::Invalid(format!(
-                        "model '{}' does not support reasoning effort",
-                        current.model
-                    )))
-                }
-                Some(entry) => {
-                    if let Some(effort) = &effort
-                        && !entry.supports_effort(effort)
-                    {
-                        Err(RequestError::Invalid(format!(
-                            "unknown reasoning effort: {effort}"
-                        )))
-                    } else {
-                        match entry.provider_for(effort.as_deref()) {
-                            Some(provider) => match gewu_storage::set_session_reasoning_effort(
-                                &state.bootstrap.pool,
-                                &current.session_id,
-                                effort.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    current.agent.lock().await.set_llm(provider.clone());
-                                    let replacement = ConnectionSession {
-                                        provider,
-                                        reasoning_effort: effort.clone(),
-                                        ..current.clone()
-                                    };
-                                    *session = Some(replacement.clone());
-                                    state
-                                        .sessions
-                                        .lock()
-                                        .await
-                                        .insert(current.session_id.clone(), replacement);
-                                    if let Some(turn) =
-                                        state.turns.lock().await.get(&current.session_id).cloned()
-                                    {
-                                        turn.lock().await.reasoning_effort = effort.clone();
-                                    }
-                                    Ok(Handled::Reply(ServerMessage::ReasoningEffortSwitched {
-                                        id: request.id,
-                                        session_id: current.session_id.clone(),
-                                        effort,
-                                    }))
-                                }
-                                Err(e) => Err(RequestError::Failed(e.to_string())),
-                            },
-                            None => Err(RequestError::Invalid(format!(
-                                "reasoning effort '{}' is unavailable for model '{}'",
-                                effort.as_deref().unwrap_or("default"),
-                                current.model
-                            ))),
-                        }
-                    }
-                }
-                None => Err(RequestError::Failed(format!(
-                    "unknown model: {}",
-                    current.model
-                ))),
+            let mut current = claimed_session(state, current).await;
+            let session_id = current.session_id.clone();
+            let agent_arc = current.agent.clone();
+            let result = {
+                let mut agent = agent_arc.lock().await;
+                apply_effort_switch(state, &mut current, &mut agent, effort.clone()).await
             };
-            state.release_session(&current.session_id).await;
+            let result = match result {
+                Ok(effort) => {
+                    state
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), current.clone());
+                    *session = Some(current);
+                    if let Some(turn) = state.turns.lock().await.get(&session_id).cloned() {
+                        turn.lock().await.reasoning_effort = effort.clone();
+                    }
+                    Ok(Handled::Reply(ServerMessage::ReasoningEffortSwitched {
+                        id: request.id,
+                        session_id: session_id.clone(),
+                        effort,
+                        pending: false,
+                    }))
+                }
+                Err(error) => Err(error),
+            };
+            state.release_session(&session_id).await;
             result
         }
         Op::ListModels => Ok(Handled::Reply(ServerMessage::Models {
@@ -2257,6 +2664,7 @@ async fn handle_request(
                 working_directory: active.path.clone(),
                 workspaces,
                 active_workspace: active.id,
+                store_id: state.bootstrap.store_id.clone(),
             }))
         }
 
@@ -2978,6 +3386,66 @@ async fn handle_request(
             }))
         }
 
+        Op::AdmitPrompt {
+            input_id,
+            text,
+            delivery,
+        } => {
+            if !request.attachments.is_empty()
+                || input_id.trim().is_empty()
+                || input_id.len() > 128
+                || text.trim().is_empty()
+                || text.len() > 64 * 1024
+            {
+                return Err(RequestError::Invalid(
+                    "invalid durable prompt ID, text, or attachments".into(),
+                ));
+            }
+            let target = request
+                .session_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    RequestError::Invalid("op 'admit_prompt' requires a session_id".into())
+                })?;
+            let current = state
+                .get_or_create_session_with_workspace(
+                    session,
+                    Some(target),
+                    request.agent,
+                    request.workspace,
+                    None,
+                )
+                .await
+                .map_err(|e| RequestError::Failed(e.to_string()))?;
+            if current.inbox.child.is_some()
+                || current
+                    .inbox
+                    .closing
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RequestError::Failed(
+                    "session is unavailable for prompt admission".into(),
+                ));
+            }
+            let admit_order = gewu_storage::admit_prompt(
+                &state.bootstrap.pool,
+                &current.session_id,
+                &input_id,
+                &text,
+                delivery.as_str(),
+            )
+            .await
+            .map_err(|e| RequestError::Failed(e.to_string()))?;
+            current.inbox.steering.unpause();
+            current.inbox.steering.wake();
+            Ok(Handled::Reply(ServerMessage::PromptAdmitted {
+                id: request.id,
+                session_id: current.session_id,
+                input_id,
+                admit_order,
+                delivery,
+            }))
+        }
         Op::Steer { text } => {
             let target = request
                 .session_id
@@ -3014,7 +3482,7 @@ async fn handle_request(
                     "an ask is already in progress; send 'interrupt' first".to_string(),
                 ));
             }
-            let session = state
+            let current = state
                 .get_or_create_session_with_workspace(
                     session,
                     request.session_id,
@@ -3026,13 +3494,13 @@ async fn handle_request(
                 .map_err(|e| RequestError::Failed(e.to_string()))?;
             // Resolve attachments before claiming the session so a bad
             // attachment cannot strand a claim.
-            let root = session.workspace.path.clone();
+            let root = current.workspace.path.clone();
             if root.is_empty() && !request.attachments.is_empty() {
                 return Err(RequestError::Invalid(
                     "Choose a workspace to attach files.".into(),
                 ));
             }
-            let store_dir = state.bootstrap.attachment_store.join(&session.session_id);
+            let store_dir = state.bootstrap.attachment_store.join(&current.session_id);
             let media = resolve_ask_attachments(
                 &root,
                 state.bootstrap.enforcement,
@@ -3041,18 +3509,23 @@ async fn handle_request(
             )?;
             // Claim the session across connections so two connections cannot
             // interleave writes into one conversation.
-            if !state.claim_session(&session.session_id).await {
+            if !state.claim_session(&current.session_id).await {
                 return Err(RequestError::Failed(format!(
                     "session '{}' is busy with an ask on another connection",
-                    session.session_id
+                    current.session_id
                 )));
             }
+            // A queued switch may have been applied at turn teardown between
+            // this connection's cache refresh and the claim; the map is
+            // authoritative now, and the turn must start on the new settings.
+            let current = claimed_session(state, current).await;
+            *session = Some(current.clone());
             // Recheck under the claim: a switch on another connection could
             // have completed between session validation and claim acquisition.
-            match gewu_storage::session_agent(&state.bootstrap.pool, &session.session_id).await {
-                Ok(agent) if agent == session.agent_name => {}
+            match gewu_storage::session_agent(&state.bootstrap.pool, &current.session_id).await {
+                Ok(agent) if agent == current.agent_name => {}
                 result => {
-                    state.release_session(&session.session_id).await;
+                    state.release_session(&current.session_id).await;
                     return Err(RequestError::Failed(match result {
                         Err(e) => e.to_string(),
                         _ => "session agent changed; reconnect before continuing".into(),
@@ -3061,20 +3534,20 @@ async fn handle_request(
             }
             let request_id = crate::bootstrap::new_session_id();
             if let Err(e) =
-                gewu_storage::commit_chat_revert(&state.bootstrap.pool, &session.session_id).await
+                gewu_storage::commit_chat_revert(&state.bootstrap.pool, &current.session_id).await
             {
-                state.release_session(&session.session_id).await;
+                state.release_session(&current.session_id).await;
                 return Err(RequestError::Failed(e.to_string()));
             }
             Ok(Handled::Ask {
                 ready: ServerMessage::Ready {
                     id: request.id,
                     request_id: request_id.clone(),
-                    session_id: session.session_id.clone(),
-                    agent: session.agent_name.clone(),
+                    session_id: current.session_id.clone(),
+                    agent: current.agent_name.clone(),
                 },
                 request_id,
-                session_id: session.session_id.clone(),
+                session_id: current.session_id.clone(),
                 input: AskInput { prompt, media },
             })
         }
@@ -3265,10 +3738,12 @@ async fn start_session_turn(
         updated_at_ms: None,
         model: session.model.clone(),
         reasoning_effort: session.reasoning_effort.clone(),
+        pending: None,
         done: Arc::new(tokio::sync::Notify::new()),
         subscribers: vec![],
         cancel: Some(cancel),
         interrupted: false,
+        budget_exceeded: false,
         terminal: None,
         history_upper,
     }));
@@ -3277,7 +3752,6 @@ async fn start_session_turn(
         Some(previous) => Some(previous.lock_owned().await),
         None => None,
     };
-    let mut new_turn = live.lock().await;
     // Register execution before acknowledging it: a failed socket write does
     // not strand a claimed session without its worker.
     state
@@ -3285,8 +3759,12 @@ async fn start_session_turn(
         .lock()
         .await
         .insert(session.session_id.clone(), live.clone());
+    let view = {
+        let mut new_turn = live.lock().await;
+        new_turn.updated_at_ms = previous.as_ref().and_then(|p| p.updated_at_ms);
+        new_turn.view()
+    };
     if let Some(mut previous) = previous {
-        new_turn.updated_at_ms = previous.updated_at_ms;
         for mut observer in previous
             .subscribers
             .drain(..)
@@ -3296,11 +3774,12 @@ async fn start_session_turn(
                 .as_ref()
                 .is_none_or(|s| !observer.out.same_channel(&s.out))
             {
-                match subagents::snapshot(&state, &session.session_id, &new_turn, &mut observer)
-                    .await
-                {
+                // Built without the new turn's lock: its worker is not spawned
+                // yet, so no publisher can overtake the snapshot while it is
+                // written.
+                match subagents::snapshot(&state, &session.session_id, &view, &mut observer).await {
                     Ok(snapshot) if observer.send(&snapshot.to_line()) => {
-                        new_turn.subscribers.push(observer)
+                        live.lock().await.subscribers.push(observer)
                     }
                     _ => {
                         observer.failed.send_replace(true);
@@ -3309,17 +3788,25 @@ async fn start_session_turn(
             }
         }
     }
-    if let Some(subscriber) = subscriber
-        && subscriber.send(&ready.to_line())
     {
-        new_turn.subscribers.push(subscriber);
+        let mut new_turn = live.lock().await;
+        if let Some(subscriber) = subscriber
+            && subscriber.send(&ready.to_line())
+        {
+            new_turn.subscribers.push(subscriber);
+        }
+        if !input.prompt.is_empty() || !input.media.is_empty() {
+            new_turn.record_activity(&session.session_id);
+        }
     }
-    if !input.prompt.is_empty() || !input.media.is_empty() {
-        new_turn.record_activity(&session.session_id);
-    }
-    drop(new_turn);
+    session.inbox.steering.reset_durable_promotion();
+    watch_turn(&session.session_id, &request_id, live.clone());
+    let turn_started = std::time::Instant::now();
     let worker_pool = state.bootstrap.pool.clone();
     tokio::spawn(async move {
+        // Teardown applies switches queued during the turn, so the worker
+        // needs its own mutable view of the session.
+        let mut session = session;
         let title_request = request_id.clone();
         let worker_session = session.clone();
         let worker_live = live.clone();
@@ -3350,7 +3837,15 @@ async fn start_session_turn(
                         );
                     }
                     async move {
+                        let waiting = std::time::Instant::now();
                         let mut live = live.lock().await;
+                        let waited = waiting.elapsed();
+                        if waited > SLOW_TURN_LOCK {
+                            warn!(
+                                waited_ms = waited.as_millis() as u64,
+                                "agent waited for the turn lock"
+                            );
+                        }
                         if message.is_ask_terminal().is_some() {
                             live.terminal = Some(message);
                         } else {
@@ -3369,7 +3864,8 @@ async fn start_session_turn(
         let mut dropped_prompt = false;
         let title_succeeded;
         {
-            let mut agent = session.agent.lock().await;
+            let agent_arc = session.agent.clone();
+            let mut agent = agent_arc.lock().await;
             if let Some(tools) = original_tools {
                 agent.replace_tools(tools);
             }
@@ -3377,15 +3873,67 @@ async fn start_session_turn(
             patch_dangling_tool_calls(&mut agent).await;
 
             if failure.is_some() {
-                dropped_prompt = drop_dangling_prompt(&mut agent).await;
+                if !session.inbox.steering.durable_promotion_started() {
+                    dropped_prompt = drop_dangling_prompt(&mut agent).await;
+                }
                 // The aborted tool tasks are dropped asynchronously; remove
                 // their pending questions now so the session leaves no stale
                 // requests behind once the interrupt returns.
                 state.questions.cancel_session(&session.session_id);
             }
             let mut live = live.lock().await;
+            // Apply switches accepted while the turn ran. Holding `live`
+            // across the apply makes the handoff atomic: a request waiting
+            // for it observes `busy: false` below and applies its own switch
+            // directly instead of queueing on a finished turn.
+            if let Some(pending) = live.pending.take() {
+                match apply_pending_switch(&state, &mut session, &mut agent, pending).await {
+                    Ok(()) => {
+                        state
+                            .sessions
+                            .lock()
+                            .await
+                            .insert(session.session_id.clone(), session.clone());
+                    }
+                    Err(error) => {
+                        warn!(
+                            "could not apply the switch queued for session {}: {error}",
+                            session.session_id
+                        );
+                    }
+                }
+                live.model = session.model.clone();
+                live.reasoning_effort = session.reasoning_effort.clone();
+            }
             if failure.is_some() && !live.interrupted {
                 session.inbox.steering.pause();
+            }
+            let reason = turn_end_reason(&failure, &live);
+            let error = failure.as_deref().map(gewu_core::redaction::redact_text);
+            if failure.is_some() {
+                warn!(
+                    session_id = session.session_id.as_str(),
+                    request_id = live.request_id.as_str(),
+                    reason,
+                    error = error.as_deref().unwrap_or_default(),
+                    elapsed_ms = turn_started.elapsed().as_millis() as u64,
+                    seq = live.seq,
+                    bytes = live.bytes,
+                    subscribers = live.subscribers.len(),
+                    dropped_prompt,
+                    "turn ended"
+                );
+            } else {
+                info!(
+                    session_id = session.session_id.as_str(),
+                    request_id = live.request_id.as_str(),
+                    reason,
+                    elapsed_ms = turn_started.elapsed().as_millis() as u64,
+                    seq = live.seq,
+                    bytes = live.bytes,
+                    subscribers = live.subscribers.len(),
+                    "turn ended"
+                );
             }
             let terminal = failure
                 .map(|error| ServerMessage::Error { id: None, error })
@@ -3396,6 +3944,7 @@ async fn start_session_turn(
             title_succeeded =
                 !live.interrupted && matches!(terminal, Some(ServerMessage::Result { .. }));
             live.messages = agent.memory.messages().to_vec();
+            drop(agent);
             if session.inbox.child.is_some() {
                 live.history_upper =
                     gewu_storage::session_high_water(&state.bootstrap.pool, &session.session_id)
@@ -3449,7 +3998,8 @@ async fn start_session_turn(
             }
             live.frames.clear();
             live.bytes = 0;
-            let pending = session.inbox.steering.should_resume();
+            let pending =
+                inbox_should_resume(&state, &session.session_id, &session.inbox.steering).await;
             live.subscribers
                 .retain(|s| (s.persistent || pending) && !s.out.is_closed());
             session.inbox.steering.wake();
@@ -3532,6 +4082,30 @@ async fn generate_session_title(
     }
 }
 
+async fn inbox_should_resume(
+    state: &ServerState,
+    session_id: &str,
+    inbox: &gewu_core::Steering,
+) -> bool {
+    if inbox.should_resume() {
+        return true;
+    }
+    if !inbox.durable_ready() {
+        return false;
+    }
+    for delivery in ["steer", "queue"] {
+        match gewu_storage::pending_prompts(&state.bootstrap.pool, session_id, delivery, 1).await {
+            Ok(rows) if !rows.is_empty() => return inbox.durable_ready(),
+            Ok(_) => {}
+            Err(error) => {
+                warn!("Could not read durable prompt inbox: {error}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
 async fn watch_inbox(
     state: Weak<ServerState>,
     session_id: String,
@@ -3549,7 +4123,7 @@ async fn watch_inbox(
             result = changes.changed() => { if result.is_err() { return; } },
         }
         let Some(state) = state.upgrade() else { return };
-        if !inbox.should_resume() {
+        if !inbox_should_resume(&state, &session_id, &inbox).await {
             continue;
         }
         let _lifecycle = state.lifecycle.lock().await;
@@ -3565,7 +4139,7 @@ async fn watch_inbox(
         if !state.claim_session(&session.session_id).await {
             continue;
         }
-        if !inbox.should_resume() {
+        if !inbox_should_resume(&state, &session_id, &inbox).await {
             state.release_session(&session.session_id).await;
             continue;
         }
@@ -3682,7 +4256,7 @@ async fn drive_connection(
 
                 // Installs and call waits must not hold the connection loop
                 // or the global lifecycle lock while waiting on plugin work.
-                if child_watch.is_some() && matches!(&request.op, Op::Ask { .. } | Op::SubscribeSession) {
+                if child_watch.is_some() && matches!(&request.op, Op::Ask { .. } | Op::AdmitPrompt { .. } | Op::SubscribeSession) {
                     out.send(ServerMessage::Error { id:Some(request.id), error:"one child observer connection cannot watch another session".into() }.to_line()).await?;
                     continue;
                 }
@@ -3803,6 +4377,7 @@ async fn drive_connection(
                         attach_subscriber(&state, &current.session_id, Subscriber {
                             out: out.clone(), failed: failed.clone(), persistent: true, child: None,
                         }).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        current.inbox.steering.wake();
                     }
                     Ok(Handled::TaskSubscribe { .. }) => unreachable!("child subscription is deferred"),
                     Err(RequestError::Invalid(msg)) | Err(RequestError::Failed(msg)) => {
@@ -3852,6 +4427,7 @@ mod tests {
     mod bash_completion;
     #[cfg(unix)]
     mod plugins;
+    mod redaction;
     #[cfg(target_os = "linux")]
     mod shutdown;
     mod subscriptions;
@@ -5601,6 +6177,7 @@ mod tests {
                 pool: sqlx::sqlite::SqlitePoolOptions::new()
                     .connect_lazy("sqlite::memory:")
                     .unwrap(),
+                store_id: "test-store".to_string(),
                 mcp_tools: Vec::new(),
                 plugins: Default::default(),
                 skills: Vec::new(),
@@ -6436,6 +7013,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_workspaces_stay_out_of_info_until_restored() {
+        let cwd = tempfile::tempdir().unwrap();
+        let tachyon = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let runtime_path = runtime.path().canonicalize().unwrap();
+        let runtime_id = format!("runtime:{}", runtime_path.display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut state = server_state_with(TestLlm::plain());
+        {
+            let bootstrap = &mut Arc::get_mut(&mut state).unwrap().bootstrap;
+            bootstrap.pool = pool;
+            bootstrap.working_directory = cwd.path().to_string_lossy().to_string();
+            bootstrap.workspace_roots = Arc::new(BTreeMap::from([
+                ("cwd".into(), cwd.path().to_path_buf()),
+                ("tachyon".into(), tachyon.path().to_path_buf()),
+            ]));
+        }
+        gewu_storage::remember_workspace(
+            &state.bootstrap.pool,
+            &runtime_id,
+            &runtime_path.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+
+        let mut session = None;
+        let mut running = None;
+        for workspace in ["tachyon", runtime_id.as_str()] {
+            let reply = handle_request(
+                &state,
+                &mut session,
+                &mut running,
+                ClientRequest::forget_workspace(1, workspace),
+            )
+            .await
+            .unwrap();
+            match reply {
+                Handled::Reply(ServerMessage::WorkspaceForgotten {
+                    workspace: closed, ..
+                }) => {
+                    assert_eq!(closed, workspace)
+                }
+                _ => panic!("expected workspace_forgotten"),
+            }
+        }
+        // Closing a runtime root drops it from the picker even though its
+        // directory still exists.
+        assert!(
+            gewu_storage::known_workspaces(&state.bootstrap.pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let result = handle_request(&state, &mut session, &mut running, ClientRequest::info(1))
+            .await
+            .unwrap();
+        let workspaces = match result {
+            Handled::Reply(ServerMessage::Info { workspaces, .. }) => workspaces,
+            _ => panic!("expected info"),
+        };
+        assert_eq!(
+            workspaces
+                .iter()
+                .map(|workspace| workspace.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cwd"]
+        );
+
+        // Reopening a conversation in a closed workspace offers it again.
+        for workspace in ["tachyon", runtime_id.as_str()] {
+            let reply = handle_request(
+                &state,
+                &mut session,
+                &mut running,
+                ClientRequest::restore_workspace(3, workspace),
+            )
+            .await
+            .unwrap();
+            match reply {
+                Handled::Reply(ServerMessage::WorkspaceRestored {
+                    workspace: restored,
+                    ..
+                }) => {
+                    assert_eq!(restored.id, workspace)
+                }
+                _ => panic!("expected workspace_restored"),
+            }
+        }
+        let result = handle_request(&state, &mut session, &mut running, ClientRequest::info(4))
+            .await
+            .unwrap();
+        let workspaces = match result {
+            Handled::Reply(ServerMessage::Info { workspaces, .. }) => workspaces,
+            _ => panic!("expected info"),
+        };
+        for id in ["cwd", "tachyon", runtime_id.as_str()] {
+            assert!(workspaces.iter().any(|workspace| workspace.id == id));
+        }
+        assert!(
+            gewu_storage::known_workspaces(&state.bootstrap.pool)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == &runtime_id)
+        );
+    }
+
+    #[tokio::test]
     async fn first_ask_workspace_is_used_when_creating_a_session() {
         let cwd = tempfile::tempdir().unwrap();
         let tachyon = tempfile::tempdir().unwrap();
@@ -7251,6 +7940,229 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
+    /// Read frames until `kind` arrives. The running turn streams events
+    /// into the same socket, so a reply is not necessarily the next frame.
+    async fn recv_type(rx: &mut mpsc::Receiver<String>, kind: &str) -> Value {
+        loop {
+            let frame = recv_json(rx).await;
+            if frame["type"] == kind {
+                return frame;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_during_a_turn_is_queued_and_applied_at_its_end() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(r#"{"id":1,"op":"ask","prompt":"plan it"}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+
+        tx.send(r#"{"id":2,"op":"switch_model","model":"test-plain"}"#.to_string())
+            .await
+            .unwrap();
+        let reply = recv_type(&mut rx, "model_switched").await;
+        assert_eq!(reply["pending"], true, "{reply}");
+        assert_eq!(reply["model"], "test-plain");
+        assert_eq!(reply["label"], "test-plain");
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            None,
+            "the running turn must keep its model until it ends"
+        );
+
+        llm.release_first_send();
+        recv_result(&mut rx).await;
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("test-plain")
+        );
+        let session = state
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(session.model, "test-plain");
+
+        // The next ask on this connection runs on the queued model.
+        tx.send(r#"{"id":3,"op":"ask","prompt":"Say ok"}"#.to_string())
+            .await
+            .unwrap();
+        loop {
+            if recv_json(&mut rx).await["type"] == "result" {
+                break;
+            }
+        }
+        let snapshot = state.turns.lock().await.get(&session_id).cloned().unwrap();
+        assert_eq!(snapshot.lock().await.model, "test-plain");
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_effort_and_mode_apply_together_without_losing_the_allowlist() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        // Bind the session to a declared allowlist so the profile switch has
+        // to keep it.
+        tx.send(r#"{"id":1,"op":"ask","prompt":"start","tools":["read_file"]}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+
+        tx.send(r#"{"id":2,"op":"switch_reasoning_effort","effort":"low"}"#.to_string())
+            .await
+            .unwrap();
+        let effort = recv_type(&mut rx, "reasoning_effort_switched").await;
+        assert_eq!(effort["pending"], true, "{effort}");
+        assert_eq!(effort["effort"], "low");
+        tx.send(r#"{"id":3,"op":"switch_agent","target_agent":"plan"}"#.to_string())
+            .await
+            .unwrap();
+        let plan = recv_type(&mut rx, "agent_switched").await;
+        assert_eq!(plan["pending"], true, "{plan}");
+        assert_eq!(plan["agent"], "plan");
+        assert_eq!(
+            plan["tools"],
+            serde_json::json!(["read_file"]),
+            "a pending switch still reports the tools in force"
+        );
+        assert_eq!(
+            gewu_storage::session_agent(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            "build",
+            "the mode must not change under the running turn"
+        );
+
+        llm.release_first_send();
+        recv_result(&mut rx).await;
+        assert_eq!(
+            gewu_storage::session_agent(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            "plan"
+        );
+        assert_eq!(
+            gewu_storage::session_reasoning_effort(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("low")
+        );
+        let session = state
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(session.agent_name, "plan");
+        assert_eq!(session.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(
+            session.tools,
+            vec!["read_file".to_string()],
+            "the declared allowlist survives a queued profile switch"
+        );
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_still_applies_the_switch_queued_behind_it() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (tx, mut rx, handle) = spawn_connection(state.clone()).await;
+        tx.send(r#"{"id":1,"op":"ask","prompt":"write an essay"}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+        tx.send(r#"{"id":2,"op":"switch_model","model":"test-plain"}"#.to_string())
+            .await
+            .unwrap();
+        assert_eq!(recv_type(&mut rx, "model_switched").await["pending"], true);
+
+        tx.send(r#"{"id":3,"op":"interrupt"}"#.to_string())
+            .await
+            .unwrap();
+        recv_type(&mut rx, "interrupted").await;
+        // Interrupt waits for finalization, which applies the queued switch.
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("test-plain")
+        );
+        drop(tx);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_switch_from_another_connection_is_still_rejected_while_busy() {
+        let llm = RecordingLlm::gated();
+        let state = server_state_with(llm.clone() as Arc<dyn gewu_core::traits::LlmProvider>);
+        let (owner, mut owner_rx, owner_task) = spawn_connection(state.clone()).await;
+        owner
+            .send(r#"{"id":1,"op":"ask","prompt":"hold it"}"#.to_string())
+            .await
+            .unwrap();
+        let ready = recv_type(&mut owner_rx, "ready").await;
+        let session_id = ready["session_id"].as_str().unwrap().to_string();
+        llm.wait_for_first_send().await;
+
+        let (other, mut other_rx, other_task) = spawn_connection(state.clone()).await;
+        other
+            .send(
+                serde_json::json!({
+                    "id": 1, "op": "switch_model", "model": "test-plain",
+                    "session_id": session_id,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let error = recv_json(&mut other_rx).await;
+        assert_eq!(error["type"], "error", "{error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("busy on another connection"),
+            "{error}"
+        );
+        assert_eq!(
+            gewu_storage::session_model(&state.bootstrap.pool, &session_id)
+                .await
+                .unwrap(),
+            None
+        );
+
+        llm.release_first_send();
+        recv_result(&mut owner_rx).await;
+        drop(owner);
+        drop(other);
+        owner_task.await.unwrap().unwrap();
+        other_task.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn connection_replies_to_ping_and_list_agents() {
         let state = server_state_with(TestLlm::plain());
@@ -7376,6 +8288,7 @@ mod tests {
         assert_eq!(info["id"], 1);
         assert_eq!(info["model"], "test-model");
         assert_eq!(info["provider"], "test");
+        assert_eq!(info["store_id"], "test-store");
 
         drop(in_tx);
         handle.await.unwrap().unwrap();
@@ -7423,6 +8336,7 @@ mod tests {
                 workflow_max_concurrency: 4,
                 provider: TestLlm::plain(),
                 pool,
+                store_id: "test-store".to_string(),
                 mcp_tools: Vec::new(),
                 plugins: Default::default(),
                 skills: Vec::new(),

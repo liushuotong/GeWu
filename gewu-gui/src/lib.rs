@@ -18,6 +18,7 @@ mod plugins;
 mod protocol;
 mod server;
 mod session;
+mod shared_views;
 mod view;
 mod workflow;
 mod workspace;
@@ -39,6 +40,7 @@ use tracing_subscriber::filter::LevelFilter;
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::server::AppState;
+use crate::shared_views::SharedViews;
 
 /// Validate options, bind the listener, and serve until shutdown.
 ///
@@ -109,11 +111,22 @@ pub async fn run_with_updates(
 
     // Fail early with a clear message instead of accepting browsers and then
     // failing per connection. The probe connection is closed immediately.
-    match endpoint
+    let store_id = match endpoint
         .connect_with_token(cli.server_token.as_deref())
         .await
     {
-        Ok(probe) => probe.close().await,
+        Ok(probe) => {
+            // The session store's identity keys the remembered open views, so
+            // they follow the conversations rather than this run's ports.
+            let store = probe
+                .info()
+                .await
+                .ok()
+                .map(|info| info.store_id)
+                .filter(|id| !id.is_empty());
+            probe.close().await;
+            store
+        }
         Err(e) => {
             return Err(anyhow::Error::new(e)).with_context(|| {
                 format!(
@@ -122,7 +135,7 @@ pub async fn run_with_updates(
                 )
             });
         }
-    }
+    };
 
     let local_default = cli.public_origin.is_none()
         && cli.plugin_app_origin_template.is_none()
@@ -172,6 +185,13 @@ pub async fn run_with_updates(
         .build()
         .context("failed to build the download HTTP client")?;
 
+    // Views are persisted per session store, so two GUIs on this machine do
+    // not overwrite each other's open set and a new server port keeps it.
+    let views = Arc::new(SharedViews::load(views_key(
+        store_id.as_deref(),
+        cli.port,
+        &endpoint,
+    )));
     let state = AppState {
         apps: Arc::new(apps),
         endpoint,
@@ -187,6 +207,7 @@ pub async fn run_with_updates(
         server_http: cli.server_http.clone(),
         http_client,
         downloads: Arc::new(DownloadTickets::default()),
+        views,
     };
     server::serve(listener, state).await
 }
@@ -200,6 +221,20 @@ fn validate_security(host: &str, has_token: bool, allow_anonymous: bool) -> Resu
         );
     }
     Ok(())
+}
+
+/// The key the open views are remembered under.
+///
+/// The session store's identity is what the views describe, so it wins over
+/// anything tied to this run. Servers that predate `store_id` fall back to the
+/// GUI's own listener, which stays put across server port changes; only an
+/// ephemeral GUI port has to fall back to the upstream endpoint.
+fn views_key(store_id: Option<&str>, port: u16, endpoint: &Endpoint) -> String {
+    match store_id {
+        Some(id) => format!("store:{id}"),
+        None if port != 0 => format!("gui:{port}"),
+        None => format!("upstream:{}", endpoint.display()),
+    }
 }
 
 fn init_tracing(level: &str) {
@@ -291,5 +326,27 @@ mod tests {
         assert_eq!(browser_url("0.0.0.0", 8430), "http://127.0.0.1:8430");
         assert_eq!(browser_url("::", 8430), "http://[::1]:8430");
         assert_eq!(browser_url("example.org", 80), "http://example.org:80");
+    }
+
+    #[test]
+    fn views_follow_the_session_store_across_server_ports() {
+        let first = Endpoint::parse("ws://127.0.0.1:40001").unwrap();
+        let second = Endpoint::parse("ws://127.0.0.1:40002").unwrap();
+        assert_eq!(
+            views_key(Some("store-1"), 8430, &first),
+            views_key(Some("store-1"), 8430, &second)
+        );
+        assert_eq!(views_key(Some("store-1"), 0, &first), "store:store-1");
+        assert_eq!(views_key(Some("store-2"), 8430, &first), "store:store-2");
+    }
+
+    #[test]
+    fn views_fall_back_to_the_gui_or_upstream_without_a_store_id() {
+        let endpoint = Endpoint::parse("ws://127.0.0.1:8420").unwrap();
+        assert_eq!(views_key(None, 8430, &endpoint), "gui:8430");
+        assert_eq!(
+            views_key(None, 0, &endpoint),
+            "upstream:ws://127.0.0.1:8420"
+        );
     }
 }

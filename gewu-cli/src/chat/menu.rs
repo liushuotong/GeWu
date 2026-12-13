@@ -585,7 +585,7 @@ impl Chat {
                 );
             }
             Cmd::Model => {
-                let (_, _, effort) = self.control()?.switch_model(arg).await?;
+                let (_, _, effort, _) = self.control()?.switch_model(arg).await?;
                 self.model_name = arg.into();
                 self.effort = effort;
                 self.context = None;

@@ -12,16 +12,21 @@ use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket};
 use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
+use gewu_chat_ui::transcript::ExpansionKind;
 use gewu_client::session::{Block, Phase};
 use gewu_client::{AskStream, Client, Error as ClientError};
-use gewu_protocol::{AgentEvent, Observation, ServerMessage, SubagentSummary, WorkspaceSummary};
-use tokio::sync::{mpsc, watch};
+use gewu_protocol::{
+    AgentEvent, ModelSummary, Observation, PROVIDER_DEFAULT_EFFORT, REASONING_EFFORTS,
+    ServerMessage, SubagentSummary, WorkspaceSummary,
+};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::cli::Endpoint;
 use crate::download::DownloadTickets;
 use crate::protocol::{ClientMsg, OpenView, OpenViews, ServerMsg};
+use crate::shared_views::SharedViews;
 use crate::view;
 use crate::workspace::{Workspace, short_id};
 
@@ -82,8 +87,9 @@ pub struct GuiSession {
     tools: Result<Vec<String>, String>,
     /// Working directory the upstream server's agent operates in.
     working_directory: Option<String>,
+    /// Workspaces the server still offers. Closing one drops it here and on
+    /// the server, so a reload does not bring it back.
     workspaces: Vec<WorkspaceSummary>,
-    closed_workspaces: BTreeSet<String>,
     expanded_dirs: BTreeSet<String>,
     file_cache: BTreeMap<String, Vec<gewu_protocol::FileEntry>>,
     /// Workflow run currently shown in the zoom panel, if any.
@@ -91,6 +97,19 @@ pub struct GuiSession {
     downloads: Arc<DownloadTickets>,
     apps: Arc<crate::plugin_apps::AppGateway>,
     app_owner: crate::plugin_apps::AppOwner,
+    /// Open views shared with every other browser on this GUI.
+    shared: Arc<SharedViews>,
+    /// Wakes this connection when another one publishes the shared set.
+    views_rx: broadcast::Receiver<u64>,
+    /// Revision this connection last published or applied.
+    views_rev: u64,
+    /// Views this connection last reported, so unchanged traffic publishes
+    /// nothing.
+    reported_views: Vec<OpenView>,
+    /// Shared views this window could not open (a deleted session, a missing
+    /// parent). They stay in the published set so another window does not
+    /// lose a view because this one failed to restore it.
+    deferred_views: Vec<OpenView>,
     tab_tx: Option<mpsc::UnboundedSender<TabEvent>>,
     /// Replies produced by background plugin requests. They are written from
     /// the connection loop so the WebSocket sink has one owner.
@@ -149,17 +168,30 @@ fn in_use_elsewhere(error: &anyhow::Error) -> bool {
         .any(|cause| cause.to_string().contains("is open on another GeWu server"))
 }
 
+/// GUI-wide services every browser session shares.
+pub struct SessionServices {
+    pub version: String,
+    pub updates: watch::Receiver<Option<gewu_update::Update>>,
+    pub downloads: Arc<DownloadTickets>,
+    pub apps: Arc<crate::plugin_apps::AppGateway>,
+    pub shared: Arc<SharedViews>,
+}
+
 impl GuiSession {
     /// Connect upstream and load the stored sessions into tabs.
     pub async fn new(
         endpoint: &Endpoint,
         server_token: Option<&str>,
-        version: &str,
-        updates: watch::Receiver<Option<gewu_update::Update>>,
-        downloads: Arc<DownloadTickets>,
-        apps: Arc<crate::plugin_apps::AppGateway>,
+        services: SessionServices,
         views: Option<OpenViews>,
     ) -> Result<Self> {
+        let SessionServices {
+            version,
+            updates,
+            downloads,
+            apps,
+            shared,
+        } = services;
         let admin = endpoint
             .connect_with_token(server_token)
             .await
@@ -199,20 +231,48 @@ impl GuiSession {
         let mut workspace = Workspace::new();
         let local_files = endpoint.is_loopback();
 
+        // Once any browser (or an earlier GUI run) has published a set, it is
+        // authoritative. A window's remembered views still seed a fresh GUI,
+        // keep that window's drafts, and pick its own focused tab.
+        let (shared_rev, shared_tabs) = shared.snapshot();
+
         match admin.list_sessions().await {
             Ok(sessions) => {
-                let views = views.unwrap_or_else(|| OpenViews {
-                    tabs: sessions
-                        .first()
-                        .map(|summary| OpenView {
-                            session_id: Some(summary.session_id.clone()),
-                            workspace: "cwd".into(),
-                            parent_session_id: None,
-                        })
-                        .into_iter()
-                        .collect(),
-                    active: 0,
-                });
+                let focus = views
+                    .as_ref()
+                    .and_then(|views| views.tabs.get(views.active))
+                    .cloned();
+                let views = if shared_rev > 0 {
+                    // Blank views are this window's drafts: they are never
+                    // shared, but a reload must still keep them.
+                    let mut tabs = shared_tabs.clone();
+                    let drafts: Vec<OpenView> = views
+                        .iter()
+                        .flat_map(|views| views.tabs.iter())
+                        .filter(|view| view.local || view.session_id.is_none())
+                        .filter(|view| !tabs.iter().any(|shared| shared.matches(view)))
+                        .cloned()
+                        .collect();
+                    tabs.extend(drafts);
+                    let active = focus
+                        .and_then(|focus| tabs.iter().position(|view| view.matches(&focus)))
+                        .unwrap_or(0);
+                    OpenViews { tabs, active }
+                } else {
+                    views.unwrap_or_else(|| OpenViews {
+                        tabs: sessions
+                            .first()
+                            .map(|summary| OpenView {
+                                session_id: Some(summary.session_id.clone()),
+                                workspace: "cwd".into(),
+                                parent_session_id: None,
+                                local: false,
+                            })
+                            .into_iter()
+                            .collect(),
+                        active: 0,
+                    })
+                };
                 let mut restored = vec![None; views.tabs.len()];
                 let mut parent_tabs = HashMap::new();
                 let mut child_views = Vec::new();
@@ -237,6 +297,12 @@ impl GuiSession {
                             parent_tabs.insert(session_id.to_string(), existing);
                             continue;
                         }
+                        // A view another window published keeps its published
+                        // workspace, so both windows agree on its identity.
+                        let shared_workspace = shared_tabs
+                            .iter()
+                            .any(|shared| shared.matches(view))
+                            .then(|| view.workspace.clone());
                         match sessions
                             .iter()
                             .find(|summary| summary.session_id == session_id)
@@ -246,8 +312,9 @@ impl GuiSession {
                                 let tab = workspace.tab_mut(id).expect("just added");
                                 // The stored session may point at a runtime
                                 // root that has since been deleted.
-                                tab.workspace =
-                                    restored_workspace(&tab.workspace, &workspaces, local_files);
+                                tab.workspace = shared_workspace.unwrap_or_else(|| {
+                                    restored_workspace(&tab.workspace, &workspaces, local_files)
+                                });
                                 parent_tabs.insert(summary.session_id.clone(), id);
                                 id
                             }
@@ -383,6 +450,15 @@ impl GuiSession {
                     restored[index] = Some(id);
                 }
 
+                // A view this window kept to itself stays local, even when it
+                // already has a stored session.
+                for (index, id) in restored.iter().enumerate() {
+                    let Some(id) = *id else { continue };
+                    if let Some(tab) = workspace.tab_mut(id) {
+                        tab.local = views.tabs[index].local;
+                    }
+                }
+
                 let selected = restored
                     .get(views.active)
                     .copied()
@@ -412,16 +488,40 @@ impl GuiSession {
             workspace.open_blank();
         }
         for tab in &mut workspace.tabs {
-            tab.model_label = model_label.clone();
+            seed_tab_model(tab, &models, model_label.as_deref());
+        }
+
+        // A fresh GUI adopts what this first window remembered, so every later
+        // window sees the same set even before anyone touches a tab.
+        let views_rev = match shared.seed(workspace.open_views()) {
+            Some(rev) => rev,
+            None => shared_rev,
+        };
+        // A shared view this window could not restore stays reported, so a
+        // later local change does not close it for the windows that have it.
+        let mut reported_views = workspace.open_views();
+        let deferred_views: Vec<OpenView> = shared_tabs
+            .into_iter()
+            .filter(|view| !reported_views.iter().any(|open| open.matches(view)))
+            .collect();
+        for view in &deferred_views {
+            if !reported_views.iter().any(|open| open.matches(view)) {
+                reported_views.push(view.clone());
+            }
         }
 
         let update = updates.borrow().clone();
         Ok(Self {
             app_owner: apps.owner(),
             apps,
+            views_rx: shared.subscribe(),
+            shared,
+            views_rev,
+            reported_views,
+            deferred_views,
             endpoint: endpoint.clone(),
             server_token: server_token.map(str::to_string),
-            version: version.to_string(),
+            version,
             update,
             updates,
             admin,
@@ -432,7 +532,6 @@ impl GuiSession {
             tools,
             working_directory,
             workspaces,
-            closed_workspaces: BTreeSet::new(),
             expanded_dirs: BTreeSet::new(),
             file_cache,
             zoom: None,
@@ -478,6 +577,8 @@ impl GuiSession {
         }
 
         self.ensure_history(self.workspace.active_id()).await?;
+        // Views published by another window keep their published workspace.
+        let shared_views = self.shared.snapshot().1;
         let ids: Vec<_> = self
             .workspace
             .tabs
@@ -511,7 +612,15 @@ impl GuiSession {
                     }
                 }
                 if let Some(tab) = self.workspace.tab_mut(id) {
-                    tab.workspace = info.active_workspace;
+                    // A view another window published keeps the workspace it
+                    // was published with; overriding it from the session info
+                    // would give the same view a different identity here.
+                    let listed = tab
+                        .open_view()
+                        .is_some_and(|view| shared_views.iter().any(|other| other.matches(&view)));
+                    if !listed {
+                        tab.workspace = info.active_workspace;
+                    }
                 }
             }
             if let Err(e) = self.observe(id, session_id).await {
@@ -539,6 +648,11 @@ impl GuiSession {
                 self.workspace.active_tab().model_label = self.model_label.clone();
             }
         }
+        // A window that connected while another one was publishing (or lost
+        // the seed race) adopts the set before the first snapshot, so the
+        // browser never renders a view it is about to lose.
+        self.apply_shared_views(true).await?;
+        self.ensure_history(self.workspace.active_id()).await?;
         // Resolve the active root and visible file cache before the first
         // snapshot, so reconnect does not emit a second UI state sequence.
         self.refresh_tree_cache().await?;
@@ -549,6 +663,7 @@ impl GuiSession {
         self.activate_active(&mut sender).await?;
 
         let mut updates_live = true;
+        let mut views_live = true;
         loop {
             tokio::select! {
                 message = receiver.next() => match message {
@@ -578,6 +693,9 @@ impl GuiSession {
                             warn!("handling browser message failed: {e}");
                             break;
                         }
+                        // Opening, closing, or deleting a view changes what
+                        // every other browser shows.
+                        self.publish_views();
                     }
                     // Ping/pong and binary frames need no handling.
                     Some(Ok(_)) => {}
@@ -591,6 +709,9 @@ impl GuiSession {
                         warn!("handling tab event failed: {e}");
                         self.send_error(&mut sender, e.to_string()).await?;
                     }
+                    // A tab gains its session (and so its shared identity)
+                    // with the first turn, after an upstream event.
+                    self.publish_views();
                 },
                 reply = out_rx.recv() => {
                     let Some(message) = reply else { break };
@@ -610,6 +731,19 @@ impl GuiSession {
                         .await?;
                     } else {
                         updates_live = false;
+                    }
+                },
+                changed = self.views_rx.recv(), if views_live => {
+                    match changed {
+                        Ok(rev) if rev <= self.views_rev => {}
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Err(e) = self.reconcile_views(&mut sender).await {
+                                warn!("could not apply shared views: {e}");
+                                self.send_error(&mut sender, e.to_string()).await?;
+                            }
+                        }
+                        // The set lives as long as the GUI itself.
+                        Err(broadcast::error::RecvError::Closed) => views_live = false,
                     }
                 },
             }
@@ -647,14 +781,6 @@ impl GuiSession {
         self.workspaces.iter().find(|workspace| workspace.id == id)
     }
 
-    fn visible_workspaces(&self) -> Vec<WorkspaceSummary> {
-        self.workspaces
-            .iter()
-            .filter(|root| !self.closed_workspaces.contains(&root.id))
-            .cloned()
-            .collect()
-    }
-
     fn active_root_path(&self) -> Option<String> {
         let tab = self.workspace.tab(self.workspace.active_id())?;
         self.workspace_root(&tab.workspace)
@@ -666,7 +792,7 @@ impl GuiSession {
         let latest = self.update.as_ref().map(|update| update.latest.to_string());
         view::session_sidebar_html_with_update(
             &self.workspace.infos(),
-            &self.visible_workspaces(),
+            &self.workspaces,
             self.workspace.active_id(),
             &self.version,
             latest.as_deref(),
@@ -900,6 +1026,21 @@ impl GuiSession {
         );
         self.ensure_session(tab_id).await?;
         Ok(self.client(tab_id).expect("just ensured"))
+    }
+
+    /// Mint a same-origin preview ticket for `path` in the active tab's
+    /// session. `None` when the tab has no session yet.
+    async fn preview_url(&mut self, path: &str) -> Result<Option<String>> {
+        let tab_id = self.workspace.active_id();
+        self.file_client().await?;
+        Ok(self
+            .workspace
+            .tab(tab_id)
+            .and_then(|tab| tab.model.session_id.clone())
+            .map(|session_id| {
+                let id = self.downloads.mint_preview(session_id, path.to_string());
+                format!("/preview/{id}")
+            }))
     }
 
     fn note_active(&mut self, message: impl Into<String>) {
@@ -1273,6 +1414,18 @@ impl GuiSession {
                 .send_error(sender, "open children from their parent session")
                 .await;
         }
+        self.open_child_view(parent, child_id, true).await?;
+        self.send_active_full(sender).await
+    }
+
+    /// Open (or focus) a parent's child view. Shared-view sync passes
+    /// `focus: false` so another browser's click does not steal this window's
+    /// focus.
+    async fn open_child_view(&mut self, parent: u64, child_id: String, focus: bool) -> Result<u64> {
+        let tab = self
+            .workspace
+            .tab_mut(parent)
+            .context("unknown parent view")?;
         let owner = tab
             .model
             .session_id
@@ -1312,7 +1465,9 @@ impl GuiSession {
             })
             .map(|t| t.id);
         let id = if let Some(id) = existing {
-            self.workspace.switch_to_id(id);
+            if focus {
+                self.workspace.switch_to_id(id);
+            }
             id
         } else {
             let id = self.workspace.open_blank_in_workspace(workspace);
@@ -1326,7 +1481,7 @@ impl GuiSession {
         if !self.conns.get(&id).is_some_and(|c| c.observing) {
             self.observe_child(id).await?;
         }
-        self.send_active_full(sender).await
+        Ok(id)
     }
 
     async fn return_parent(&mut self, tab: u64, sender: &mut Sender) -> Result<()> {
@@ -1869,13 +2024,34 @@ impl GuiSession {
                         .send_error(sender, "wait for the current turn to finish")
                         .await;
                 }
-                let turn = match block {
+                let (turn, restore) = match block {
                     Some(index) => match user_turn_index(&tab_state.model.blocks, index) {
-                        Some(turn) => Some(turn),
+                        Some(turn) => (
+                            Some(turn),
+                            tab_state
+                                .model
+                                .blocks
+                                .get(index)
+                                .and_then(view::block_user_prompt)
+                                .map(str::to_owned),
+                        ),
                         None => return self.send_error(sender, "not a user message").await,
                     },
-                    None => None,
+                    None => (
+                        None,
+                        tab_state
+                            .model
+                            .blocks
+                            .iter()
+                            .rev()
+                            .find_map(view::block_user_prompt)
+                            .map(str::to_owned),
+                    ),
                 };
+                let restore = (!undo)
+                    .then_some(restore)
+                    .flatten()
+                    .filter(|text| events::recoverable_prompt(text));
                 let session_id = tab_state.model.session_id.clone();
                 if session_id.is_none() {
                     return self.send_error(sender, "no conversation to revert").await;
@@ -1893,11 +2069,15 @@ impl GuiSession {
                             .model
                             .note("Conversation updated. Workspace files were NOT undone.");
                         tab_state.reset_transcript_window();
-                        tab_state.expanded_groups.clear();
-                        tab_state.expanded_outputs.clear();
+                        tab_state.expansion.clear();
                         tab_state.context = None;
                         if self.workspace.active_id() == tab {
                             self.send_active_full(sender).await?;
+                        }
+                        // Hand the reverted prompt back for editing instead
+                        // of losing the text with the removed turn.
+                        if let Some(text) = restore {
+                            send_msg(sender, &ServerMsg::ComposerDraft { tab, text }).await?;
                         }
                     }
                     Err(e) => self.send_error(sender, e.to_string()).await?,
@@ -1907,52 +2087,57 @@ impl GuiSession {
                 if !["build", "plan"].contains(&agent.as_str()) {
                     return self.send_error(sender, "unknown mode").await;
                 }
-                if self.workspace.tab(tab).is_none_or(|tab| tab.busy()) {
-                    return self
-                        .send_error(sender, "wait for the current turn to finish")
-                        .await;
-                }
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
                 match client.switch_agent(agent.clone()).await {
-                    Ok((id, tools)) => {
+                    Ok((id, tools, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.agent = agent;
-                        self.tools = Ok(tools);
+                        // The reply races the turn's end on a separate
+                        // observer connection: a queued switch whose turn
+                        // already ended has been applied at teardown.
+                        let queued = pending && tab_state.busy();
+                        tab_state.pending_selection = queued;
+                        let tools = if pending && !queued {
+                            client.list_tools().await.map_err(|e| e.to_string())
+                        } else {
+                            Ok(tools)
+                        };
+                        if !queued {
+                            self.tools = tools;
+                        }
                         if self.workspace.active_id() == tab {
                             self.send_status(sender).await?;
-                            send_msg(
-                                sender,
-                                &ServerMsg::Tools {
-                                    html: view::sidebar_tools_content_html(&self.tools),
-                                },
-                            )
-                            .await?;
+                            if !queued {
+                                send_msg(
+                                    sender,
+                                    &ServerMsg::Tools {
+                                        html: view::sidebar_tools_content_html(&self.tools),
+                                    },
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Err(e) => self.send_error(sender, e.to_string()).await?,
                 }
             }
             ClientMsg::SwitchModel { tab, model } => {
-                if self.workspace.tab(tab).is_none_or(|tab| tab.busy()) {
-                    return self
-                        .send_error(sender, "wait for the current turn to finish")
-                        .await;
-                }
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
                 match client.switch_model(model.clone()).await {
-                    Ok((id, label, reasoning_effort)) => {
+                    Ok((id, label, reasoning_effort, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.model_selector = Some(model);
                         tab_state.model_label = Some(label);
                         tab_state.reasoning_effort = reasoning_effort;
+                        tab_state.pending_selection = pending && tab_state.busy();
                         if self.workspace.active_id() == tab {
                             self.send_status(sender).await?;
                         }
@@ -1961,20 +2146,16 @@ impl GuiSession {
                 }
             }
             ClientMsg::SwitchReasoningEffort { tab, effort } => {
-                if self.workspace.tab(tab).is_none_or(|tab| tab.busy()) {
-                    return self
-                        .send_error(sender, "wait for the current turn to finish")
-                        .await;
-                }
                 if let Err(e) = self.ensure_session(tab).await {
                     return self.send_error(sender, e.to_string()).await;
                 }
                 let client = self.client(tab).expect("ensured");
                 match client.switch_reasoning_effort(effort.as_deref()).await {
-                    Ok((id, effort)) => {
+                    Ok((id, effort, pending)) => {
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.model.set_session(Some(id));
                         tab_state.reasoning_effort = effort;
+                        tab_state.pending_selection = pending && tab_state.busy();
                         if self.workspace.active_id() == tab {
                             self.send_status(sender).await?;
                         }
@@ -2000,7 +2181,9 @@ impl GuiSession {
                 let client = self.client(tab).expect("ensured");
                 match client.switch_workspace(workspace.clone()).await {
                     Ok((session_id, workspace)) => {
-                        self.closed_workspaces.remove(&workspace.id);
+                        if !self.workspaces.iter().any(|root| root.id == workspace.id) {
+                            self.workspaces.push(workspace.clone());
+                        }
                         let tab_state = self.workspace.tab_mut(tab).expect("known tab");
                         tab_state.workspace = workspace.id;
                         tab_state.model.set_session(Some(session_id));
@@ -2065,7 +2248,7 @@ impl GuiSession {
                 }
             },
             ClientMsg::CreateTab { workspace, path } => {
-                if self.workspace.tabs.len() >= crate::workspace::MAX_OPEN_VIEWS {
+                if self.open_view_count() >= crate::workspace::MAX_OPEN_VIEWS {
                     return self
                         .send_error(
                             sender,
@@ -2099,7 +2282,6 @@ impl GuiSession {
                         name: None,
                     });
                 }
-                self.closed_workspaces.remove(&workspace);
                 let id = self.workspace.open_blank_in_workspace(workspace);
                 self.workspace.tab_mut(id).expect("just added").model_label =
                     self.model_label.clone();
@@ -2121,7 +2303,6 @@ impl GuiSession {
                 let client = self.client(tab).expect("ensured");
                 match client.add_workspace(path).await {
                     Ok((session_id, workspace)) => {
-                        self.closed_workspaces.remove(&workspace.id);
                         if !self.workspaces.iter().any(|root| root.id == workspace.id) {
                             self.workspaces.push(workspace.clone());
                         }
@@ -2304,7 +2485,7 @@ impl GuiSession {
                 let id = if let Some(id) = existing {
                     id
                 } else {
-                    if self.workspace.tabs.len() >= crate::workspace::MAX_OPEN_VIEWS {
+                    if self.open_view_count() >= crate::workspace::MAX_OPEN_VIEWS {
                         return self
                             .send_error(
                                 sender,
@@ -2319,12 +2500,32 @@ impl GuiSession {
                     else {
                         return self.send_error(sender, "session no longer exists").await;
                     };
-                    self.workspace.open_pending(summary)
+                    let id = self.workspace.open_pending(summary);
+                    // The status line renders before this session's snapshot,
+                    // so label the stored model from the catalog now.
+                    if let Some(tab) = self.workspace.tab_mut(id) {
+                        seed_tab_model(tab, &self.models, self.model_label.as_deref());
+                    }
+                    id
                 };
                 self.workspace.switch_to_id(id);
                 self.ensure_history(id).await?;
-                self.closed_workspaces
-                    .remove(&self.workspace.tab(id).expect("known").workspace);
+                // The conversation may live in a workspace that was closed
+                // since; reopening it offers that workspace again.
+                let workspace = self.workspace.tab(id).expect("known").workspace.clone();
+                if !self.workspaces.iter().any(|root| root.id == workspace) {
+                    match self
+                        .admin_client()
+                        .await?
+                        .restore_workspace(workspace.clone())
+                        .await
+                    {
+                        Ok(summary) => self.workspaces.push(summary),
+                        Err(error) => {
+                            debug!("could not reopen workspace {workspace}: {error}");
+                        }
+                    }
+                }
                 self.refresh_tree_cache().await?;
                 self.send_active_full(sender).await?;
                 self.activate_active(sender).await?;
@@ -2487,6 +2688,24 @@ impl GuiSession {
                 .await?;
             }
             ClientMsg::CloseWorkspace { workspace } => {
+                // Close it on the server first, so reconnecting or reloading
+                // the window does not offer it again. A failure leaves every
+                // view and the catalog untouched.
+                match self.admin_client().await {
+                    Ok(admin) => {
+                        if let Err(error) = admin.forget_workspace(workspace.clone()).await {
+                            return self
+                                .send_error(sender, format!("could not close workspace: {error}"))
+                                .await;
+                        }
+                        self.workspaces.retain(|root| root.id != workspace);
+                    }
+                    Err(error) => {
+                        return self
+                            .send_error(sender, format!("could not close workspace: {error}"))
+                            .await;
+                    }
+                }
                 let active = self.workspace.active_id();
                 let ids: Vec<_> = self
                     .workspace
@@ -2511,7 +2730,6 @@ impl GuiSession {
                 {
                     self.close_zoom(sender).await?;
                 }
-                self.closed_workspaces.insert(workspace);
                 self.ensure_blank_tab();
                 if self.workspace.active_id() != active {
                     self.expanded_dirs.clear();
@@ -2545,7 +2763,7 @@ impl GuiSession {
             }
             ClientMsg::ToggleTool { tab, block } => {
                 if let Some(tab) = self.workspace.tab_mut(tab) {
-                    toggle(&mut tab.expanded_outputs, block);
+                    tab.toggle_expansion(ExpansionKind::Output, block);
                 }
                 if self.workspace.active_id() == tab {
                     self.send_tool_card(tab, block, sender).await?;
@@ -2553,17 +2771,7 @@ impl GuiSession {
             }
             ClientMsg::ToggleGroup { tab, block } => {
                 if let Some(tab) = self.workspace.tab_mut(tab) {
-                    // Workflow runs default to expanded, so their toggle
-                    // collapses; other runs toggle expansion as before.
-                    let run_len =
-                        view::tool_run_len(&tab.model.blocks, block, tab.model.blocks.len());
-                    let workflow = block < tab.model.blocks.len()
-                        && crate::view::is_workflow_run(&tab.model.blocks[block..block + run_len]);
-                    if workflow {
-                        toggle(&mut tab.collapsed_groups, block);
-                    } else {
-                        toggle(&mut tab.expanded_groups, block);
-                    }
+                    tab.toggle_expansion(ExpansionKind::Group, block);
                 }
                 if self.workspace.active_id() == tab {
                     self.send_tool_card(tab, block, sender).await?;
@@ -2571,7 +2779,7 @@ impl GuiSession {
             }
             ClientMsg::ToggleThought { tab, block } => {
                 if let Some(tab) = self.workspace.tab_mut(tab) {
-                    toggle(&mut tab.expanded_thoughts, block);
+                    tab.toggle_expansion(ExpansionKind::Thought, block);
                 }
                 if self.workspace.active_id() == tab {
                     self.send_thought_body(tab, block, sender).await?;
@@ -2842,6 +3050,26 @@ impl GuiSession {
                 }
             }
             ClientMsg::ReadFile { path } => {
+                // Media cannot be read as text: show the rendered image from a
+                // same-origin preview ticket instead of the binary rejection.
+                if preview_is_image(&path) {
+                    match self.preview_url(&path).await? {
+                        Some(url) => {
+                            send_msg(
+                                sender,
+                                &ServerMsg::FilePreview {
+                                    html: view::image_preview_html(&path, &url),
+                                },
+                            )
+                            .await?
+                        }
+                        None => {
+                            self.send_error(sender, "no active session to preview from")
+                                .await?
+                        }
+                    }
+                    return Ok(());
+                }
                 match self.file_client().await?.read_file(path.clone()).await {
                     Ok((content, truncated)) => {
                         send_msg(
@@ -2883,27 +3111,12 @@ impl GuiSession {
                 }
             }
             ClientMsg::PreviewFile { path } => {
-                if !is_html_path(&path) {
-                    self.send_error(sender, format!("'{path}' is not an HTML file"))
+                if view::preview_mime(&path).is_none() {
+                    self.send_error(sender, format!("'{path}' is not a previewable file"))
                         .await?
                 } else {
-                    let tab_id = self.workspace.active_id();
-                    self.file_client().await?;
-                    let session_id = self
-                        .workspace
-                        .tab(tab_id)
-                        .and_then(|tab| tab.model.session_id.clone());
-                    match session_id {
-                        Some(session_id) => {
-                            let id = self.downloads.mint_preview(session_id, path);
-                            send_msg(
-                                sender,
-                                &ServerMsg::PreviewReady {
-                                    url: format!("/preview/{id}"),
-                                },
-                            )
-                            .await?
-                        }
+                    match self.preview_url(&path).await? {
+                        Some(url) => send_msg(sender, &ServerMsg::PreviewReady { url }).await?,
                         None => {
                             self.send_error(sender, "no active session to preview from")
                                 .await?
@@ -2927,6 +3140,11 @@ impl GuiSession {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() && attachments.is_empty() {
             return self.send_error(sender, "prompt is empty").await;
+        }
+        if let Some(tab) = self.workspace.tab_mut(tab_id) {
+            // A new ask supersedes any pending composer recovery.
+            tab.recovery_expected = false;
+            tab.recovered_steer_blocks.clear();
         }
         let Some(tab) = self.workspace.tab(tab_id) else {
             return self
@@ -3018,6 +3236,11 @@ impl GuiSession {
 
         match builder.send().await {
             Ok(stream) => {
+                if let Some(tab) = self.workspace.tab_mut(tab_id) {
+                    // The draft holds a conversation now, so other windows may
+                    // show it too.
+                    tab.local = false;
+                }
                 if self.conns.get(&tab_id).is_some_and(|conn| conn.observing) {
                     // The observer receives the authoritative new-turn snapshot;
                     // do not also apply the initiating connection's deltas.
@@ -3185,6 +3408,14 @@ impl GuiSession {
                 .close_session(&session_id)
                 .await?;
         }
+        self.release_tab_conn(tab_id).await;
+        Ok(())
+    }
+
+    /// Drop this window's connection for a tab without touching the upstream
+    /// session. Shared-view sync uses it so a close in one window does not
+    /// interrupt a turn another window still has open.
+    async fn release_tab_conn(&mut self, tab_id: u64) {
         if let Some(mut conn) = self.conns.remove(&tab_id) {
             detach_views(&mut conn).await;
             if let Some(task) = conn.task.take() {
@@ -3200,6 +3431,187 @@ impl GuiSession {
                 observer.close().await;
             }
         }
+    }
+
+    /// The larger of this window's tabs and the shared set, so the cap covers
+    /// the union without counting one view twice.
+    fn open_view_count(&self) -> usize {
+        self.workspace.tabs.len().max(self.shared.len())
+    }
+
+    /// The views this window would report: its tabs plus any shared view it
+    /// could not open. A failed restore must not close the view elsewhere.
+    fn current_views(&self) -> Vec<OpenView> {
+        let mut views = self.workspace.open_views();
+        for deferred in &self.deferred_views {
+            if !views.iter().any(|view| view.matches(deferred)) {
+                views.push(deferred.clone());
+            }
+        }
+        views
+    }
+
+    /// Report this window's open views when they changed. Traffic that leaves
+    /// the set alone (streamed output, a focus change) publishes nothing.
+    fn publish_views(&mut self) {
+        let views = self.current_views();
+        if views == self.reported_views {
+            return;
+        }
+        self.views_rev = self.shared.publish(views);
+        // Compare against what was stored, which drops drafts and duplicates.
+        self.reported_views = self.shared.snapshot().1;
+    }
+
+    /// Apply a set another browser just published. The focused tab, drafts,
+    /// and scroll position stay this window's own.
+    async fn reconcile_views(&mut self, sender: &mut Sender) -> Result<()> {
+        let focused = self.workspace.active_id();
+        if !self.apply_shared_views(false).await? {
+            return Ok(());
+        }
+        self.ensure_history(self.workspace.active_id()).await?;
+        if self.workspace.active_id() == focused {
+            // Only the shared set changed; the focused view is untouched.
+            return self.send_tabs(sender).await;
+        }
+        self.refresh_tree_cache().await?;
+        self.send_active_full(sender).await?;
+        self.activate_active(sender).await
+    }
+
+    /// Bring the workspace in line with the shared set. Returns whether
+    /// anything changed; [reconcile_views] pushes the result to the browser.
+    /// Startup passes `force`, because restoring connections can move a tab to
+    /// the workspace the server reports.
+    async fn apply_shared_views(&mut self, force: bool) -> Result<bool> {
+        let (rev, shared) = self.shared.snapshot();
+        if !force && rev <= self.views_rev {
+            return Ok(false);
+        }
+        self.sync_views(&shared).await?;
+        self.workspace.align_views(&shared);
+        self.reported_views = self.current_views();
+        self.views_rev = rev;
+        Ok(true)
+    }
+
+    /// Open the shared views this window is missing and release the ones the
+    /// set no longer lists. Nothing here stops an upstream session: the window
+    /// that closed the view already did.
+    async fn sync_views(&mut self, shared: &[OpenView]) -> Result<()> {
+        let extra: Vec<u64> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.open_view()
+                    .is_some_and(|view| !shared.iter().any(|other| other.matches(&view)))
+            })
+            .map(|tab| tab.id)
+            .collect();
+        // Reverse order closes children before the parent view above them.
+        for id in extra.into_iter().rev() {
+            if self
+                .workspace
+                .tab(id)
+                .is_some_and(|tab| tab.parent_session_id.is_some())
+            {
+                self.detach_child(id).await;
+            } else {
+                self.release_tab_conn(id).await;
+            }
+            self.workspace.close(id);
+        }
+        // Another window may have closed the last view this one had.
+        self.ensure_blank_tab();
+
+        let missing: Vec<OpenView> = shared
+            .iter()
+            .filter(|view| {
+                !self
+                    .workspace
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.open_view().is_some_and(|local| local.matches(view)))
+            })
+            .cloned()
+            .collect();
+        // Views this window cannot show stay reported so the shared set keeps
+        // them for the windows that can.
+        let mut deferred: Vec<OpenView> = Vec::new();
+        let parents: Vec<&OpenView> = missing
+            .iter()
+            .filter(|view| view.parent_session_id.is_none())
+            .collect();
+        let sessions = if parents.is_empty() {
+            Vec::new()
+        } else {
+            self.admin_client().await?.list_sessions().await?
+        };
+        for view in parents {
+            let Some(session_id) = view.session_id.as_deref() else {
+                continue;
+            };
+            if self.open_view_count() >= crate::workspace::MAX_OPEN_VIEWS {
+                deferred.push(view.clone());
+                continue;
+            }
+            // The session may have been deleted since the set was published.
+            let Some(summary) = sessions
+                .iter()
+                .find(|summary| summary.session_id == session_id)
+            else {
+                debug!("shared view {session_id} is no longer stored");
+                deferred.push(view.clone());
+                continue;
+            };
+            let id = self.workspace.open_pending(summary);
+            if let Some(tab) = self.workspace.tab_mut(id) {
+                // Keep the shared identity even when this window has not been
+                // told about that workspace, so the sets keep matching.
+                tab.workspace = view.workspace.clone();
+                seed_tab_model(tab, &self.models, self.model_label.as_deref());
+            }
+            self.ensure_history(id).await?;
+            if let Err(error) = self.ensure_client(id).await {
+                warn!("could not connect shared view {session_id}: {error}");
+                deferred.push(view.clone());
+                continue;
+            }
+            if let Err(error) = self.observe(id, session_id.to_string()).await {
+                warn!("could not observe shared view {session_id}: {error}");
+            }
+        }
+        for view in missing
+            .iter()
+            .filter(|view| view.parent_session_id.is_some())
+        {
+            let (Some(owner), Some(child_id)) =
+                (view.parent_session_id.clone(), view.session_id.clone())
+            else {
+                continue;
+            };
+            let Some(parent) = self
+                .workspace
+                .tabs
+                .iter()
+                .find(|tab| {
+                    tab.parent_session_id.is_none()
+                        && tab.model.session_id.as_deref() == Some(owner.as_str())
+                })
+                .map(|tab| tab.id)
+            else {
+                debug!("shared child view {child_id} has no open parent");
+                deferred.push(view.clone());
+                continue;
+            };
+            if let Err(error) = self.open_child_view(parent, child_id, false).await {
+                warn!("could not open shared child view: {error}");
+                deferred.push(view.clone());
+            }
+        }
+        self.deferred_views = deferred;
         Ok(())
     }
 
@@ -3292,6 +3704,20 @@ impl GuiSession {
                 conn.task = None;
             }
             conn.last_stream_render = None;
+        }
+        // A queued profile switch lands when the turn ends. Its tool list is
+        // the new profile's, which the switch reply could not describe yet.
+        if effects.pending_applied
+            && let Some(client) = self.client(tab_id)
+        {
+            self.tools = client.list_tools().await.map_err(|e| e.to_string());
+            send_msg(
+                sender,
+                &ServerMsg::Tools {
+                    html: view::sidebar_tools_content_html(&self.tools),
+                },
+            )
+            .await?;
         }
 
         // Push the collected error into the floating alert box.
@@ -3420,6 +3846,11 @@ impl GuiSession {
             // full transcript when the tab is focused.
             _ => {}
         }
+        // A canceled or failed turn may have dropped prompts the user still
+        // wants; put them back above whatever draft the composer holds.
+        for text in effects.composer_drafts {
+            send_msg(sender, &ServerMsg::ComposerDraft { tab: tab_id, text }).await?;
+        }
         // Usage and status events leave `update` untouched, so they need
         // their own status push.
         if (effects.usage_updated || effects.status_updated) && active {
@@ -3474,13 +3905,6 @@ fn tool_run_start(blocks: &[Block], block: usize) -> Option<usize> {
         start -= 1;
     }
     Some(start)
-}
-
-/// Insert `value` into `set` if absent, remove it otherwise.
-fn toggle(set: &mut std::collections::HashSet<usize>, value: usize) {
-    if !set.remove(&value) {
-        set.insert(value);
-    }
 }
 
 /// Map an ask's inline attachments to the media parts the local preview
@@ -3551,6 +3975,48 @@ async fn send_msg(sender: &mut Sender, msg: &ServerMsg) -> Result<()> {
     Ok(())
 }
 
+/// Whether the server keeps an explicit `effort` for `model`, mirroring
+/// `ModelEntry::supports_effort`. A restored tab must not show an effort the
+/// session snapshot is about to drop.
+fn model_supports_effort(model: &ModelSummary, effort: &str) -> bool {
+    model.default_effort.as_deref() == Some(effort)
+        || (model.supports_reasoning_effort
+            && (effort == PROVIDER_DEFAULT_EFFORT || REASONING_EFFORTS.contains(&effort)))
+}
+
+/// Resolve a restored tab's stored model selector into a status-line label
+/// before the first session snapshot arrives, so the status line does not
+/// flash the server default. A selector the catalog no longer offers falls
+/// back to `default_label`, mirroring the server's session load, and its
+/// stored effort goes with it.
+fn seed_tab_model(
+    tab: &mut crate::workspace::Tab,
+    models: &[ModelSummary],
+    default_label: Option<&str>,
+) {
+    let model = tab
+        .model_selector
+        .as_deref()
+        .and_then(|selector| models.iter().find(|model| model.selector == selector));
+    match model {
+        Some(model) => {
+            tab.model_label = Some(model.label.clone());
+            if tab
+                .reasoning_effort
+                .as_deref()
+                .is_some_and(|effort| !model_supports_effort(model, effort))
+            {
+                tab.reasoning_effort = None;
+            }
+        }
+        None => {
+            tab.model_selector = None;
+            tab.reasoning_effort = None;
+            tab.model_label = default_label.map(str::to_string);
+        }
+    }
+}
+
 /// Reduce a browser-provided upload name to a bare, safe file name.
 /// Mirrors the server-side sanitization: only the final path component
 /// survives, and empty/dot names are rejected.
@@ -3563,10 +4029,10 @@ fn sanitize_upload_name(name: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Whether a workspace path names an HTML file the preview route may serve.
-fn is_html_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".html") || lower.ends_with(".htm")
+/// Whether the preview handler should render `path` as an image rather than
+/// sending it through `read_file`, which rejects binary content.
+fn preview_is_image(path: &str) -> bool {
+    view::preview_mime(path).is_some_and(|mime| mime.starts_with("image/"))
 }
 
 /// Zero-based user-turn index of the prompt rendered at `index`.
@@ -3595,13 +4061,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_html_paths_are_previewable() {
-        assert!(is_html_path("docs/a.html"));
-        assert!(is_html_path("A.HTM"));
-        assert!(is_html_path("index.HTML"));
-        assert!(!is_html_path("src/main.rs"));
-        assert!(!is_html_path("docs/a.html.bak"));
-        assert!(!is_html_path("html"));
+    fn only_documents_and_images_use_the_rendering_preview() {
+        assert!(preview_is_image("docs/diagram.svg"));
+        assert!(preview_is_image("charts/A.PNG"));
+        assert!(preview_is_image("photo.jpeg"));
+        assert!(!preview_is_image("docs/a.html"));
+        assert!(!preview_is_image("src/main.rs"));
+        assert!(!preview_is_image("docs/a.png.bak"));
+        assert!(!preview_is_image("png"));
     }
 
     #[test]
@@ -3625,12 +4092,24 @@ mod tests {
     }
 
     #[test]
-    fn toggle_flips_membership() {
-        let mut set = std::collections::HashSet::new();
-        toggle(&mut set, 3);
-        assert!(set.contains(&3));
-        toggle(&mut set, 3);
-        assert!(!set.contains(&3));
+    fn restored_effort_survives_only_where_the_server_keeps_it() {
+        let model = |default_effort: Option<&str>, supports: bool| ModelSummary {
+            selector: "west/coding".into(),
+            label: "coding".into(),
+            supports_reasoning_effort: supports,
+            default_effort: default_effort.map(str::to_string),
+        };
+        let configurable = model(Some("medium"), true);
+        for effort in ["low", "medium", "high", "max", PROVIDER_DEFAULT_EFFORT] {
+            assert!(model_supports_effort(&configurable, effort), "{effort}");
+        }
+        let plain = model(None, false);
+        assert!(!model_supports_effort(&plain, "high"));
+        assert!(!model_supports_effort(&plain, PROVIDER_DEFAULT_EFFORT));
+        // A configured default effort is kept even without the provider knob.
+        let fixed = model(Some("high"), false);
+        assert!(model_supports_effort(&fixed, "high"));
+        assert!(!model_supports_effort(&fixed, "low"));
     }
 
     #[test]

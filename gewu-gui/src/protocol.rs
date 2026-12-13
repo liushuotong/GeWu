@@ -40,8 +40,15 @@ pub struct TabInfo {
     /// Background Bash jobs of this session that are still running.
     #[serde(default)]
     pub running_jobs: u32,
+    /// A turn finished while another view was active and this row has not
+    /// been opened since; the sidebar shows a static "finished" dot.
+    #[serde(default)]
+    pub completed: bool,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// A draft view the browser keeps in this window only.
+    #[serde(default)]
+    pub local: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -50,12 +57,26 @@ pub struct OpenViews {
     pub active: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenView {
     pub session_id: Option<String>,
     pub workspace: String,
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// A draft this window keeps to itself: no conversation yet, so other
+    /// windows do not open it.
+    #[serde(default)]
+    pub local: bool,
+}
+
+impl OpenView {
+    /// Whether two browsers mean the same view. A child view is distinct from
+    /// its parent's view, and one session can be open in two workspaces.
+    pub fn matches(&self, other: &OpenView) -> bool {
+        self.session_id == other.session_id
+            && self.workspace == other.workspace
+            && self.parent_session_id == other.parent_session_id
+    }
 }
 
 /// Browser -> GUI commands.
@@ -435,6 +456,12 @@ pub enum ServerMsg {
     Status {
         html: String,
     },
+    /// Prepend text to a tab's composer draft: a prompt the user cancelled
+    /// (interrupt or failed turn) or reverted and may want to edit and resend.
+    ComposerDraft {
+        tab: u64,
+        text: String,
+    },
     /// An error to surface in the floating alert box. `key` makes repeats
     /// of the same failure update one entry in place instead of stacking;
     /// connection-level rejections before a session exists are unkeyed.
@@ -768,6 +795,15 @@ mod tests {
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "transcript_prepend");
         assert_eq!(json["html"], "<div class=\"block\"></div>");
+
+        let msg = ServerMsg::ComposerDraft {
+            tab: 3,
+            text: "retry this".to_string(),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "composer_draft");
+        assert_eq!(json["tab"], 3);
+        assert_eq!(json["text"], "retry this");
 
         // Keyed errors carry their dedup key; unkeyed ones omit the field.
         let msg = ServerMsg::Error {

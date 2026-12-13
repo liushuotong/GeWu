@@ -67,6 +67,8 @@ pub struct ServerInfo {
     pub working_directory: String,
     pub workspaces: Vec<WorkspaceSummary>,
     pub active_workspace: String,
+    /// Stable identity of the server's session store; empty on older servers.
+    pub store_id: String,
 }
 
 /// The session's context usage against the agent's context window.
@@ -409,13 +411,21 @@ impl Client {
             other => Err(unexpected(other, "session")),
         }
     }
-    /// Switch profiles on an idle session, retaining its stored history.
-    pub async fn switch_agent(&self, agent: impl Into<String>) -> Result<(String, Vec<String>)> {
+    /// Switch profiles on a session, retaining its stored history. The flag
+    /// is true when a running turn deferred the switch to its end; `tools`
+    /// then still describes the profile in force until that point.
+    pub async fn switch_agent(
+        &self,
+        agent: impl Into<String>,
+    ) -> Result<(String, Vec<String>, bool)> {
         let request = ClientRequest::switch_agent(self.next_correlation_id(), agent);
         match self.request(request).await? {
             ServerMessage::AgentSwitched {
-                session_id, tools, ..
-            } => Ok((session_id, tools)),
+                session_id,
+                tools,
+                pending,
+                ..
+            } => Ok((session_id, tools, pending)),
             ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "agent_switched")),
         }
@@ -429,41 +439,47 @@ impl Client {
             other => Err(unexpected(other, "models")),
         }
     }
-    /// Switch the LLM model on an idle session, retaining its stored history.
-    /// Returns the session id, the new model's display label, and the
-    /// session's explicit reasoning effort after the switch.
+    /// Switch the LLM model on a session, retaining its stored history.
+    /// Returns the session id, the new model's display label, the session's
+    /// explicit reasoning effort after the switch, and whether a running
+    /// turn deferred the switch to its end.
     pub async fn switch_model(
         &self,
         model: impl Into<String>,
-    ) -> Result<(String, String, Option<String>)> {
+    ) -> Result<(String, String, Option<String>, bool)> {
         let request = ClientRequest::switch_model(self.next_correlation_id(), model);
         match self.request(request).await? {
             ServerMessage::ModelSwitched {
                 session_id,
                 label,
                 reasoning_effort,
+                pending,
                 ..
-            } => Ok((session_id, label, reasoning_effort)),
+            } => Ok((session_id, label, reasoning_effort, pending)),
             ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "model_switched")),
         }
     }
-    /// Change the explicit reasoning effort on an idle session. `None`
-    /// selects the model's configured default; passing
+    /// Change the explicit reasoning effort on a session. `None` selects the
+    /// model's configured default; passing
     /// [`gewu_protocol::PROVIDER_DEFAULT_EFFORT`] lets the provider choose.
-    /// Returns the session id and the effort the server applied.
+    /// Returns the session id, the effort the server applied, and whether a
+    /// running turn deferred the switch to its end.
     pub async fn switch_reasoning_effort(
         &self,
         effort: Option<&str>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, bool)> {
         let request = ClientRequest::switch_reasoning_effort(
             self.next_correlation_id(),
             effort.map(str::to_string),
         );
         match self.request(request).await? {
             ServerMessage::ReasoningEffortSwitched {
-                session_id, effort, ..
-            } => Ok((session_id, effort)),
+                session_id,
+                effort,
+                pending,
+                ..
+            } => Ok((session_id, effort, pending)),
             ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "reasoning_effort_switched")),
         }
@@ -841,6 +857,7 @@ impl Client {
                 working_directory,
                 workspaces,
                 active_workspace,
+                store_id,
                 ..
             } => Ok(ServerInfo {
                 model,
@@ -848,6 +865,7 @@ impl Client {
                 working_directory,
                 workspaces,
                 active_workspace,
+                store_id,
             }),
             other => Err(unexpected(other, "info")),
         }
@@ -913,6 +931,29 @@ impl Client {
             ServerMessage::WorkspaceRemembered { workspace, .. } => Ok(workspace),
             ServerMessage::Error { error, .. } => Err(Error::Server(error)),
             other => Err(unexpected(other, "workspace_remembered")),
+        }
+    }
+
+    /// Close a workspace so it is no longer offered in the picker.
+    pub async fn forget_workspace(&self, workspace: impl Into<String>) -> Result<String> {
+        let request = ClientRequest::forget_workspace(self.next_correlation_id(), workspace);
+        match self.request(request).await? {
+            ServerMessage::WorkspaceForgotten { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_forgotten")),
+        }
+    }
+
+    /// Offer a closed workspace again.
+    pub async fn restore_workspace(
+        &self,
+        workspace: impl Into<String>,
+    ) -> Result<WorkspaceSummary> {
+        let request = ClientRequest::restore_workspace(self.next_correlation_id(), workspace);
+        match self.request(request).await? {
+            ServerMessage::WorkspaceRestored { workspace, .. } => Ok(workspace),
+            ServerMessage::Error { error, .. } => Err(Error::Server(error)),
+            other => Err(unexpected(other, "workspace_restored")),
         }
     }
 

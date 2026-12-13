@@ -8,7 +8,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use gewu_core::Steering;
 use gewu_core::agent::AgentBuilder;
-use gewu_core::traits::{LlmProvider, Tool};
+use gewu_core::traits::{LlmProvider, Memory, Tool};
 use gewu_core::types::{
     AgentEvent, ContentPart, FunctionCall, Message, ProviderEvent, ToolCall, ToolContext,
     ToolResult,
@@ -452,4 +452,167 @@ async fn steer_while_idle_is_delivered_at_next_ask_start() {
         user_texts(&requests[0]),
         vec!["earlier question", "main question"]
     );
+}
+
+type Pending = Arc<Mutex<Vec<(&'static str, &'static str, &'static str)>>>;
+
+struct DurableMemory {
+    history: Vec<Message>,
+    pending: Pending,
+}
+
+#[async_trait]
+impl Memory for DurableMemory {
+    fn messages(&self) -> &[Message] {
+        &self.history
+    }
+
+    async fn add_message(&mut self, message: Message) {
+        self.history.push(message);
+    }
+
+    async fn clear(&mut self) {
+        self.history.clear();
+    }
+
+    async fn replace(&mut self, messages: Vec<Message>) {
+        self.history = messages;
+    }
+
+    async fn pending_prompts(
+        &self,
+        delivery: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(self
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(kind, _, _)| *kind == delivery)
+            .take(limit as usize)
+            .map(|(_, id, text)| (id.to_string(), text.to_string()))
+            .collect())
+    }
+
+    async fn promote_prompt(&mut self, input_id: &str, message: Message) -> anyhow::Result<bool> {
+        let mut pending = self.pending.lock().unwrap();
+        let Some(index) = pending.iter().position(|(_, id, _)| *id == input_id) else {
+            return Ok(false);
+        };
+        pending.remove(index);
+        self.history.push(message);
+        Ok(true)
+    }
+}
+
+fn answer() -> Message {
+    Message::Assistant {
+        content: Some("answer".into()),
+        reasoning: None,
+        reasoning_ms: None,
+        replay: None,
+        tool_calls: None,
+    }
+}
+
+#[tokio::test]
+async fn durable_queue_runs_one_at_a_time_after_legacy_and_steers() {
+    let pending = Arc::new(Mutex::new(vec![
+        ("queue", "1", "first"),
+        ("steer", "2", "steer"),
+        ("queue", "3", "second"),
+    ]));
+    let llm = ScriptedLlm::new(vec![answer(); 4]);
+    let mut agent = AgentBuilder::default()
+        .llm(llm.clone())
+        .memory(Box::new(DurableMemory {
+            history: Vec::new(),
+            pending: pending.clone(),
+        }))
+        .build()
+        .unwrap();
+    let inbox = Steering::new();
+    inbox.enable_durable();
+    assert!(
+        agent
+            .ask_with_inbox("explicit", Steering::new())
+            .collect::<Vec<_>>()
+            .await
+            .iter()
+            .all(Result::is_ok)
+    );
+    assert_eq!(pending.lock().unwrap().len(), 3);
+    inbox.send("legacy").unwrap();
+    for _ in 0..3 {
+        let events = agent
+            .resume_with_inbox(inbox.clone())
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().all(Result::is_ok));
+        assert!(matches!(events.last(), Some(Ok(AgentEvent::Finish { .. }))));
+    }
+    let requests = llm.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(user_texts(&requests[1]), ["explicit", "legacy", "steer"]);
+    assert_eq!(
+        user_texts(&requests[2]),
+        ["explicit", "legacy", "steer", "first"]
+    );
+    assert_eq!(
+        user_texts(&requests[3]),
+        ["explicit", "legacy", "steer", "first", "second"]
+    );
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn late_durable_steer_continues_only_with_budget_and_without_pause() {
+    for (max_turns, paused, expected) in [
+        (None, false, true),
+        (Some(1), false, false),
+        (None, true, false),
+    ] {
+        let pending: Pending = Arc::new(Mutex::new(Vec::new()));
+        let llm = ScriptedLlm::new(vec![answer(); 2]);
+        let mut agent = AgentBuilder::default()
+            .llm(llm.clone())
+            .max_turns(max_turns)
+            .memory(Box::new(DurableMemory {
+                history: Vec::new(),
+                pending: pending.clone(),
+            }))
+            .with_reminder(gewu_core::agent::Reminder::continue_at(
+                "full",
+                Some("mode reminder".into()),
+                3,
+            ))
+            .build()
+            .unwrap();
+        let inbox = Steering::new();
+        inbox.enable_durable();
+        let mut stream = Box::pin(agent.ask_with_inbox("explicit", inbox.clone()));
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(AgentEvent::ContentDelta { .. }))
+        ));
+        pending
+            .lock()
+            .unwrap()
+            .extend([("queue", "1", "queued"), ("steer", "2", "steer")]);
+        if paused {
+            inbox.pause();
+        }
+        let events = stream.collect::<Vec<_>>().await;
+        assert!(events.iter().all(Result::is_ok));
+        assert!(matches!(events.last(), Some(Ok(AgentEvent::Finish { .. }))));
+        let requests = llm.requests();
+        assert_eq!(requests.len(), if expected { 2 } else { 1 });
+        assert_eq!(pending.lock().unwrap().len(), if expected { 1 } else { 2 });
+        if expected {
+            assert_eq!(user_texts(&requests[1]), ["explicit", "steer"]);
+            assert!(matches!(requests[1].last(), Some(Message::User { content })
+                if content.contains(&ContentPart::Reminder { text: "mode reminder".into() })));
+        }
+    }
 }

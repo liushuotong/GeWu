@@ -5,7 +5,6 @@ export function mountChat(root, {onSend} = {}) {
   const log = root.querySelector('[data-chat-log]');
   const statusNode = root.querySelector('[data-chat-status]');
   const doc = root.ownerDocument;
-  let toolGroup;
 
   function el(tag, text, className) {
     const node = doc.createElement(tag);
@@ -38,61 +37,6 @@ export function mountChat(root, {onSend} = {}) {
     log.append(entry);
   }
 
-  function updateTools({cards, omitted}) {
-    if (!log || (!toolGroup && !cards.length)) return;
-    if (!toolGroup) {
-      const section = el('section', '', 'tool-group');
-      const heading = el('h3', '', 'tool-group-title');
-      const list = el('div', '', 'tool-list');
-      section.append(heading, list);
-      log.append(section);
-      toolGroup = {heading, list, cards: [], omitted};
-    }
-    toolGroup.omitted = omitted;
-    while (toolGroup.cards.length > cards.length) toolGroup.cards.pop().element.remove();
-    for (const [index, card] of cards.entries()) {
-      let entry = toolGroup.cards[index];
-      if (!entry) {
-        const element = el('details', '', 'tool-card');
-        const summary = el('summary', '');
-        const name = el('span', '', 'tool-name');
-        const state = el('span', '', 'tool-state');
-        const progress = el('span', '', 'tool-progress');
-        const output = el('pre', '', 'tool-output');
-        summary.append(name, state, progress);
-        element.append(summary, output);
-        toolGroup.list.append(element);
-        entry = {element, name, state, progress, output};
-        toolGroup.cards.push(entry);
-      }
-      entry.name.textContent = card.tool.replaceAll('_', ' ');
-      entry.element.dataset.state = card.finished ? 'finished' : 'running';
-      entry.state.textContent = card.finished ? 'Finished' : 'Running';
-      entry.progress.textContent = card.progress;
-      entry.output.textContent = card.output || (card.finished ? 'No output.' : 'Waiting for output…');
-    }
-    updateToolHeading();
-  }
-
-  function updateToolHeading() {
-    const count = toolGroup.cards.length;
-    const running = toolGroup.cards.some(({element}) => element.dataset.state === 'running');
-    toolGroup.heading.textContent = `${running ? 'Running tools' : 'Tool activity'} · ${count}${toolGroup.omitted ? '+' : ''}`;
-  }
-
-  function finishTools() {
-    if (!toolGroup) return;
-    for (const {element, state, progress, output} of toolGroup.cards) {
-      if (element.dataset.state !== 'running') continue;
-      element.dataset.state = 'interrupted';
-      state.textContent = 'Interrupted';
-      progress.textContent = '';
-      output.textContent = 'No final tool result was received.';
-    }
-    updateToolHeading();
-    toolGroup = undefined;
-  }
-
   if (form && input && onSend) {
     const submit = event => {
       event.preventDefault();
@@ -108,5 +52,140 @@ export function mountChat(root, {onSend} = {}) {
     }
   }
 
-  return {setEnabled, appendMessage, updateTools, finishTools};
+  return {setEnabled, appendMessage};
+}
+
+/**
+ * Mount a server-rendered transcript (`gewu_chat_ui::render` HTML).
+ *
+ * The server owns the markup; this only swaps the block or tool card that
+ * changed, keeping the surrounding DOM and its scroll position intact. A
+ * missing target means the client drifted, so `onDrift` asks for a full
+ * replay. `onToggle` reports thought/tool/group expansion clicks.
+ */
+export function mountTranscript(log, {onDrift, onToggle, onAnswer} = {}) {
+  const doc = log.ownerDocument;
+
+  function fromHtml(html) {
+    const template = doc.createElement('template');
+    template.innerHTML = html;
+    return template.content.firstElementChild;
+  }
+
+  function blockNode(index) {
+    return log.querySelector(`.block[data-block="${Number(index)}"]`);
+  }
+
+  function cardNode(first) {
+    return log.querySelector(`.tool-card[data-card="${Number(first)}"]`);
+  }
+
+  function thoughtScroll(node) {
+    const body = node.querySelector('.thought-body');
+    if (!body) return null;
+    return {
+      top: body.scrollTop,
+      follow: body.scrollHeight - body.scrollTop - body.clientHeight <= 24,
+    };
+  }
+
+  function restoreThoughtScroll(node, saved) {
+    if (!saved) return;
+    const body = node.querySelector('.thought-body');
+    if (!body) return;
+    if (saved.follow) {
+      body.scrollTop = body.scrollHeight;
+      return;
+    }
+    body.scrollTop = Math.min(saved.top, Math.max(0, body.scrollHeight - body.clientHeight));
+  }
+
+  function replaceBlock(index, html) {
+    const block = blockNode(index);
+    const node = fromHtml(html);
+    if (!node || !block) {
+      onDrift?.();
+      return;
+    }
+    const saved = thoughtScroll(block);
+    block.replaceWith(node);
+    restoreThoughtScroll(node, saved);
+  }
+
+  function appendBlock(index, html) {
+    if (blockNode(index) || cardNode(index)) {
+      onDrift?.();
+      return;
+    }
+    const node = fromHtml(html);
+    if (!node) {
+      onDrift?.();
+      return;
+    }
+    node.classList.add('enter');
+    log.append(node);
+  }
+
+  /** Replace a block that exists, or append a new one at the transcript end. */
+  function applyBlock(index, html) {
+    if (blockNode(index)) replaceBlock(index, html);
+    else appendBlock(index, html);
+  }
+
+  function applyToolCard(first, html) {
+    const card = cardNode(first);
+    const fresh = fromHtml(html);
+    if (!fresh) {
+      onDrift?.();
+      return;
+    }
+    if (!card) {
+      fresh.classList.add('enter');
+      log.append(fresh);
+      return;
+    }
+    // Swap the card's contents in place: keeping the `.tool-card` node
+    // avoids re-triggering its entry animation or moving the scroll.
+    const saved = thoughtScroll(card);
+    card.replaceChildren(...fresh.childNodes);
+    restoreThoughtScroll(card, saved);
+  }
+
+  function setHtml(html) {
+    const scrolls = [];
+    for (const block of log.querySelectorAll('.block.thought')) {
+      if (!block.querySelector('.thought-body')) continue;
+      scrolls.push({block: block.dataset.block, ...thoughtScroll(block)});
+    }
+    log.innerHTML = html;
+    for (const entry of scrolls) {
+      const block = blockNode(entry.block);
+      if (block) restoreThoughtScroll(block, entry);
+    }
+  }
+
+  // Question forms need an answering front-end; without one, keep the
+  // browser from navigating away on submit.
+  log.addEventListener('submit', event => {
+    const form = event.target.closest?.('.question-form');
+    if (!form) return;
+    event.preventDefault();
+    onAnswer?.({
+      request: form.dataset.request,
+      block: Number(form.dataset.block),
+      answers: [],
+      form,
+    });
+  });
+
+  log.addEventListener('click', event => {
+    const control = event.target.closest?.('[data-action]');
+    if (!control || !log.contains(control)) return;
+    const {action, block} = control.dataset;
+    if (action !== 'toggle_thought' && action !== 'toggle_tool' && action !== 'toggle_group') return;
+    event.preventDefault();
+    onToggle?.(action, Number(block));
+  });
+
+  return {setHtml, applyBlock, replaceBlock, appendBlock, applyToolCard};
 }

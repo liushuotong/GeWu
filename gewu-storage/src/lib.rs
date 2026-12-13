@@ -52,6 +52,148 @@ use gewu_core::types::{ContentPart, Message};
 use sqlx::{Row, sqlite::SqlitePool};
 use tracing::{error, info};
 
+const MAX_PENDING_PROMPTS: i64 = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrompt {
+    pub input_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAdmissionError {
+    Conflict,
+    Full,
+}
+
+impl std::fmt::Display for PromptAdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Conflict => "prompt input ID already admitted with different text or delivery",
+            Self::Full => "session prompt inbox is full",
+        })
+    }
+}
+
+impl std::error::Error for PromptAdmissionError {}
+
+async fn ensure_prompt_inbox(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS prompt_inbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            input_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            delivery TEXT NOT NULL,
+            promoted INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (session_id, input_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_prompt_inbox_pending
+         ON prompt_inbox(session_id, id) WHERE promoted = 0",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn admit_prompt(
+    pool: &SqlitePool,
+    session_id: &str,
+    input_id: &str,
+    text: &str,
+    delivery: &str,
+) -> Result<i64> {
+    ensure_prompt_inbox(pool).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let existing: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, text, delivery FROM prompt_inbox WHERE session_id = ? AND input_id = ?",
+    )
+    .bind(session_id)
+    .bind(input_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let id = if let Some((id, stored_text, stored_delivery)) = existing {
+        anyhow::ensure!(
+            stored_text == text && stored_delivery == delivery,
+            PromptAdmissionError::Conflict
+        );
+        id
+    } else {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM prompt_inbox WHERE session_id = ? AND promoted = 0",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(count < MAX_PENDING_PROMPTS, PromptAdmissionError::Full);
+        sqlx::query(
+            "INSERT INTO prompt_inbox (session_id, input_id, text, delivery) VALUES (?, ?, ?, ?)",
+        )
+        .bind(session_id)
+        .bind(input_id)
+        .bind(text)
+        .bind(delivery)
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid()
+    };
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn pending_prompts(
+    pool: &SqlitePool,
+    session_id: &str,
+    delivery: &str,
+    limit: i64,
+) -> Result<Vec<PendingPrompt>> {
+    ensure_prompt_inbox(pool).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT input_id, text FROM prompt_inbox
+         WHERE session_id = ? AND delivery = ? AND promoted = 0 ORDER BY id LIMIT ?",
+    )
+    .bind(session_id)
+    .bind(delivery)
+    .bind(limit.clamp(0, MAX_PENDING_PROMPTS))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(input_id, text)| PendingPrompt { input_id, text })
+        .collect())
+}
+
+async fn ensure_store_meta(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A stable identity for this database's session store, minted once on first
+/// use and kept in the database itself.
+///
+/// Callers that remember per-store state (the GUI's open views) key it by this
+/// value, so the state follows the conversations across process restarts and
+/// port changes instead of following a process or an endpoint.
+pub async fn store_id(pool: &SqlitePool) -> Result<String> {
+    ensure_store_meta(pool).await?;
+    sqlx::query("INSERT OR IGNORE INTO store_meta (key, value) VALUES ('store_id', ?)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(pool)
+        .await?;
+    let id: String = sqlx::query_scalar("SELECT value FROM store_meta WHERE key = 'store_id'")
+        .fetch_one(pool)
+        .await?;
+    Ok(id)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -272,7 +414,7 @@ pub async fn get_subagent_page(
             .bind(child).bind(cursor.unwrap_or(i64::MAX)).bind(upper_bound.unwrap_or(i64::MAX)).bind(lower).fetch_all(pool).await?;
         for row in rows {
             let message = match row.try_get::<Option<String>, _>(2)? {
-                Some(content) => serde_json::from_str(&content)?,
+                Some(content) => decode_stored_message(&content)?,
                 None => Message::Assistant {
                     content: Some("[Message omitted: larger than 4 MiB]".into()),
                     reasoning: None,
@@ -576,7 +718,7 @@ pub async fn revert_chat(
             .await?;
     let current: Vec<Message> = rows
         .iter()
-        .map(|(text,)| serde_json::from_str(text))
+        .map(|(text,)| decode_stored_message(text))
         .collect::<std::result::Result<_, _>>()?;
     let (next, restored_reminder) = if undo {
         let saved: Option<(String, Option<String>)> = sqlx::query_as(
@@ -587,7 +729,11 @@ pub async fn revert_chat(
         .await?;
         let (saved_messages, saved_reminder) =
             saved.ok_or_else(|| anyhow::anyhow!("no chat revert to undo"))?;
-        let next: Vec<Message> = serde_json::from_str(&saved_messages)?;
+        // A snapshot taken before the redactor existed can hold raw rows too.
+        let mut next: Vec<Message> = serde_json::from_str(&saved_messages)?;
+        for message in &mut next {
+            gewu_core::redaction::redact_message(message);
+        }
         let restored = saved_reminder.and_then(|text| serde_json::from_str(&text).ok());
         (next, restored)
     } else {
@@ -723,9 +869,11 @@ async fn ensure_workspace_roots(pool: &SqlitePool) -> Result<()> {
 /// Record a workspace the picker offered so it survives a server restart.
 ///
 /// Re-remembering a root keeps its original `added_ms`, so the picker order
-/// stays stable instead of reshuffling on every switch.
+/// stays stable instead of reshuffling on every switch. Re-opening a closed
+/// workspace clears its hidden flag.
 pub async fn remember_workspace(pool: &SqlitePool, workspace: &str, path: &str) -> Result<()> {
     ensure_workspace_roots(pool).await?;
+    ensure_hidden_workspaces(pool).await?;
     sqlx::query(
         "INSERT INTO workspace_roots(workspace_id, path, added_ms) VALUES (?, ?, ?)
         ON CONFLICT(workspace_id) DO UPDATE SET path = excluded.path",
@@ -735,6 +883,10 @@ pub async fn remember_workspace(pool: &SqlitePool, workspace: &str, path: &str) 
     .bind(now_ms())
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM hidden_workspaces WHERE workspace_id = ?")
+        .bind(workspace)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -757,6 +909,47 @@ pub async fn forget_workspace(pool: &SqlitePool, workspace: &str) -> Result<()> 
         .execute(pool)
         .await?;
     Ok(())
+}
+
+async fn ensure_hidden_workspaces(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS hidden_workspaces(workspace_id TEXT PRIMARY KEY, hidden_ms INTEGER NOT NULL)").execute(pool).await?;
+    Ok(())
+}
+
+/// Keep a closed workspace out of the offered list until it is re-opened.
+///
+/// Configured roots live in the server's configuration and cannot be dropped,
+/// so a closed one is remembered here instead of being removed.
+pub async fn hide_workspace(pool: &SqlitePool, workspace: &str) -> Result<()> {
+    ensure_hidden_workspaces(pool).await?;
+    sqlx::query(
+        "INSERT INTO hidden_workspaces(workspace_id, hidden_ms) VALUES (?, ?)
+        ON CONFLICT(workspace_id) DO UPDATE SET hidden_ms = excluded.hidden_ms",
+    )
+    .bind(workspace)
+    .bind(now_ms())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Offer a closed workspace again.
+pub async fn unhide_workspace(pool: &SqlitePool, workspace: &str) -> Result<()> {
+    ensure_hidden_workspaces(pool).await?;
+    sqlx::query("DELETE FROM hidden_workspaces WHERE workspace_id = ?")
+        .bind(workspace)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Workspace ids the user closed, hidden from the picker.
+pub async fn hidden_workspaces(pool: &SqlitePool) -> Result<std::collections::BTreeSet<String>> {
+    ensure_hidden_workspaces(pool).await?;
+    let rows: Vec<String> = sqlx::query_scalar("SELECT workspace_id FROM hidden_workspaces")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Session reasoning-effort metadata. `None` means the model's configured
@@ -1083,6 +1276,8 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
     ensure_subagents(pool).await?;
     ensure_workspaces(pool).await?;
     ensure_session_state(pool).await?;
+    ensure_models(pool).await?;
+    ensure_reasoning_efforts(pool).await?;
     if !memory_table_exists(pool).await? {
         return Ok(Vec::new());
     }
@@ -1114,6 +1309,10 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                  AND json_type(content, '$.content[0].text') = 'text'
                ELSE 0 END
              ORDER BY id LIMIT 1) AS first_prompt,
+            (SELECT model FROM session_models
+             WHERE session_models.session_id = activity.session_id) AS model,
+            (SELECT effort FROM session_reasoning_efforts
+             WHERE session_reasoning_efforts.session_id = activity.session_id) AS reasoning_effort,
             EXISTS (SELECT 1 FROM subagent_sessions
              WHERE subagent_sessions.parent_session_id = activity.session_id) AS has_children
         FROM activity
@@ -1140,9 +1339,15 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
                     .try_get::<Option<String>, _>("updated_at")?
                     .unwrap_or_else(|| "unknown".to_string()),
                 updated_at_ms: row.try_get("updated_at_ms")?,
-                title: row.try_get("title")?,
+                title: row
+                    .try_get::<Option<String>, _>("title")?
+                    .map(|title| gewu_core::redaction::redact_text(&title)),
                 workspace: row.try_get("workspace")?,
-                first_prompt: row.try_get("first_prompt")?,
+                first_prompt: row
+                    .try_get::<Option<String>, _>("first_prompt")?
+                    .map(|prompt| gewu_core::redaction::redact_text(&prompt)),
+                model: row.try_get("model")?,
+                reasoning_effort: row.try_get("reasoning_effort")?,
                 has_children: row.try_get("has_children")?,
             })
         })
@@ -1156,7 +1361,12 @@ pub async fn list_sessions(pool: &SqlitePool) -> Result<Vec<gewu_protocol::Sessi
 /// Returns the number of removed message rows (0 for an unknown session). A
 /// fresh database without the memory table simply has nothing to delete.
 pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> {
+    ensure_prompt_inbox(pool).await?;
     if !memory_table_exists(pool).await? {
+        sqlx::query("DELETE FROM prompt_inbox WHERE session_id = ?")
+            .bind(session_id)
+            .execute(pool)
+            .await?;
         return Ok(0);
     }
     ensure_subagents(pool).await?;
@@ -1170,16 +1380,17 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> 
     ensure_reverts(pool).await?;
     ensure_session_state(pool).await?;
     let descendants = subagent_descendants(pool, session_id).await?;
+    let mut tx = pool.begin().await?;
     let mut removed = sqlx::query("DELETE FROM memory_messages WHERE session_id = ?")
         .bind(session_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .with_context(|| format!("Failed to delete session '{}'", session_id))?
         .rows_affected();
     for id in &descendants {
         removed += sqlx::query("DELETE FROM memory_messages WHERE session_id = ?")
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
     }
@@ -1189,7 +1400,7 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> 
         sqlx::query("DELETE FROM subagent_sessions WHERE session_id = ? OR parent_session_id = ?")
             .bind(id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
         // Per-session side tables (reminders, model/agent metadata, staged
         // reverts, tool state) are cleared too so deleting a conversation
@@ -1203,13 +1414,15 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64> 
             "session_reasoning_efforts",
             "chat_reverts",
             "session_state",
+            "prompt_inbox",
         ] {
             sqlx::query(&format!("DELETE FROM {table} WHERE session_id = ?"))
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
         }
     }
+    tx.commit().await?;
     Ok(removed)
 }
 
@@ -1238,7 +1451,7 @@ pub async fn load_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<Sto
         .map(|row| {
             let id: i64 = row.try_get("id")?;
             let content: String = row.try_get("content")?;
-            let message = serde_json::from_str(&content)
+            let message = decode_stored_message(&content)
                 .with_context(|| format!("Failed to deserialize memory message {}", id))?;
             Ok(StoredMessage {
                 id,
@@ -1249,6 +1462,17 @@ pub async fn load_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<Sto
             })
         })
         .collect()
+}
+
+/// Parses one stored row and scrubs credentials from it.
+///
+/// Rows written before the redactor existed, by an older binary, or restored
+/// from a backup are read through the same paths as live ones, so the scrub
+/// cannot live on the write side alone.
+fn decode_stored_message(content: &str) -> Result<Message> {
+    let mut message: Message = serde_json::from_str(content)?;
+    gewu_core::redaction::redact_message(&mut message);
+    Ok(message)
 }
 
 /// SQLite-backed implementation of [`Memory`] for persistent storage.
@@ -1323,7 +1547,7 @@ impl SqliteMemory {
         for row in rows {
             let content: String = row.try_get("content")?;
             let message: Message =
-                serde_json::from_str(&content).context("Failed to deserialize message content")?;
+                decode_stored_message(&content).context("Failed to deserialize message content")?;
             messages.push(message);
         }
 
@@ -1366,6 +1590,54 @@ impl Memory for SqliteMemory {
         self.messages.push(message);
         Ok(())
     }
+
+    async fn pending_prompts(&self, delivery: &str, limit: i64) -> Result<Vec<(String, String)>> {
+        Ok(
+            pending_prompts(&self.pool, &self.session_id, delivery, limit)
+                .await?
+                .into_iter()
+                .map(|prompt| (prompt.input_id, prompt.text))
+                .collect(),
+        )
+    }
+
+    async fn promote_prompt(&mut self, input_id: &str, message: Message) -> anyhow::Result<bool> {
+        ensure_prompt_inbox(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        let marked = sqlx::query(
+            "UPDATE prompt_inbox SET promoted = 1
+             WHERE session_id = ? AND input_id = ? AND promoted = 0",
+        )
+        .bind(&self.session_id)
+        .bind(input_id)
+        .execute(&mut *tx)
+        .await?;
+        if marked.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        anyhow::ensure!(
+            matches!(&message, Message::User { content }
+                if content.iter().any(|part| matches!(part, ContentPart::Text { .. }))
+                    && content.iter().all(|part| matches!(part, ContentPart::Text { .. } | ContentPart::Reminder { .. }))),
+            "prompt promotion requires a text-only user message"
+        );
+        let inserted =
+            sqlx::query("INSERT INTO memory_messages (session_id, content) VALUES (?, ?)")
+                .bind(&self.session_id)
+                .bind(serde_json::to_string(&message)?)
+                .execute(&mut *tx)
+                .await?;
+        anyhow::ensure!(
+            inserted.rows_affected() == 1,
+            "prompt message was not inserted"
+        );
+        tx.commit().await?;
+        self.messages.push(message);
+        Ok(true)
+    }
+
     fn messages(&self) -> &[Message] {
         &self.messages
     }
@@ -1464,6 +1736,110 @@ mod tests {
     use super::*;
     use gewu_core::types::ContentPart;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    fn prompt_message(text: &str) -> Message {
+        Message::User {
+            content: vec![ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_admission_is_ordered_idempotent_and_bounded_per_session() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let first = admit_prompt(&pool, "s1", "z", "one", "next").await?;
+        let second = admit_prompt(&pool, "s1", "a", "two", "next").await?;
+        assert!(second > first);
+        for n in 2..MAX_PENDING_PROMPTS {
+            admit_prompt(&pool, "s1", &n.to_string(), "other", "steer").await?;
+        }
+        assert_eq!(admit_prompt(&pool, "s1", "z", "one", "next").await?, first);
+        for (text, delivery) in [("changed", "next"), ("one", "steer")] {
+            let err = admit_prompt(&pool, "s1", "z", text, delivery)
+                .await
+                .unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&PromptAdmissionError::Conflict));
+        }
+        let err = admit_prompt(&pool, "s1", "new", "extra", "next")
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&PromptAdmissionError::Full));
+        admit_prompt(&pool, "s2", "z", "separate", "next").await?;
+        assert_eq!(
+            pending_prompts(&pool, "s1", "next", 100).await?,
+            vec![
+                PendingPrompt {
+                    input_id: "z".into(),
+                    text: "one".into()
+                },
+                PendingPrompt {
+                    input_id: "a".into(),
+                    text: "two".into()
+                },
+            ]
+        );
+        assert_eq!(
+            pending_prompts(&pool, "s1", "steer", 1).await?[0].input_id,
+            "2"
+        );
+        assert!(pending_prompts(&pool, "s1", "next", 0).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prompt_promotion_rolls_back_on_insert_failure_and_is_not_repeated() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let id = admit_prompt(&pool, "chat", "request", "hello", "next").await?;
+        let mut memory = SqliteMemory::new(pool.clone(), "chat".into()).await?;
+        let mut other = SqliteMemory::new(pool.clone(), "other".into()).await?;
+        let mut message = prompt_message("hello");
+        if let Message::User { content } = &mut message {
+            content.push(ContentPart::Reminder {
+                text: "reminder".into(),
+            });
+        }
+        assert!(!Memory::promote_prompt(&mut other, "request", message.clone()).await?);
+        assert!(load_session(&pool, "chat").await?.is_empty());
+        sqlx::query(
+            "CREATE TRIGGER fail_prompt BEFORE INSERT ON memory_messages
+             BEGIN SELECT RAISE(ABORT, 'test insert failure'); END",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(
+            Memory::promote_prompt(&mut memory, "request", message.clone())
+                .await
+                .is_err()
+        );
+        assert!(memory.messages().is_empty());
+        assert!(load_session(&pool, "chat").await?.is_empty());
+        assert_eq!(pending_prompts(&pool, "chat", "next", 1).await?.len(), 1);
+        sqlx::query("DROP TRIGGER fail_prompt")
+            .execute(&pool)
+            .await?;
+
+        assert!(Memory::promote_prompt(&mut memory, "request", message.clone()).await?);
+        assert_eq!(memory.messages(), std::slice::from_ref(&message));
+        assert!(pending_prompts(&pool, "chat", "next", 1).await?.is_empty());
+        assert_eq!(
+            admit_prompt(&pool, "chat", "request", "hello", "next").await?,
+            id
+        );
+        let mut reopened = SqliteMemory::new(pool.clone(), "chat".into()).await?;
+        assert!(!Memory::promote_prompt(&mut reopened, "request", message.clone()).await?);
+        assert_eq!(reopened.messages(), &[message]);
+        assert_eq!(load_session(&pool, "chat").await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_inbox_only_session_discards_pending_prompts() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let id = admit_prompt(&pool, "chat", "request", "hello", "next").await?;
+        assert_eq!(delete_session(&pool, "chat").await?, 0);
+        assert!(pending_prompts(&pool, "chat", "next", 1).await?.is_empty());
+        assert!(admit_prompt(&pool, "chat", "request", "new", "next").await? > id);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn child_previews_show_only_the_latest_assignment_and_visible_reply() -> Result<()> {
@@ -1593,6 +1969,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_workspaces_stay_hidden_until_reopened() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        assert!(hidden_workspaces(&pool).await?.is_empty());
+        hide_workspace(&pool, "tachyon").await?;
+        hide_workspace(&pool, "runtime:/one").await?;
+        assert_eq!(
+            hidden_workspaces(&pool).await?,
+            ["runtime:/one", "tachyon"]
+                .map(str::to_string)
+                .into_iter()
+                .collect()
+        );
+        unhide_workspace(&pool, "tachyon").await?;
+        assert_eq!(
+            hidden_workspaces(&pool).await?,
+            ["runtime:/one".to_string()].into_iter().collect()
+        );
+        // Recording a root for the picker offers it again.
+        remember_workspace(&pool, "runtime:/one", "/one").await?;
+        assert!(hidden_workspaces(&pool).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_reasoning_effort_round_trips() -> Result<()> {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
         assert_eq!(session_reasoning_effort(&pool, "s1").await?, None);
@@ -1695,6 +2095,35 @@ mod tests {
                 .filter(|s| s.session_id != "good")
                 .all(|s| s.first_prompt.is_none())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn summaries_report_the_stored_model_and_reasoning_effort() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        SqliteMemory::new(pool.clone(), "modeled".into()).await?;
+        let user = Message::User {
+            content: vec![ContentPart::Text {
+                text: "hello".into(),
+            }],
+        };
+        for session in ["modeled", "plain"] {
+            sqlx::query("INSERT INTO memory_messages(session_id,content) VALUES (?,?)")
+                .bind(session)
+                .bind(serde_json::to_string(&user)?)
+                .execute(&pool)
+                .await?;
+        }
+        set_session_model(&pool, "modeled", "west/coding").await?;
+        set_session_reasoning_effort(&pool, "modeled", Some("high")).await?;
+
+        let sessions = list_sessions(&pool).await?;
+        let modeled = sessions.iter().find(|s| s.session_id == "modeled").unwrap();
+        assert_eq!(modeled.model.as_deref(), Some("west/coding"));
+        assert_eq!(modeled.reasoning_effort.as_deref(), Some("high"));
+        let plain = sessions.iter().find(|s| s.session_id == "plain").unwrap();
+        assert_eq!(plain.model, None);
+        assert_eq!(plain.reasoning_effort, None);
         Ok(())
     }
 
@@ -2176,6 +2605,33 @@ mod tests {
             .collect();
         assert_eq!(remaining, vec!["unrelated"]);
         assert!(load_session(&pool, "grandchild").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn store_id_is_minted_once_per_database() -> Result<()> {
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        let first = store_id(&pool).await?;
+        assert!(!first.is_empty());
+        assert_eq!(first, store_id(&pool).await?);
+
+        let other = SqlitePoolOptions::new().connect("sqlite::memory:").await?;
+        assert_ne!(first, store_id(&other).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn store_id_survives_reopening_a_database_file() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("gewu-store-{}.db", uuid::Uuid::new_v4()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let pool = SqlitePoolOptions::new().connect(&url).await?;
+        let first = store_id(&pool).await?;
+        pool.close().await;
+
+        let reopened = SqlitePoolOptions::new().connect(&url).await?;
+        assert_eq!(first, store_id(&reopened).await?);
+        reopened.close().await;
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 }

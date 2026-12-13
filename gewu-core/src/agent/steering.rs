@@ -50,6 +50,8 @@ struct Queue {
     users: VecDeque<String>,
     background: VecDeque<BackgroundNotification>,
     paused: bool,
+    durable: bool,
+    durable_promotion_started: bool,
     closed: bool,
     active_jobs: usize,
     passive: VecDeque<BackgroundNotification>,
@@ -292,6 +294,32 @@ impl Steering {
     pub fn should_resume(&self) -> bool {
         let queue = self.inner.queue.lock().unwrap();
         !queue.paused && queue.pending()
+    }
+
+    pub fn enable_durable(&self) {
+        self.inner.queue.lock().unwrap().durable = true;
+    }
+
+    pub fn durable_ready(&self) -> bool {
+        let queue = self.inner.queue.lock().unwrap();
+        queue.durable && !queue.paused && !queue.closed
+    }
+
+    pub fn reset_durable_promotion(&self) {
+        self.inner.queue.lock().unwrap().durable_promotion_started = false;
+    }
+
+    pub fn durable_promotion_started(&self) -> bool {
+        self.inner.queue.lock().unwrap().durable_promotion_started
+    }
+
+    pub(super) fn begin_durable_promotion(&self) -> bool {
+        let mut queue = self.inner.queue.lock().unwrap();
+        if !queue.durable || queue.paused || queue.closed {
+            return false;
+        }
+        queue.durable_promotion_started = true;
+        true
     }
 
     pub fn pause(&self) {
