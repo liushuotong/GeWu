@@ -56,6 +56,7 @@ test('all windows reorder an accepted request before its response finishes', asy
     },
   });
   const db = new DatabaseSync(join(fixture.home, 'test.db'));
+  db.exec('PRAGMA busy_timeout = 10000');
   db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
   const insert = db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)');
   for (const [id, time] of [['older',100], ['newer',200]]) {

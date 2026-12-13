@@ -69,6 +69,7 @@ import {mountChat} from '/chat-ui/chat.js';
     active: 0,
     transcriptTab: null,
     stuck: true,
+    smooth: null,
     scrollTops: new Map(),
     busy: false,
     attempt: 0,
@@ -1213,12 +1214,70 @@ import {mountChat} from '/chat-ui/chat.js';
     return node.scrollHeight - node.scrollTop - node.clientHeight < 96;
   }
 
+  // While the arrow's animated jump is in flight this is a no-op: the frame
+  // loop re-reads `scrollHeight`, so growing output still lands on the live
+  // edge without yanking the animation forward.
   function scrollToBottom() {
+    if (state.smooth) return;
     el.transcript.scrollTop = el.transcript.scrollHeight;
   }
 
+  function prefersReducedMotion() {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function cancelSmoothScroll() {
+    if (!state.smooth) return;
+    cancelAnimationFrame(state.smooth.raf);
+    state.smooth = null;
+    state.stuck = nearBottom();
+    syncFollow();
+  }
+
+  // Animated jump to the live edge, used only by the arrow button. The
+  // follow path keeps the instant `scrollToBottom` above so streamed output
+  // never animates.
+  function scrollToLatest() {
+    cancelSmoothScroll();
+    const node = el.transcript;
+    const start = node.scrollTop;
+    const distance = node.scrollHeight - node.clientHeight - start;
+    if (distance <= 4 || prefersReducedMotion()) {
+      node.scrollTop = node.scrollHeight;
+      return;
+    }
+    const duration = Math.min(520, Math.max(180, Math.sqrt(distance) * 14));
+    const startedAt = performance.now();
+    const animation = { raf: 0 };
+    state.smooth = animation;
+    const step = (now) => {
+      if (state.smooth !== animation) return;
+      const t = Math.min(1, (now - startedAt) / duration);
+      const eased = 1 - (1 - t) ** 3;
+      const target = node.scrollHeight - node.clientHeight;
+      node.scrollTop = start + (target - start) * eased;
+      if (t < 1) {
+        animation.raf = requestAnimationFrame(step);
+        return;
+      }
+      state.smooth = null;
+      node.scrollTop = node.scrollHeight;
+      if (state.transcriptTab != null) {
+        state.scrollTops.set(state.transcriptTab, node.scrollTop);
+      }
+      syncFollow();
+    };
+    animation.raf = requestAnimationFrame(step);
+  }
+
+  // A user gesture or a transcript swap takes the viewport back from the
+  // animation rather than fighting it.
+  for (const type of ["wheel", "touchstart", "keydown"]) {
+    el.transcript.addEventListener(type, cancelSmoothScroll, { passive: true });
+  }
+
   function syncScrollCue() {
-    el.scrollBottom.hidden = nearBottom();
+    el.scrollBottom.hidden = state.smooth != null || nearBottom();
   }
 
   // Stick-to-bottom: follow new content until the user scrolls away, and
@@ -1227,6 +1286,14 @@ import {mountChat} from '/chat-ui/chat.js';
   // unsticks; the next update re-anchors to the bottom instead. The live
   // offset is also recorded per tab so switching back restores it.
   el.transcript.addEventListener("scroll", () => {
+    if (state.smooth) {
+      // Frames of our own animation must not unstick the view or trigger
+      // `maybeLoadEarlier` on the way past the top.
+      if (state.transcriptTab != null) {
+        state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
+      }
+      return;
+    }
     const wasStuck = state.stuck;
     state.stuck = nearBottom();
     syncScrollCue();
@@ -1238,7 +1305,7 @@ import {mountChat} from '/chat-ui/chat.js';
   });
 
   el.scrollBottom.addEventListener("click", () => {
-    scrollToBottom();
+    scrollToLatest();
     state.stuck = true;
     if (state.transcriptTab != null) {
       state.scrollTops.set(state.transcriptTab, el.transcript.scrollTop);
@@ -1247,6 +1314,7 @@ import {mountChat} from '/chat-ui/chat.js';
   });
 
   function setTranscript(html, forceScroll) {
+    cancelSmoothScroll();
     const switched = state.transcriptTab !== state.active;
     const previousTop = el.transcript.scrollTop;
     const following = state.stuck;
@@ -1275,6 +1343,7 @@ import {mountChat} from '/chat-ui/chat.js';
   }
 
   function mergeTranscript(html) {
+    cancelSmoothScroll();
     const top=el.transcript.getBoundingClientRect().top;
     const anchor=[...el.transcript.querySelectorAll('[data-anchor]')].find(node=>node.getBoundingClientRect().bottom>top);
     const key=anchor?.dataset.anchor, offset=anchor?.getBoundingClientRect().top-top;
@@ -1317,6 +1386,7 @@ import {mountChat} from '/chat-ui/chat.js';
   // Insert a rendered older page above the transcript without moving the
   // content the reader is looking at.
   function prependTranscript(html) {
+    cancelSmoothScroll();
     state.loadingEarlier = false;
     if (state.transcriptTab !== state.active) {
       requestRefresh();

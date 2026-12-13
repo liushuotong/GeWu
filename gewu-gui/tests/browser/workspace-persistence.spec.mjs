@@ -6,7 +6,10 @@ import {startFixture} from './fixtures.mjs';
 
 function remembered(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
-  try { return db.prepare('SELECT workspace_id,path FROM workspace_roots ORDER BY added_ms,workspace_id').all(); }
+  try {
+    db.exec('PRAGMA busy_timeout = 10000');
+    return db.prepare('SELECT workspace_id,path FROM workspace_roots ORDER BY added_ms,workspace_id').all();
+  }
   finally { db.close(); }
 }
 

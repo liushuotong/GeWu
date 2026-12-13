@@ -1256,6 +1256,7 @@ body {
 
 .composer {
   --chat-focus-border: var(--accent-dim);
+  --composer-control: 32px;
   display: flex;
   align-items: flex-end;
   gap: 10px;
@@ -1350,14 +1351,27 @@ body {
   font-size: 13px;
 }
 
+.composer .icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--composer-control);
+  height: var(--composer-control);
+}
+
+.composer .icon-button.stop {
+  font-size: 12px;
+}
+
 .send {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  height: var(--composer-control);
   border-color: var(--accent-dim);
   line-height: inherit;
   letter-spacing: 0.14em;
-  padding: 6px 10px 6px 12px;
+  padding: 0 10px 0 12px;
   transition: all 0.15s var(--ease);
 }
 

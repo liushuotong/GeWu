@@ -7,7 +7,10 @@ import {closeSession, startFixture, reply} from './fixtures.mjs';
 
 function saved(home) {
   const db = new DatabaseSync(join(home, 'test.db'), {readOnly:true});
-  try { return db.prepare('SELECT session_id,content,created_at FROM memory_messages ORDER BY id').all(); }
+  try {
+    db.exec('PRAGMA busy_timeout = 10000');
+    return db.prepare('SELECT session_id,content,created_at FROM memory_messages ORDER BY id').all();
+  }
   finally { db.close(); }
 }
 
@@ -438,6 +441,7 @@ test('an unavailable default title provider keeps the opening prompt and is not 
 function seed(home, id, text, time, corrupt = false) {
   const db = new DatabaseSync(join(home, 'test.db'));
   try {
+    db.exec('PRAGMA busy_timeout = 10000');
     db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
     db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)')
       .run(id, corrupt ? 'not json' : JSON.stringify({role:'user',content:[{type:'text',text}]}), time);
@@ -447,6 +451,7 @@ function seed(home, id, text, time, corrupt = false) {
 function seedMessages(home, id, messages) {
   const db = new DatabaseSync(join(home, 'test.db'));
   try {
+    db.exec('PRAGMA busy_timeout = 10000');
     db.exec('CREATE TABLE IF NOT EXISTS memory_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER DEFAULT (unixepoch()))');
     const insert = db.prepare('INSERT INTO memory_messages(session_id,content,created_at) VALUES (?,?,?)');
     messages.forEach((message, index) => insert.run(id, JSON.stringify(message), 100 + index));
@@ -655,7 +660,10 @@ test('restored media prompts keep their text label across reload and History reo
     const message = JSON.parse(saved(fixture.home)[0].content);
     message.content.push({type:'file',data:'aGk=',mime_type:'application/pdf'});
     const db = new DatabaseSync(join(fixture.home,'test.db'));
-    try { db.prepare('UPDATE memory_messages SET content=? WHERE session_id=?').run(JSON.stringify(message),'media-first'); }
+    try {
+      db.exec('PRAGMA busy_timeout = 10000');
+      db.prepare('UPDATE memory_messages SET content=? WHERE session_id=?').run(JSON.stringify(message),'media-first');
+    }
     finally { db.close(); }
     await page.goto(fixture.url);
     await expect(page.locator('.session-row.active .session-label')).toHaveText('Describe this attachment');
