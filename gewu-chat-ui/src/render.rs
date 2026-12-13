@@ -16,6 +16,8 @@ use gewu_markdown::{escape, markdown_to_html};
 use gewu_protocol::{ContentPart, Observation, TokenUsage};
 use serde_json::Value;
 
+use crate::transcript::TranscriptExpansion;
+
 /// Lines of tool output shown before collapsing.
 const TOOL_PREVIEW_LINES: usize = 6;
 /// Defensive cap on expanded tool output. Tool output is already truncated
@@ -52,24 +54,36 @@ pub trait ViewCtx {
     fn message_actions(&self) -> bool {
         true
     }
+    /// Whether ordinary tool rows draw the `+`/`−` disclosure. Compact Bash
+    /// rows always draw it; other front-ends enable this because the row is
+    /// the only collapse control.
+    fn tool_disclosure(&self) -> bool {
+        false
+    }
     fn busy(&self) -> bool {
         false
     }
+    /// The keyed expansion state, when the front-end keeps one. The block
+    /// lookups below read it through [`Self::block_key`], so a transcript
+    /// reload lands on the same cards.
+    fn expansion(&self) -> Option<&TranscriptExpansion> {
+        None
+    }
     fn expanded_thought(&self, index: usize) -> bool {
-        let _ = index;
-        false
+        self.expansion()
+            .is_some_and(|expansion| expansion.thought_open(&self.block_key(index)))
     }
     fn expanded_output(&self, index: usize) -> bool {
-        let _ = index;
-        false
+        self.expansion()
+            .is_some_and(|expansion| expansion.output_open(&self.block_key(index)))
     }
     fn expanded_group(&self, first: usize) -> bool {
-        let _ = first;
-        false
+        self.expansion()
+            .is_some_and(|expansion| expansion.group_open(&self.block_key(first), false))
     }
     fn collapsed_group(&self, first: usize) -> bool {
-        let _ = first;
-        false
+        self.expansion()
+            .is_some_and(|expansion| !expansion.group_open(&self.block_key(first), true))
     }
     fn pending_steers(&self) -> &[(String, usize)] {
         &[]
@@ -763,6 +777,13 @@ fn render_tool(out: &mut String, ctx: &dyn ViewCtx, view: &ToolView, index: usiz
             Some(gewu_protocol::ExecutionLink::BashJob(_))
         ))
         && output.is_none_or(|text| !text.starts_with("Error:"));
+    // Only rows with content that expansion really reveals get a disclosure;
+    // a short result is already fully visible in the collapsed preview.
+    let revealable = input.len() > COMMAND_INLINE_LIMIT
+        || input.contains('\n')
+        || !images.is_empty()
+        || output.is_some_and(|text| text.trim_end().lines().count() > TOOL_PREVIEW_LINES);
+    let disclosure = compact || (ctx.tool_disclosure() && revealable);
     let _ = writeln!(
         out,
         "<div class=\"tool{} depth-{depth}\" data-action=\"toggle_tool\" data-anchor=\"{}\" data-tab=\"{}\" data-block=\"{index}\">\
@@ -775,7 +796,7 @@ fn render_tool(out: &mut String, ctx: &dyn ViewCtx, view: &ToolView, index: usiz
         ctx.tab_id(),
         ctx.tab_id(),
         escape(invocation_id.unwrap_or("")),
-        if compact {
+        if disclosure {
             format!(
                 "<span class=\"tool-disclosure\" aria-hidden=\"true\">{}</span>",
                 if expanded { "−" } else { "+" }

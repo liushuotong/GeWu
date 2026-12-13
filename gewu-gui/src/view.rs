@@ -17,9 +17,7 @@ use gewu_protocol::{
 use crate::protocol::TabInfo;
 use crate::workspace::Tab;
 
-pub(crate) use gewu_chat_ui::render::{
-    block_user_prompt, is_workflow_run, same_tool_run, tool_run_len,
-};
+pub(crate) use gewu_chat_ui::render::{block_user_prompt, same_tool_run};
 
 /// Render the active tab's transcript.
 pub fn transcript_html(tab: &Tab) -> String {
@@ -108,20 +106,8 @@ impl ViewCtx for Tab {
         Tab::busy(self)
     }
 
-    fn expanded_thought(&self, index: usize) -> bool {
-        self.expanded_thoughts.contains(&index)
-    }
-
-    fn expanded_output(&self, index: usize) -> bool {
-        self.expanded_outputs.contains(&index)
-    }
-
-    fn expanded_group(&self, first: usize) -> bool {
-        self.expanded_groups.contains(&first)
-    }
-
-    fn collapsed_group(&self, first: usize) -> bool {
-        self.collapsed_groups.contains(&first)
+    fn expansion(&self) -> Option<&gewu_chat_ui::transcript::TranscriptExpansion> {
+        Some(&self.expansion)
     }
 
     fn pending_steers(&self) -> &[(String, usize)] {
@@ -932,7 +918,8 @@ pub fn image_preview_html(path: &str, url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gewu_chat_ui::render::{MAX_INLINE_IMAGE_BYTES, tool_row};
+    use gewu_chat_ui::render::{MAX_INLINE_IMAGE_BYTES, is_workflow_run, tool_row};
+    use gewu_chat_ui::transcript::ExpansionKind;
     use gewu_client::session::QuestionState;
     use gewu_protocol::ContentPart;
     fn navigation_tab(id: u64, workspace: &str, time: i64) -> TabInfo {
@@ -1080,7 +1067,10 @@ mod tests {
         let collapsed = transcript_html(workspace.tab(id).unwrap());
         assert!(collapsed.contains("Show more"));
         assert!(!collapsed.contains(&escape(&output)));
-        workspace.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        workspace
+            .tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         assert!(transcript_html(workspace.tab(id).unwrap()).contains(&escape(&output)));
     }
     #[test]
@@ -2141,7 +2131,9 @@ mod tests {
             } else {
                 assert!(html.contains("Bash job output"), "{html}");
             }
-            ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+            ws.tab_mut(id)
+                .unwrap()
+                .toggle_expansion(ExpansionKind::Output, 0);
             let html = tool_card_html(ws.tab(id).unwrap(), 0).unwrap();
             assert!(html.contains(&escape(output)), "{html}");
         }
@@ -2284,7 +2276,9 @@ mod tests {
                 status: None,
             },
         ]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(2);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 2);
         let html = tool_card_html(ws.tab(id).unwrap(), 2).expect("tool card");
         assert!(
             html.contains("class=\"tool-card\" data-card=\"2\""),
@@ -2526,7 +2520,9 @@ mod tests {
         assert!(html.contains("−"), "{html}");
 
         // An explicit collapse (the ToggleGroup path) closes it.
-        ws.tab_mut(id).unwrap().collapsed_groups.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Group, 0);
         let html = tool_card_html(ws.tab(id).unwrap(), 0).expect("group card");
         assert!(!html.contains("wf-card"), "{html}");
         assert!(html.contains(">+ Explored"), "{html}");
@@ -2617,7 +2613,9 @@ mod tests {
         assert!(!html.contains("line 10"), "{html}");
         assert!(html.contains("… +4 lines"), "{html}");
 
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("line 10"), "{html}");
         assert!(!html.contains("+4 lines"), "{html}");
@@ -2649,7 +2647,9 @@ mod tests {
         assert!(!html.contains("<img"), "{html}");
         assert!(!html.contains("ZmFrZQ=="), "{html}");
 
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(
             html.contains("<img class=\"tool-image\" src=\"data:image/png;base64,ZmFrZQ==\""),
@@ -2671,7 +2671,9 @@ mod tests {
             images: vec![image_part("image/svg+xml", "PHN2Zz48L3N2Zz4=")],
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("<img"), "{html}");
         assert!(!html.contains("tool-badge"), "{html}");
@@ -2691,7 +2693,9 @@ mod tests {
             images: vec![image_part("image/png", &data)],
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("<img"), "{html}");
         assert!(html.contains("class=\"tool-media-note\""), "{html}");
@@ -2710,7 +2714,9 @@ mod tests {
             images: vec![image_part("image/png", "\"><script>alert(1)</script>")],
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("<script>"), "{html}");
         assert!(html.contains("&lt;script&gt;"), "{html}");
@@ -2733,7 +2739,9 @@ mod tests {
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(!html.contains("class=\"tool-input\""), "{html}");
 
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("class=\"tool-input\""), "{html}");
         assert!(html.contains(&long_command), "full command visible: {html}");
@@ -2755,7 +2763,9 @@ mod tests {
             images: Vec::new(),
             status: None,
         }]);
-        ws.tab_mut(id).unwrap().expanded_outputs.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Output, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("line 600"), "{html}");
         assert!(!html.contains("tool-more"), "{html}");
@@ -2795,7 +2805,9 @@ mod tests {
             "the whole group card should be clickable: {html}"
         );
 
-        ws.tab_mut(id).unwrap().expanded_groups.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Group, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("− Explored: 1 bash, 1 read"), "{html}");
         assert!(html.contains("src/main.rs"), "{html}");
@@ -3028,7 +3040,9 @@ mod tests {
                 status: None,
             },
         ]);
-        ws.tab_mut(id).unwrap().expanded_groups.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Group, 0);
         let html = transcript_html(ws.tab(id).unwrap());
         assert!(html.contains("class=\"tool-group running\""), "{html}");
         assert!(html.contains("Exploring: 1 bash, 1 grep"), "{html}");
@@ -3374,7 +3388,9 @@ mod tests {
         assert!(!html.contains("thought-body"), "{html}");
 
         // Expanded: a '−' toggle and the escaped reasoning text.
-        ws.tab_mut(id).unwrap().expanded_thoughts.insert(0);
+        ws.tab_mut(id)
+            .unwrap()
+            .toggle_expansion(ExpansionKind::Thought, 0);
         let html = block_html(ws.tab(id).unwrap(), 0).unwrap();
         assert!(html.contains(">− Thought 5.6s</button>"), "{html}");
         assert!(html.contains("class=\"thought-body\""), "{html}");

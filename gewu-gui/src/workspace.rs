@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use gewu_chat_ui::transcript::{ExpansionKind, TranscriptExpansion};
 use gewu_client::session::{Block, Phase, SessionModel};
 use gewu_protocol::{ChildSnapshot, Message, ServerMessage, SubagentSummary, TokenUsage};
 
@@ -64,15 +65,9 @@ pub struct Tab {
     /// Provider-reported token accounting accumulated across the session,
     /// from which the status line derives the cache hit rate.
     pub cache: Option<TokenUsage>,
-    /// Tool runs the user expanded (keyed by the run's first block index).
-    pub expanded_groups: HashSet<usize>,
-    /// Workflow tool runs the user collapsed; workflow runs default to
-    /// expanded, so collapse is the explicit state worth remembering.
-    pub collapsed_groups: HashSet<usize>,
-    /// Tool calls whose full output the user expanded (block index).
-    pub expanded_outputs: HashSet<usize>,
-    /// Thought blocks whose reasoning text the user expanded (block index).
-    pub expanded_thoughts: HashSet<usize>,
+    /// Which thoughts, tool outputs, and tool runs the user opened, keyed by
+    /// block key so a rebuilt transcript lands on the same cards.
+    pub expansion: TranscriptExpansion,
     /// Steered messages displayed at submit time and not yet confirmed by
     /// the agent's `steered` event: `(text, block index)` in submit order.
     pub pending_steers: Vec<(String, usize)>,
@@ -138,10 +133,7 @@ impl Tab {
             context: None,
             measured: false,
             cache: None,
-            expanded_groups: HashSet::new(),
-            collapsed_groups: HashSet::new(),
-            expanded_outputs: HashSet::new(),
-            expanded_thoughts: HashSet::new(),
+            expansion: TranscriptExpansion::default(),
             pending_steers: Vec::new(),
             recovery_expected: false,
             recovered_steer_blocks: Vec::new(),
@@ -212,6 +204,24 @@ impl Tab {
             .get(index)
             .cloned()
             .unwrap_or_else(|| format!("block:{index}"))
+    }
+
+    /// Flip one thought, output, or tool run, addressed by block index.
+    /// A run is toggled at its first block, whatever member was clicked.
+    pub fn toggle_expansion(&mut self, kind: ExpansionKind, index: usize) {
+        let mut index = index.min(self.model.blocks.len().saturating_sub(1));
+        if kind == ExpansionKind::Group {
+            while index > 0
+                && crate::view::same_tool_run(
+                    &self.model.blocks[index - 1],
+                    &self.model.blocks[index],
+                )
+            {
+                index -= 1;
+            }
+        }
+        let key = self.block_key(index);
+        self.expansion.toggle(kind, &key);
     }
 
     pub fn record_child_keys(&mut self, before: usize, source: &str) {
@@ -325,16 +335,6 @@ impl Tab {
 
     pub fn rebuild_child(&mut self) {
         let first = self.block_key(self.transcript_start);
-        let expanded: Vec<_> = self
-            .expanded_outputs
-            .iter()
-            .map(|&i| self.block_key(i))
-            .collect();
-        let groups: Vec<_> = self
-            .expanded_groups
-            .iter()
-            .map(|&i| self.block_key(i))
-            .collect();
         let Some(history) = &self.child else { return };
         let mut model = SessionModel::new();
         model.set_session(self.model.session_id.clone());
@@ -387,20 +387,10 @@ impl Tab {
         model.phase = self.model.phase;
         self.model = model;
         self.block_keys = keys;
-        self.expanded_outputs = (0..self.model.blocks.len())
-            .filter(|&i| expanded.contains(&self.block_key(i)))
+        let effective: Vec<String> = (0..self.model.blocks.len())
+            .map(|i| self.block_key(i))
             .collect();
-        self.expanded_groups = (0..self.model.blocks.len())
-            .filter(|&i| groups.contains(&self.block_key(i)))
-            .map(|mut i| {
-                while i > 0
-                    && crate::view::same_tool_run(&self.model.blocks[i - 1], &self.model.blocks[i])
-                {
-                    i -= 1;
-                }
-                i
-            })
-            .collect();
+        self.expansion.regroup(&effective, &self.model.blocks);
         self.transcript_start = (0..self.model.blocks.len())
             .find(|&i| self.block_key(i) == first)
             .unwrap_or(0);
@@ -914,7 +904,7 @@ mod tests {
             false,
         )
         .unwrap();
-        tab.expanded_outputs.insert(0);
+        tab.toggle_expansion(ExpansionKind::Output, 0);
         let call:Message=serde_json::from_value(serde_json::json!({"role":"assistant","content":null,"reasoning":null,"replay":null,"tool_calls":[{"id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}}]})).unwrap();
         tab.child_page(
             0,
@@ -925,7 +915,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tab.model.blocks.len(), 1);
-        assert!(tab.expanded_outputs.contains(&0));
+        assert!(tab.expansion.output_open(&tab.block_key(0)));
         assert_eq!(tab.block_key(0), "tool:inv");
     }
 
@@ -947,14 +937,16 @@ mod tests {
             false,
         )
         .unwrap();
-        tab.expanded_groups.insert(0);
-        tab.expanded_outputs.insert(1);
+        tab.toggle_expansion(ExpansionKind::Group, 0);
+        tab.toggle_expansion(ExpansionKind::Output, 1);
         tab.child_page(0,"period",4,3,Ok(serde_json::json!({
             "message_ids":[1,2],"messages":[tool("standalone","skill"),tool("first","read_file")],
             "next_cursor":null
         }))).unwrap();
-        assert_eq!(tab.expanded_groups, HashSet::from([1]));
-        assert_eq!(tab.expanded_outputs, HashSet::from([3]));
+        assert!(tab.expansion.group_open(&tab.block_key(1), false));
+        assert!(tab.expansion.output_open(&tab.block_key(3)));
+        assert!(!tab.expansion.group_open(&tab.block_key(0), false));
+        assert!(!tab.expansion.output_open(&tab.block_key(1)));
         assert_eq!(tab.block_key(1), "tool:first");
         assert_eq!(tab.block_key(3), "tool:third");
     }

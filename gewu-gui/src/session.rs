@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket};
 use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
+use gewu_chat_ui::transcript::ExpansionKind;
 use gewu_client::session::{Block, Phase};
 use gewu_client::{AskStream, Client, Error as ClientError};
 use gewu_protocol::{
@@ -1948,8 +1949,7 @@ impl GuiSession {
                             .model
                             .note("Conversation updated. Workspace files were NOT undone.");
                         tab_state.reset_transcript_window();
-                        tab_state.expanded_groups.clear();
-                        tab_state.expanded_outputs.clear();
+                        tab_state.expansion.clear();
                         tab_state.context = None;
                         if self.workspace.active_id() == tab {
                             self.send_active_full(sender).await?;
@@ -2633,7 +2633,7 @@ impl GuiSession {
             }
             ClientMsg::ToggleTool { tab, block } => {
                 if let Some(tab) = self.workspace.tab_mut(tab) {
-                    toggle(&mut tab.expanded_outputs, block);
+                    tab.toggle_expansion(ExpansionKind::Output, block);
                 }
                 if self.workspace.active_id() == tab {
                     self.send_tool_card(tab, block, sender).await?;
@@ -2641,17 +2641,7 @@ impl GuiSession {
             }
             ClientMsg::ToggleGroup { tab, block } => {
                 if let Some(tab) = self.workspace.tab_mut(tab) {
-                    // Workflow runs default to expanded, so their toggle
-                    // collapses; other runs toggle expansion as before.
-                    let run_len =
-                        view::tool_run_len(&tab.model.blocks, block, tab.model.blocks.len());
-                    let workflow = block < tab.model.blocks.len()
-                        && crate::view::is_workflow_run(&tab.model.blocks[block..block + run_len]);
-                    if workflow {
-                        toggle(&mut tab.collapsed_groups, block);
-                    } else {
-                        toggle(&mut tab.expanded_groups, block);
-                    }
+                    tab.toggle_expansion(ExpansionKind::Group, block);
                 }
                 if self.workspace.active_id() == tab {
                     self.send_tool_card(tab, block, sender).await?;
@@ -2659,7 +2649,7 @@ impl GuiSession {
             }
             ClientMsg::ToggleThought { tab, block } => {
                 if let Some(tab) = self.workspace.tab_mut(tab) {
-                    toggle(&mut tab.expanded_thoughts, block);
+                    tab.toggle_expansion(ExpansionKind::Thought, block);
                 }
                 if self.workspace.active_id() == tab {
                     self.send_thought_body(tab, block, sender).await?;
@@ -3700,13 +3690,6 @@ fn tool_run_start(blocks: &[Block], block: usize) -> Option<usize> {
     Some(start)
 }
 
-/// Insert `value` into `set` if absent, remove it otherwise.
-fn toggle(set: &mut std::collections::HashSet<usize>, value: usize) {
-    if !set.remove(&value) {
-        set.insert(value);
-    }
-}
-
 /// Map an ask's inline attachments to the media parts the local preview
 /// block renders. The server performs the authoritative resolution (path
 /// references, size caps); this local mapping mirrors it for inline data so
@@ -3889,15 +3872,6 @@ mod tests {
         // Non-prompt blocks are not revert points.
         assert_eq!(user_turn_index(&blocks, 2), None);
         assert_eq!(user_turn_index(&blocks, 9), None);
-    }
-
-    #[test]
-    fn toggle_flips_membership() {
-        let mut set = std::collections::HashSet::new();
-        toggle(&mut set, 3);
-        assert!(set.contains(&3));
-        toggle(&mut set, 3);
-        assert!(!set.contains(&3));
     }
 
     #[test]
