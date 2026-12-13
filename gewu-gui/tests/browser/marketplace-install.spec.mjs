@@ -92,7 +92,7 @@ test('Marketplace shows one latest release per plugin and copies the right repai
       await row.getByRole('button', {name:'Install',exact:true}).click();
       // Runtime probes and the registry refresh complete asynchronously. Report
       // the host's actual install status if a release never becomes available.
-      await expect(row.getByRole('status')).toHaveText('Ready to open', {timeout:20000});
+      await expect(row.getByRole('status')).toHaveText('Ready to open');
       await expect(row.getByRole('button', {name:'Open…',exact:true})).toBeVisible();
     };
     for (const [id, kind] of [['demo-reuse', 'external'], ['demo-bundle-fallback', 'bundled'], ['demo-adapter', 'bundled']]) {
@@ -172,6 +172,9 @@ test('Marketplace shows one latest release per plugin and copies the right repai
     const direct = page.locator('.plugin-marketplace .plugin-row').filter({hasText:'demo-adapter 0.1.0'});
     await direct.getByRole('button', {name:'Open…',exact:true}).click();
     await expect(page.frameLocator('iframe[title="Adapter View"]').getByRole('heading')).toHaveText('GeWu connected');
+  } catch (error) {
+    if (fixture) console.error(fixture.log());
+    throw error;
   } finally {
     await fixture?.close();
     http.closeAllConnections();
